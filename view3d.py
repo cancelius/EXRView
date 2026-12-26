@@ -1,0 +1,1083 @@
+"""
+EXR View - OpenGL renderer and orbit camera for the simple 3D model viewer.
+"""
+import ctypes
+import math
+
+import numpy as np
+from OpenGL import GL
+
+VERT = """
+#version 120
+attribute vec3 aPos;
+attribute vec3 aNrm;
+attribute vec2 aUV;
+uniform mat4 mvp;
+uniform mat4 mv;
+varying vec3 vN;
+varying vec2 vUV;
+varying vec3 vPos;
+void main() {
+    vec4 p = mv * vec4(aPos, 1.0);
+    vPos = p.xyz;
+    vN = mat3(mv) * aNrm;
+    vUV = aUV;
+    gl_Position = mvp * vec4(aPos, 1.0);
+}
+"""
+
+FRAG = """
+#version 120
+uniform sampler2D tex;
+uniform int hasTex;
+uniform int texChan;       // -1 all channels, 0..3: show one channel (R, G, B, A) as grey
+uniform vec3 color;
+uniform int mode;          // 0 lit, 1 normals, 2 flat colour (wire / grid)
+uniform float alpha;
+varying vec3 vN;
+varying vec2 vUV;
+varying vec3 vPos;
+void main() {
+    if (mode == 2) { gl_FragColor = vec4(color, alpha); return; }
+    vec3 n = normalize(vN);
+    if (!gl_FrontFacing) n = -n;                    // two-sided
+    if (mode == 1) { gl_FragColor = vec4(n * 0.5 + 0.5, alpha); return; }
+    vec3 base = pow(max(color, vec3(0.0)), vec3(2.2));
+    if (hasTex == 1) {
+        vec4 tx = texture2D(tex, vUV);
+        vec3 tc = tx.rgb;
+        if (texChan == 0) tc = vec3(tx.r);
+        else if (texChan == 1) tc = vec3(tx.g);
+        else if (texChan == 2) tc = vec3(tx.b);
+        else if (texChan == 3) tc = vec3(tx.a);
+        base *= pow(tc, vec3(2.2));
+    }
+    vec3 V = normalize(-vPos);
+    vec3 L = normalize(vec3(0.45, 0.65, 0.6));      // key light, fixed to the camera
+    float d = max(dot(n, L), 0.0);
+    float hemi = 0.5 + 0.5 * n.y;
+    vec3 amb = mix(vec3(0.07, 0.07, 0.08), vec3(0.30, 0.31, 0.34), hemi);
+    vec3 H = normalize(L + V);
+    float spec = pow(max(dot(n, H), 0.0), 48.0) * 0.12;
+    vec3 lin = base * (amb + d * vec3(0.95)) + spec;
+    gl_FragColor = vec4(pow(lin, vec3(1.0 / 2.2)), alpha);
+}
+"""
+
+DISPLAY_MODES = ["Shaded", "Shaded + Wire", "Wireframe", "Normals", "X-Ray", "Bounding box",
+                 "Shaded + Bounding box"]
+CHECKER_PREFIX = "UV checker"
+PICTURE_PREFIX = "Picture: "          # + file path: a temporary picture, not one of the model's maps
+CHECKER_SIZES = [("UV checker", 0)]       # one entry: its look is set in the UV checker window
+
+
+def checker_image(cells=None, size=None):
+    """The UV checker with the current options (see checker.py)."""
+    import checker
+    o = checker.options()
+    if cells:
+        o["cells"] = cells
+    return checker.image(o, size)
+
+
+AXIS_COLORS = [(0.90, 0.27, 0.27), (0.47, 0.80, 0.24), (0.27, 0.51, 0.95)]   # X, Y, Z
+
+
+def _compile(src, kind):
+    sh = GL.glCreateShader(kind)
+    GL.glShaderSource(sh, src)
+    GL.glCompileShader(sh)
+    if not GL.glGetShaderiv(sh, GL.GL_COMPILE_STATUS):
+        raise RuntimeError(GL.glGetShaderInfoLog(sh).decode(errors="replace"))
+    return sh
+
+
+def _perspective(fovy, aspect, near, far):
+    f = 1.0 / math.tan(math.radians(fovy) / 2)
+    m = np.zeros((4, 4), np.float32)
+    m[0, 0] = f / aspect
+    m[1, 1] = f
+    m[2, 2] = (far + near) / (near - far)
+    m[2, 3] = 2 * far * near / (near - far)
+    m[3, 2] = -1
+    return m
+
+
+def _look_at(eye, target, up):
+    f = target - eye
+    f /= np.linalg.norm(f)
+    s = np.cross(f, up)
+    if np.linalg.norm(s) < 1e-8:
+        s = np.cross(f, np.array([0, 0, 1.0]))
+    s /= np.linalg.norm(s)
+    u = np.cross(s, f)
+    m = np.identity(4, np.float32)
+    m[0, :3], m[1, :3], m[2, :3] = s, u, -f
+    m[:3, 3] = -m[:3, :3] @ eye
+    return m
+
+
+Z_UP_TO_Y_UP = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]], np.float32)
+
+
+class ModelRenderer:
+    FOV = 35.0
+
+    def __init__(self):
+        self.prog = None
+        self.model = None
+        self.gpu = []            # per mesh: dict of buffers
+        self.textures = {}       # material index -> {map name: GL texture}
+        self.map_name = "Base colour"   # which texture map is shown on the model
+        self.tex_chan = -1              # -1: all channels; 0..3: one channel as grey
+        self.grid = None
+        self.pending_upload = False
+        self.to_delete = ([], [])
+        self.display = 0
+        self.use_textures = True
+        self.show_grid = True
+        self.show_axes = True
+        self.mpu = None              # metres per file unit (None = unknown)
+        self.units_note = ""
+        self.uv_set = 0                 # which UV set the textures use
+        self.hidden = set()             # indices of meshes switched off in the Objects list
+        self.selected = set()           # indices of meshes of the selected object (drawn highlighted)
+        self.heat, self._heat_gpu, self._heat_dirty = [], [], False   # texel density heatmap triangles
+        self.dirty_meshes = set()       # meshes whose vertices changed (gizmo): their buffers are refilled
+        self.overlay_cb = None          # extra 2D drawing over the view (the gizmo)
+        self.grid_label = ""
+        self.z_up = False
+        self.yaw, self.pitch, self.dist = math.radians(35), math.radians(20), 5.0
+        self.target = np.zeros(3)
+        self.radius = 1.0
+        self.line_color = (0.85, 0.87, 0.91)   # X-Ray edges and Wireframe lines
+        self.shaded_wire_color = (0.08, 0.08, 0.09)   # lines of Shaded + Wire
+        self.check_hl = []           # model check highlights: [(kind "lines"/"tris"/"points", float32 array, rgb)]
+        self.check_xray = True       # also show (faintly) the problems hidden behind the model
+        self._check_gpu = []         # [(kind, vbo, count, rgb)]
+        self._check_dirty = False
+
+    # ---------- model ----------
+    def set_model(self, model):
+        self._release()
+        self.model = model
+        self.hidden = set()
+        self.selected = set()
+        self.set_heat([])
+        self.pending_upload = model is not None
+        if model is not None:
+            self.z_up = model.up_axis == "Z"
+            self.fit()
+
+    def set_heat(self, items):
+        """Texel density heatmap: [("tris", float32 (3n, 3), rgb)], drawn over the model."""
+        self.heat = list(items)
+        self._heat_dirty = True
+
+    def _draw_heat(self, loc):
+        if self._heat_dirty:
+            bufs = self.to_delete[0]
+            bufs.extend(v for _, v, _, _ in getattr(self, "_heat_gpu", []) if v)
+            self._heat_gpu = []
+            for kind, arr, rgb in self.heat:
+                if arr is not None and len(arr):
+                    a = np.ascontiguousarray(arr, np.float32)
+                    self._heat_gpu.append((kind, self._vbo(a), len(a), rgb))
+            self._heat_dirty = False
+        if not self._heat_gpu:
+            return
+        GL.glUniform1i(loc("mode"), 2)
+        GL.glUniform1i(loc("hasTex"), 0)
+        GL.glDisableVertexAttribArray(1)
+        GL.glDisableVertexAttribArray(2)
+        GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, 0)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glDepthMask(GL.GL_FALSE)
+        GL.glDepthFunc(GL.GL_LEQUAL)
+        GL.glEnable(GL.GL_POLYGON_OFFSET_FILL)
+        GL.glPolygonOffset(-1.0, -2.0)
+        GL.glUniform1f(loc("alpha"), 0.8)
+        for kind, vbo, n, rgb in self._heat_gpu:
+            GL.glUniform3f(loc("color"), *rgb)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo)
+            GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, False, 0, ctypes.c_void_p(0))
+            GL.glDrawArrays(GL.GL_TRIANGLES, 0, n)
+        GL.glDisable(GL.GL_POLYGON_OFFSET_FILL)
+        GL.glDepthFunc(GL.GL_LESS)
+        GL.glDepthMask(GL.GL_TRUE)
+        GL.glDisable(GL.GL_BLEND)
+        GL.glUniform1f(loc("alpha"), 1.0)
+        GL.glEnableVertexAttribArray(0)
+
+    def set_check_highlights(self, items):
+        """Problems found by the model check, drawn on top of the model."""
+        self.check_hl = list(items)
+        self._check_dirty = True
+
+    def _upload_check(self):
+        bufs = self.to_delete[0]
+        bufs.extend(v for _, v, _, _ in self._check_gpu if v)
+        self._check_gpu = []
+        for kind, arr, rgb in self.check_hl:
+            if arr is None or not len(arr):
+                continue
+            a = np.ascontiguousarray(arr, np.float32)
+            self._check_gpu.append((kind, self._vbo(a), len(a), rgb))
+        self._check_dirty = False
+
+    def _draw_check(self, loc):
+        if self._check_dirty:
+            self._upload_check()
+        if not self._check_gpu:
+            return
+        GL.glUniform1i(loc("mode"), 2)
+        GL.glUniform1i(loc("hasTex"), 0)
+        GL.glDisableVertexAttribArray(1)
+        GL.glDisableVertexAttribArray(2)
+        GL.glVertexAttrib3f(1, 0.0, 1.0, 0.0)
+        GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, 0)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glDepthMask(GL.GL_FALSE)
+        GL.glEnable(GL.GL_POLYGON_OFFSET_FILL)
+        GL.glPolygonOffset(-1.0, -2.0)
+        passes = ((False, 0.28), (True, 1.0)) if self.check_xray else ((True, 1.0),)
+        for depth, a in passes:
+            (GL.glEnable if depth else GL.glDisable)(GL.GL_DEPTH_TEST)
+            GL.glDepthFunc(GL.GL_LEQUAL)
+            for kind, vbo, n, rgb in self._check_gpu:
+                GL.glUniform3f(loc("color"), *rgb)
+                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo)
+                GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, False, 0, ctypes.c_void_p(0))
+                if kind == "tris":
+                    GL.glUniform1f(loc("alpha"), 0.55 * a)
+                    GL.glDrawArrays(GL.GL_TRIANGLES, 0, n)
+                elif kind == "lines":
+                    GL.glUniform1f(loc("alpha"), a)
+                    GL.glLineWidth(2.5)
+                    GL.glDrawArrays(GL.GL_LINES, 0, n)
+                else:
+                    GL.glUniform1f(loc("alpha"), a)
+                    GL.glPointSize(7.0)
+                    GL.glDrawArrays(GL.GL_POINTS, 0, n)
+        GL.glLineWidth(1.0)
+        GL.glPointSize(1.0)
+        GL.glDisable(GL.GL_POLYGON_OFFSET_FILL)
+        GL.glDepthFunc(GL.GL_LESS)
+        GL.glDepthMask(GL.GL_TRUE)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glDisable(GL.GL_BLEND)
+        GL.glUniform1f(loc("alpha"), 1.0)
+
+    SELECT_COLOR = (1.0, 0.62, 0.15)
+
+    def _draw_boxes(self, loc):
+        """Bounding box of every shown object (box_groups: [[mesh indices]], else one per mesh)."""
+        groups = getattr(self, "box_groups", None) or [[k] for k in range(len(self.model.meshes))]
+        GL.glUniform1i(loc("mode"), 2)
+        GL.glUniform1i(loc("hasTex"), 0)
+        GL.glDisableVertexAttribArray(1)
+        GL.glDisableVertexAttribArray(2)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+        GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, 0)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glLineWidth(1.5)
+        edges = [(0, 1), (1, 3), (3, 2), (2, 0), (4, 5), (5, 7), (7, 6), (6, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+        for depth, a in ((False, 0.30), (True, 1.0)):           # faint behind the model, full in front
+            (GL.glEnable if depth else GL.glDisable)(GL.GL_DEPTH_TEST)
+            GL.glDepthFunc(GL.GL_LEQUAL)
+            GL.glUniform1f(loc("alpha"), a)
+            for ix in groups:
+                ix = [k for k in ix if k not in self.hidden and k < len(self.model.meshes)]
+                if not ix:
+                    continue
+                pts = [self.model.meshes[k].positions for k in ix if len(self.model.meshes[k].positions)]
+                if not pts:
+                    continue
+                lo = np.min([p.min(0) for p in pts], axis=0)
+                hi = np.max([p.max(0) for p in pts], axis=0)
+                c = [(x, y, z) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+                sel = bool(self.selected) and set(ix) <= self.selected
+                GL.glUniform3f(loc("color"), *(self.SELECT_COLOR if sel else self.line_color))
+                GL.glBegin(GL.GL_LINES)
+                for i, j in edges:
+                    GL.glVertexAttrib3f(0, *[float(v) for v in c[i]])
+                    GL.glVertexAttrib3f(0, *[float(v) for v in c[j]])
+                GL.glEnd()
+        GL.glLineWidth(1.0)
+        GL.glDepthFunc(GL.GL_LESS)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glDisable(GL.GL_BLEND)
+        GL.glUniform1f(loc("alpha"), 1.0)
+        GL.glEnableVertexAttribArray(0)
+
+    def _draw_selection(self, loc, groups, bind_mesh):
+        """The selected object: an orange tint on its faces and its outline, faint where hidden."""
+        if not groups:
+            return
+        GL.glUniform1i(loc("mode"), 2)
+        GL.glUniform1i(loc("hasTex"), 0)
+        GL.glUniform3f(loc("color"), *self.SELECT_COLOR)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glDepthMask(GL.GL_FALSE)
+        GL.glDepthFunc(GL.GL_LEQUAL)
+        GL.glEnable(GL.GL_POLYGON_OFFSET_FILL)
+        GL.glPolygonOffset(-1.0, -2.0)
+        for depth, a in ((False, 0.10), (True, 0.28)):          # faces: faint through the model, clearer in front
+            (GL.glEnable if depth else GL.glDisable)(GL.GL_DEPTH_TEST)
+            GL.glUniform1f(loc("alpha"), a)
+            for g in groups:
+                bind_mesh(g)
+                GL.glDrawElements(GL.GL_TRIANGLES, g["count"], GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+        GL.glDisable(GL.GL_POLYGON_OFFSET_FILL)
+        GL.glDisableVertexAttribArray(1)
+        GL.glDisableVertexAttribArray(2)
+        GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, 0)
+        GL.glLineWidth(2.0)
+        for depth, a in ((False, 0.35), (True, 1.0)):           # outline and creases
+            (GL.glEnable if depth else GL.glDisable)(GL.GL_DEPTH_TEST)
+            GL.glUniform1f(loc("alpha"), a)
+            for g in groups:
+                if g["edges"]:
+                    GL.glBindBuffer(GL.GL_ARRAY_BUFFER, g["edges"])
+                    GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, False, 0, ctypes.c_void_p(0))
+                    GL.glDrawArrays(GL.GL_LINES, 0, g["ecount"])
+        GL.glLineWidth(1.0)
+        GL.glDepthFunc(GL.GL_LESS)
+        GL.glDepthMask(GL.GL_TRUE)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glDisable(GL.GL_BLEND)
+        GL.glUniform1f(loc("alpha"), 1.0)
+        GL.glEnableVertexAttribArray(0)
+
+    def pick(self, x, y):
+        """Index of the nearest shown mesh under the pixel (x, y) (physical pixels), or None."""
+        if self.model is None or not getattr(self, "_last", None):
+            return None
+        proj, view, W, H = self._last
+        try:
+            inv = np.linalg.inv(proj @ view @ self.model_matrix())
+        except np.linalg.LinAlgError:
+            return None
+        nx, ny = x / W * 2 - 1, 1 - y / H * 2
+        a = inv @ np.array([nx, ny, -1.0, 1.0])
+        b = inv @ np.array([nx, ny, 1.0, 1.0])
+        o = a[:3] / a[3]
+        d = b[:3] / b[3] - o
+        d /= np.linalg.norm(d) or 1.0
+        best, best_t = None, np.inf
+        for k, me in enumerate(self.model.meshes):
+            if k in self.hidden or not len(me.indices):
+                continue
+            P = me.positions
+            lo, hi = P.min(0), P.max(0)
+            with np.errstate(divide="ignore", invalid="ignore"):   # ray against the box first
+                t1, t2 = (lo - o) / d, (hi - o) / d
+            tn = np.nanmax(np.minimum(t1, t2))
+            tf = np.nanmin(np.maximum(t1, t2))
+            if not (tf >= max(tn, 0) and tn < best_t):
+                continue
+            tri = me.indices.reshape(-1, 3)
+            for s in range(0, len(tri), 400_000):
+                T = tri[s:s + 400_000]
+                v0 = P[T[:, 0]].astype(np.float64)
+                e1 = P[T[:, 1]] - v0
+                e2 = P[T[:, 2]] - v0
+                pv = np.cross(d, e2)
+                det = np.einsum("ij,ij->i", e1, pv)
+                ok = np.abs(det) > 1e-12
+                inv_det = np.where(ok, 1.0 / np.where(ok, det, 1.0), 0.0)
+                tv = o - v0
+                u = np.einsum("ij,ij->i", tv, pv) * inv_det
+                qv = np.cross(tv, e1)
+                v = (qv @ d) * inv_det
+                tt = np.einsum("ij,ij->i", e2, qv) * inv_det
+                hit = ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (tt > 1e-9)
+                if hit.any():
+                    tmin = float(tt[hit].min())
+                    if tmin < best_t:
+                        best, best_t = k, tmin
+        return best
+
+    def _release(self):
+        bufs, texs = self.to_delete
+        bufs.extend(v for _, v, _, _ in self._check_gpu if v)
+        self._check_gpu = []
+        self.check_hl = []
+        for g in self.gpu:
+            bufs.extend(b for b in (g["pos"], g["nrm"], g["uv"], g["idx"], g.get("edges", 0)) if b)
+            bufs.extend(b for b in g.get("uvs", []) if b)
+        texs.extend(t for d in self.textures.values() for t in d.values())
+        if self.grid:
+            bufs.append(self.grid[0])
+        self.gpu, self.textures, self.grid = [], {}, None
+
+    def _checker_tex(self, _cells=None):
+        """GL texture of the UV checker with the current options (made again when they change)."""
+        import checker
+        if not hasattr(self, "_checkers"):
+            self._checkers = {}
+        k = checker.key()
+        t = self._checkers.get(k)
+        if t:
+            return t
+        old = [v for v in self._checkers.values() if v]
+        if old:
+            GL.glDeleteTextures(old)
+        self._checkers = {}
+        cells = k
+        img = checker.image()
+        t = GL.glGenTextures(1)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, t)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+        h, w = img.shape[:2]
+        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE,
+                        ctypes.c_void_p(img.ctypes.data))
+        GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_REPEAT)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_REPEAT)
+        self._checkers[cells] = t
+        return t
+
+    def _picture_tex(self, path):
+        """GL texture of a temporary picture (one at a time; replaced when another is chosen)."""
+        cur = getattr(self, "_pic", None)
+        if cur and cur[0] == path:
+            return cur[1]
+        if cur and cur[1]:
+            GL.glDeleteTextures([cur[1]])
+        self._pic = (path, 0)
+        from model3d import _load_image_file
+        img = _load_image_file(path)
+        if img is None:
+            return 0
+        img = np.ascontiguousarray(img)
+        t = GL.glGenTextures(1)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, t)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+        h, w = img.shape[:2]
+        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE,
+                        ctypes.c_void_p(img.ctypes.data))
+        GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_REPEAT)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_REPEAT)
+        self._pic = (path, t)
+        return t
+
+    def _uv_buffer(self, g):
+        """The UV buffer of the chosen UV set (meshes with fewer sets use their last one)."""
+        if not g["uv"]:
+            return 0
+        sets = [g["uv"]] + g.get("uvs", [])
+        return sets[min(max(0, getattr(self, "uv_set", 0)), len(sets) - 1)]
+
+    def showing_picture(self):
+        return self.use_textures and self.map_name.startswith(PICTURE_PREFIX)
+
+    def _material_texture(self, mi):
+        """(GL texture or None, colour factor) for a material with the chosen map."""
+        mat = self.model.materials[mi]
+        if not self.use_textures:
+            return None, mat.color
+        if self.map_name.startswith(CHECKER_PREFIX):
+            return self._checker_tex(), (1.0, 1.0, 1.0)
+        if self.map_name.startswith(PICTURE_PREFIX):
+            return (self._picture_tex(self.map_name[len(PICTURE_PREFIX):]) or None), (1.0, 1.0, 1.0)
+        tex = self.textures.get(mi, {}).get(self.map_name)
+        if self.map_name != "Base colour":
+            return tex, ((1.0, 1.0, 1.0) if tex else (0.5, 0.5, 0.5))   # data maps: no colour tint
+        return tex, mat.color
+
+    def model_matrix(self):
+        return Z_UP_TO_Y_UP if self.z_up else np.identity(4, np.float32)
+
+    def world_bounds(self):
+        m = self.model
+        c = np.array([[x, y, z, 1] for x in (m.bmin[0], m.bmax[0]) for y in (m.bmin[1], m.bmax[1])
+                      for z in (m.bmin[2], m.bmax[2])], np.float32)
+        w = (self.model_matrix() @ c.T).T[:, :3]
+        return w.min(axis=0), w.max(axis=0)
+
+    def visible_bounds(self):
+        """World bounds of the meshes that are shown (all of them when none is hidden)."""
+        m = self.model
+        if not self.hidden:
+            return self.world_bounds()
+        shown = [me.positions for k, me in enumerate(m.meshes) if k not in self.hidden and len(me.positions)]
+        if not shown:
+            return self.world_bounds()
+        lo = np.min([s.min(0) for s in shown], axis=0)
+        hi = np.max([s.max(0) for s in shown], axis=0)
+        c = np.array([[x, y, z, 1] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])], np.float32)
+        w = (self.model_matrix() @ c.T).T[:, :3]
+        return w.min(axis=0), w.max(axis=0)
+
+    def fit(self):
+        if self.model is None:
+            return
+        lo, hi = self.visible_bounds()
+        self.target = (lo + hi) / 2.0
+        self.radius = max(1e-6, float(np.linalg.norm(hi - lo)) / 2)
+        self.dist = self.radius / math.sin(math.radians(self.FOV) / 2) * 1.05
+        self.yaw, self.pitch = math.radians(35), math.radians(20)
+        self._grid_dirty = True
+
+    def toggle_up(self):
+        self.z_up = not self.z_up
+        self.fit()
+
+    # ---------- camera ----------
+    def orbit(self, dx, dy):
+        self.yaw -= dx * 0.008
+        self.pitch = max(-1.55, min(1.55, self.pitch + dy * 0.008))
+
+    def pan(self, dx, dy, height):
+        k = 2 * self.dist * math.tan(math.radians(self.FOV) / 2) / max(1, height)
+        view = self._view()
+        right, up = view[0, :3], view[1, :3]
+        self.target = self.target - right * dx * k + up * dy * k
+
+    def zoom(self, steps):
+        self.dist = max(self.radius * 0.02, self.dist * (0.85 ** steps))
+
+    def _eye(self):
+        cp = math.cos(self.pitch)
+        return self.target + self.dist * np.array([cp * math.sin(self.yaw), math.sin(self.pitch),
+                                                   cp * math.cos(self.yaw)])
+
+    def _view(self):
+        return _look_at(self._eye().astype(np.float64), self.target.astype(np.float64),
+                        np.array([0, 1.0, 0]))
+
+    def axis_length(self):
+        return self.radius * 0.7
+
+    def _project(self, p_model):
+        """Model-space point -> (x, y) in physical pixels, or None if behind the camera."""
+        if not getattr(self, "_last", None):
+            return None
+        proj, view, W, H = self._last
+        c = proj @ view @ self.model_matrix() @ np.array([p_model[0], p_model[1], p_model[2], 1.0])
+        if c[3] <= 1e-9:
+            return None
+        return (c[0] / c[3] * 0.5 + 0.5) * W, (1 - (c[1] / c[3] * 0.5 + 0.5)) * H
+
+    def _paint_box_sizes(self, painter, dpr):
+        """In the bounding box modes: width / height / depth along X, Y, Z next to the box edges
+        (the selected objects; else every object when there are few; else the whole model)."""
+        from PySide6 import QtCore, QtGui
+        if self.display not in (5, 6) or self.model is None:
+            return
+        fmt = getattr(self, "length_text", None) or (lambda v: f"{v:.4g}")
+        groups = getattr(self, "box_groups", None) or [[k] for k in range(len(self.model.meshes))]
+        groups = [[k for k in g if k not in self.hidden] for g in groups]
+        groups = [g for g in groups if g]
+        if self.selected:
+            groups = [g for g in groups if set(g) <= self.selected]
+        elif len(groups) > 8:
+            groups = [[k for g in groups for k in g]]
+        f = painter.font()
+        f2 = QtGui.QFont(f)
+        f2.setPointSizeF(8.5)
+        f2.setBold(True)
+        painter.setFont(f2)
+        fm = QtGui.QFontMetrics(f2)
+        for g in groups[:40]:
+            pts = [self.model.meshes[k].positions for k in g if len(self.model.meshes[k].positions)]
+            if not pts:
+                continue
+            lo = np.min([p.min(0) for p in pts], axis=0).astype(np.float64)
+            hi = np.max([p.max(0) for p in pts], axis=0).astype(np.float64)
+            c = (lo + hi) / 2
+            # the edge of each axis that sits nearest the camera (of the four parallel ones)
+            eye_m = np.linalg.inv(self.model_matrix())[:3, :3] @ self._eye()
+            for i in range(3):
+                j, k = (i + 1) % 3, (i + 2) % 3
+                best = None
+                for a in (lo[j], hi[j]):
+                    for b in (lo[k], hi[k]):
+                        q = np.empty(3)
+                        q[i], q[j], q[k] = c[i], a, b
+                        dist = float(np.linalg.norm(q - eye_m))
+                        if best is None or dist < best[0]:
+                            best = (dist, q)
+                s = self._project(best[1])
+                if not s:
+                    continue
+                txt = f"{'XYZ'[i]} {fmt(float(hi[i] - lo[i]))}"
+                x, y = s[0] / dpr, s[1] / dpr
+                r = QtCore.QRectF(x - fm.horizontalAdvance(txt) / 2 - 5, y - fm.height() / 2 - 2,
+                                  fm.horizontalAdvance(txt) + 10, fm.height() + 4)
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(QtGui.QColor(18, 18, 20, 190))
+                painter.drawRoundedRect(r, 3, 3)
+                col = AXIS_COLORS[i]
+                painter.setPen(QtGui.QColor(int(col[0] * 255), int(col[1] * 255), int(col[2] * 255)))
+                painter.drawText(r, QtCore.Qt.AlignCenter, txt)
+        painter.setBrush(QtCore.Qt.NoBrush)
+        painter.setFont(f)
+
+    def _paint_pivots(self, painter, dpr):
+        """Small X / Y / Z tripods at the pivots (model space points)."""
+        from PySide6 import QtCore, QtGui
+        marks = getattr(self, "pivot_marks", None)
+        if not marks:
+            return
+        L = 26.0
+        for p, label in marks:
+            o = self._project(p)
+            if not o:
+                continue
+            ox, oy = o[0] / dpr, o[1] / dpr
+            step = self.radius * 0.05
+            for i, col in enumerate(AXIS_COLORS):
+                e = np.array(p, np.float64).copy()
+                e[i] += step
+                q = self._project(e)
+                if not q:
+                    continue
+                dx, dy = q[0] / dpr - ox, q[1] / dpr - oy
+                ln = math.hypot(dx, dy)
+                if ln < 1e-6:
+                    continue
+                painter.setPen(QtGui.QPen(QtGui.QColor(int(col[0] * 255), int(col[1] * 255), int(col[2] * 255)), 2.2))
+                painter.drawLine(QtCore.QPointF(ox, oy), QtCore.QPointF(ox + dx / ln * L, oy + dy / ln * L))
+            painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255), 1.5))
+            painter.setBrush(QtGui.QColor(255, 158, 38))
+            painter.drawEllipse(QtCore.QPointF(ox, oy), 4.0, 4.0)
+            painter.setBrush(QtCore.Qt.NoBrush)
+            if label and label != "pivot":
+                painter.setPen(QtGui.QColor(230, 230, 230))
+                painter.drawText(QtCore.QPointF(ox + 7, oy + 14), label)
+
+    def _paint_selection_label(self, painter, w, h, dpr):
+        """The selected object's name in a small orange tag above it (kept inside the view)."""
+        from PySide6 import QtCore, QtGui
+        name = getattr(self, "selected_label", "")
+        sel = [k for k in self.selected if k not in self.hidden and k < len(self.model.meshes)]
+        if not name or not sel:
+            return
+        lo = np.min([self.model.meshes[k].positions.min(0) for k in sel], axis=0)
+        hi = np.max([self.model.meshes[k].positions.max(0) for k in sel], axis=0)
+        pts = [self._project((x, y, z)) for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+        pts = [q for q in pts if q]
+        if not pts:
+            return
+        xs = [q[0] / dpr for q in pts]
+        ys = [q[1] / dpr for q in pts]
+        f = painter.font()
+        f2 = QtGui.QFont(f)
+        f2.setBold(True)
+        f2.setPointSizeF(9)
+        painter.setFont(f2)
+        fm = QtGui.QFontMetrics(f2)
+        tw, th = fm.horizontalAdvance(name) + 14, fm.height() + 6
+        x = (min(xs) + max(xs)) / 2 - tw / 2
+        y = min(ys) - th - 8
+        x = max(6, min(x, w - tw - 6))
+        y = max(40, min(y, h - th - 40))
+        r = QtCore.QRectF(x, y, tw, th)
+        painter.setPen(QtGui.QPen(QtGui.QColor(255, 158, 38), 1.2))
+        painter.setBrush(QtGui.QColor(20, 20, 22, 200))
+        painter.drawRoundedRect(r, 4, 4)
+        painter.setPen(QtGui.QColor(255, 178, 80))
+        painter.drawText(r, QtCore.Qt.AlignCenter, name)
+        painter.setFont(f)
+
+    def paint_overlay(self, painter, w, h, dpr, gizmo=True, scale=1.0):
+        """2D overlay with QPainter (logical pixels): axis labels, grid info and the corner gizmo.
+        gizmo=False draws only the axis labels (for saved images)."""
+        from PySide6 import QtCore, QtGui
+        if self.model is None or not getattr(self, "_last", None):
+            return
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        f = painter.font()
+        f.setBold(True)
+        f.setPointSizeF(9 * scale)
+        painter.setFont(f)
+        qc = [QtGui.QColor(int(r * 255), int(g * 255), int(b * 255)) for r, g, b in AXIS_COLORS]
+        if self.show_axes:
+            L = self.axis_length() * 1.08
+            for i, name in enumerate("XYZ"):
+                e = [0.0, 0.0, 0.0]
+                e[i] = L
+                p = self._project(e)
+                if p:
+                    painter.setPen(qc[i])
+                    painter.drawText(QtCore.QPointF(p[0] / dpr - 4 * scale, p[1] / dpr + 4 * scale), name)
+        if not gizmo:
+            return
+        self._paint_box_sizes(painter, dpr)
+        self._paint_selection_label(painter, w, h, dpr)
+        self._paint_pivots(painter, dpr)
+        if self.overlay_cb:
+            self.overlay_cb(painter, dpr)
+        notes = []
+        if self.showing_picture():           # warn: this is not what the model really looks like
+            import os
+            notes.append(f"TEMPORARY PICTURE: {os.path.basename(self.map_name[len(PICTURE_PREFIX):])}"
+                         "  –  not one of the model's maps")
+        if self.hidden and getattr(self, "hidden_note", ""):
+            notes.append(self.hidden_note)  # not every object is shown
+        if notes:
+            f3 = painter.font()
+            f3.setBold(True)
+            f3.setPointSizeF(9)
+            painter.setFont(f3)
+            fm = QtGui.QFontMetrics(f3)
+            y = 10
+            for txt in notes:
+                r = QtCore.QRectF(10, y, fm.horizontalAdvance(txt) + 16, fm.height() + 8)
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(QtGui.QColor(0, 0, 0, 170))
+                painter.drawRoundedRect(r, 4, 4)
+                painter.setPen(QtGui.QColor(230, 170, 60))
+                painter.drawText(r, QtCore.Qt.AlignCenter, txt)
+                y += r.height() + 6
+            painter.setFont(f)
+        # grid size and units, next to the corner gizmo
+        if self.show_grid or self.units_note:
+            f2 = painter.font()
+            f2.setBold(False)
+            f2.setPointSizeF(8.5)
+            painter.setFont(f2)
+            painter.setPen(QtGui.QColor(175, 178, 185))
+            txt = (f"Grid: {self.grid_label}" if self.show_grid else "") + \
+                  (("    " if self.show_grid else "") + self.units_note if self.units_note else "")
+            painter.drawText(QtCore.QPointF(98, h - 14), txt)
+            painter.setFont(f)
+        # corner gizmo: always visible, shows how the file's axes are turned
+        _, view, _, _ = self._last
+        R = view[:3, :3] @ self.model_matrix()[:3, :3]
+        cx, cy, ln = 46.0, h - 46.0, 30.0
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(QtGui.QColor(0, 0, 0, 70))
+        painter.drawEllipse(QtCore.QPointF(cx, cy), ln + 12, ln + 12)
+        items = []
+        for i in range(3):
+            v = R[:, i]
+            items.append((v[2], i, v))
+        for z, i, v in sorted(items):                       # far axes first
+            tip = QtCore.QPointF(cx + v[0] * ln, cy - v[1] * ln)
+            neg = QtCore.QPointF(cx - v[0] * ln, cy + v[1] * ln)
+            c = qc[i]
+            dim = QtGui.QColor(c)
+            dim.setAlpha(110)
+            painter.setBrush(dim)
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.drawEllipse(neg, 3.5, 3.5)                # negative direction: small faint dot
+            painter.setPen(QtGui.QPen(c, 2.2))
+            painter.drawLine(QtCore.QPointF(cx, cy), tip)
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(c)
+            painter.drawEllipse(tip, 8, 8)
+            painter.setPen(QtGui.QColor(20, 20, 22))
+            painter.drawText(QtCore.QRectF(tip.x() - 8, tip.y() - 8, 16, 16), QtCore.Qt.AlignCenter, "XYZ"[i])
+
+    # ---------- GL ----------
+    def init_gl(self):
+        p = GL.glCreateProgram()
+        GL.glAttachShader(p, _compile(VERT, GL.GL_VERTEX_SHADER))
+        GL.glAttachShader(p, _compile(FRAG, GL.GL_FRAGMENT_SHADER))
+        GL.glBindAttribLocation(p, 0, "aPos")
+        GL.glBindAttribLocation(p, 1, "aNrm")
+        GL.glBindAttribLocation(p, 2, "aUV")
+        GL.glLinkProgram(p)
+        if not GL.glGetProgramiv(p, GL.GL_LINK_STATUS):
+            raise RuntimeError(GL.glGetProgramInfoLog(p).decode(errors="replace"))
+        self.prog = p
+
+    @staticmethod
+    def _vbo(arr, target=GL.GL_ARRAY_BUFFER):
+        b = GL.glGenBuffers(1)
+        GL.glBindBuffer(target, b)
+        GL.glBufferData(target, arr.nbytes, ctypes.c_void_p(arr.ctypes.data), GL.GL_STATIC_DRAW)
+        return b
+
+    def _upload(self):
+        bufs, texs = self.to_delete
+        if bufs:
+            GL.glDeleteBuffers(len(bufs), bufs)
+        if texs:
+            GL.glDeleteTextures(texs)
+        self.to_delete = ([], [])
+        self.gpu = []
+        for m in self.model.meshes:
+            self.gpu.append({
+                "pos": self._vbo(m.positions), "nrm": self._vbo(m.normals),
+                "uv": self._vbo(m.uvs) if m.uvs is not None else 0,
+                "uvs": [self._vbo(np.ascontiguousarray(u, np.float32)) for u in getattr(m, "uv_list", [])[1:]],
+                "idx": self._vbo(m.indices, GL.GL_ELEMENT_ARRAY_BUFFER), "count": len(m.indices),
+                "edges": self._vbo(m.edges) if m.edges is not None and len(m.edges) else 0,
+                "ecount": len(m.edges) if m.edges is not None else 0,
+                "mat": m.material})
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+        GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, 0)
+        seen = {}
+        for i, mat in enumerate(self.model.materials):
+          maps = dict(mat.maps) if mat.maps else ({"Base colour": mat.texture} if mat.texture is not None else {})
+          self.textures[i] = {}
+          for mname, img in maps.items():
+            if img is None:
+                continue
+            if id(img) in seen:
+                self.textures[i][mname] = seen[id(img)]
+                continue
+            t = GL.glGenTextures(1)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, t)
+            GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+            h, w = img.shape[:2]
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE,
+                            ctypes.c_void_p(img.ctypes.data))
+            GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_REPEAT)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_REPEAT)
+            self.textures[i][mname] = seen[id(img)] = t
+        self.pending_upload = False
+        self._grid_dirty = True
+
+    def _build_grid(self):
+        lo, hi = self.world_bounds()
+        size = max(hi[0] - lo[0], hi[2] - lo[2]) * 1.6
+        if self.mpu:
+            # grid cells in round real-world sizes: 1 mm, 1 cm, 10 cm, 1 m, 10 m ...
+            step_m = 10 ** math.floor(math.log10(max(size * self.mpu / 10, 1e-9)))
+            step = step_m / self.mpu
+            from model3d import format_length
+            self.grid_label = format_length(step_m)
+        else:
+            step = 10 ** math.floor(math.log10(max(size / 10, 1e-9)))
+            self.grid_label = f"{step:g} unit" + ("" if step == 1 else "s")
+        self.grid_step = step
+        n = int(math.ceil(size / step / 2))
+        cx = round(self.target[0] / step) * step
+        cz = round(self.target[2] / step) * step
+        y = lo[1]
+        lines = []
+        for k in range(-n, n + 1):
+            lines += [(cx + k * step, y, cz - n * step), (cx + k * step, y, cz + n * step),
+                      (cx - n * step, y, cz + k * step), (cx + n * step, y, cz + k * step)]
+        arr = np.array(lines, np.float32)
+        if self.grid:
+            self.to_delete[0].append(self.grid[0])
+        self.grid = (self._vbo(arr), len(arr))
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+        self._grid_dirty = False
+
+    def draw(self, W, H):
+        if self.model is None or self.prog is None:
+            return
+        if self.pending_upload:
+            self._upload()
+        bufs, texs = self.to_delete
+        if bufs or texs:
+            if bufs:
+                GL.glDeleteBuffers(len(bufs), bufs)
+            if texs:
+                GL.glDeleteTextures(texs)
+            self.to_delete = ([], [])
+        if self.dirty_meshes and not self.pending_upload:   # vertices moved by the gizmo: refill their buffers
+            for k in sorted(self.dirty_meshes):
+                if k < len(self.gpu) and k < len(self.model.meshes):
+                    g, me = self.gpu[k], self.model.meshes[k]
+                    for key, arr in (("pos", me.positions), ("nrm", me.normals), ("edges", me.edges)):
+                        if g.get(key) and arr is not None and len(arr):
+                            a = np.ascontiguousarray(arr, np.float32)
+                            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, g[key])
+                            GL.glBufferData(GL.GL_ARRAY_BUFFER, a.nbytes, ctypes.c_void_p(a.ctypes.data),
+                                            GL.GL_STATIC_DRAW)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+            self.dirty_meshes = set()
+        if getattr(self, "_grid_dirty", True):
+            self._build_grid()
+
+        # clip planes from the whole model (and its ground grid), not from the last Fit: after fitting a
+        # small object or panning away, nearby parts of the model must not be cut off
+        lo_w, hi_w = self.world_bounds()
+        c_w = (lo_w + hi_w) / 2.0
+        R_w = max(1e-6, float(np.linalg.norm(hi_w - lo_w)) / 2) * 2.2      # the grid reaches past the model
+        d_w = float(np.linalg.norm(self._eye() - c_w))
+        far = d_w + R_w
+        near = max(min(d_w - R_w, self.dist * 0.2), far * 2e-5, 1e-7)
+        proj = _perspective(self.FOV, W / max(1.0, H), near, far)
+        view = self._view()
+        mv = (view @ self.model_matrix()).astype(np.float32)
+        mvp = (proj @ mv).astype(np.float32)
+        mvp_grid = (proj @ view).astype(np.float32)
+
+        p = self.prog
+        GL.glUseProgram(p)
+        loc = lambda n: GL.glGetUniformLocation(p, n)
+        GL.glUniform1i(loc("texChan"), int(self.tex_chan))
+        GL.glUniformMatrix4fv(loc("mvp"), 1, GL.GL_TRUE, mvp)
+        GL.glUniformMatrix4fv(loc("mv"), 1, GL.GL_TRUE, mv)
+        GL.glUniform1i(loc("tex"), 0)
+        GL.glUniform1f(loc("alpha"), 1.0)
+        GL.glDisable(GL.GL_BLEND)
+        GL.glDisable(GL.GL_CULL_FACE)
+        GL.glDisable(GL.GL_SCISSOR_TEST)
+        GL.glDisable(GL.GL_STENCIL_TEST)
+        GL.glColorMask(GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE)
+        GL.glDepthMask(GL.GL_TRUE)
+        GL.glDepthFunc(GL.GL_LESS)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glClear(GL.GL_DEPTH_BUFFER_BIT)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glEnableVertexAttribArray(0)
+
+        hid = self.hidden
+        vis = [g for k, g in enumerate(self.gpu) if k not in hid] if hid else self.gpu
+
+        def bind_mesh(g):
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, g["pos"])
+            GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, False, 0, ctypes.c_void_p(0))
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, g["nrm"])
+            GL.glEnableVertexAttribArray(1)
+            GL.glVertexAttribPointer(1, 3, GL.GL_FLOAT, False, 0, ctypes.c_void_p(0))
+            uvb = self._uv_buffer(g)
+            if uvb:
+                GL.glBindBuffer(GL.GL_ARRAY_BUFFER, uvb)
+                GL.glEnableVertexAttribArray(2)
+                GL.glVertexAttribPointer(2, 2, GL.GL_FLOAT, False, 0, ctypes.c_void_p(0))
+            else:
+                GL.glDisableVertexAttribArray(2)
+                GL.glVertexAttrib2f(2, 0.0, 0.0)
+            GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, g["idx"])
+
+        disp = self.display
+        if disp in (0, 1, 3, 6):                                # filled pass
+            GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
+            if disp == 1:
+                GL.glEnable(GL.GL_POLYGON_OFFSET_FILL)
+                GL.glPolygonOffset(1.0, 1.0)
+            GL.glUniform1i(loc("mode"), 1 if disp == 3 else 0)
+            for g in vis:
+                tex, col = self._material_texture(g["mat"])
+                GL.glUniform3f(loc("color"), *col)
+                if tex and g["uv"]:
+                    GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+                    GL.glUniform1i(loc("hasTex"), 1)
+                else:
+                    GL.glUniform1i(loc("hasTex"), 0)
+                bind_mesh(g)
+                GL.glDrawElements(GL.GL_TRIANGLES, g["count"], GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+            GL.glDisable(GL.GL_POLYGON_OFFSET_FILL)
+        if disp in (1, 2):                                      # wire pass
+            GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_LINE)
+            GL.glUniform1i(loc("mode"), 2)
+            GL.glUniform3f(loc("color"), *(self.shaded_wire_color if disp == 1 else self.line_color))
+            for g in vis:
+                bind_mesh(g)
+                GL.glDrawElements(GL.GL_TRIANGLES, g["count"], GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+            GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
+
+        if disp == 4:                                           # X-Ray: see-through faces + design edges
+            GL.glEnable(GL.GL_BLEND)
+            GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+            GL.glDisable(GL.GL_DEPTH_TEST)
+            GL.glDepthMask(GL.GL_FALSE)
+            GL.glUniform1i(loc("mode"), 0)
+            GL.glUniform1f(loc("alpha"), 0.30)
+            for g in vis:
+                tex, col = self._material_texture(g["mat"])
+                GL.glUniform3f(loc("color"), *col)
+                if tex and g["uv"]:
+                    GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+                    GL.glUniform1i(loc("hasTex"), 1)
+                else:
+                    GL.glUniform1i(loc("hasTex"), 0)
+                bind_mesh(g)
+                GL.glDrawElements(GL.GL_TRIANGLES, g["count"], GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+            GL.glUniform1i(loc("mode"), 2)
+            GL.glUniform3f(loc("color"), *self.line_color)
+            GL.glUniform1f(loc("alpha"), 0.90)
+            GL.glDisableVertexAttribArray(1)
+            GL.glDisableVertexAttribArray(2)
+            GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, 0)
+            GL.glLineWidth(1.3)
+            for g in vis:
+                if g["edges"]:
+                    GL.glBindBuffer(GL.GL_ARRAY_BUFFER, g["edges"])
+                    GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, False, 0, ctypes.c_void_p(0))
+                    GL.glDrawArrays(GL.GL_LINES, 0, g["ecount"])
+            GL.glLineWidth(1.0)
+            GL.glDepthMask(GL.GL_TRUE)
+            GL.glEnable(GL.GL_DEPTH_TEST)
+            GL.glDisable(GL.GL_BLEND)
+            GL.glUniform1f(loc("alpha"), 1.0)
+
+        if self.heat or self._heat_gpu:
+            self._draw_heat(loc)
+
+        if disp in (5, 6):
+            self._draw_boxes(loc)
+
+        if self.selected:
+            self._draw_selection(loc, [g for k, g in enumerate(self.gpu) if k in self.selected and k not in hid],
+                                 bind_mesh)
+
+        if self.check_hl or self._check_gpu:
+            self._draw_check(loc)
+
+        if self.show_grid and self.grid:
+            GL.glUniformMatrix4fv(loc("mvp"), 1, GL.GL_TRUE, mvp_grid)
+            GL.glUniform1i(loc("mode"), 2)
+            GL.glUniform3f(loc("color"), 0.42, 0.42, 0.45)
+            GL.glUniform1f(loc("alpha"), 0.6)
+            GL.glEnable(GL.GL_BLEND)
+            GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+            GL.glDisableVertexAttribArray(1)
+            GL.glDisableVertexAttribArray(2)
+            GL.glVertexAttrib3f(1, 0.0, 1.0, 0.0)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self.grid[0])
+            GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, False, 0, ctypes.c_void_p(0))
+            GL.glDrawArrays(GL.GL_LINES, 0, self.grid[1])
+            GL.glDisable(GL.GL_BLEND)
+
+        if self.show_axes:
+            # the file's own X / Y / Z axes at its origin (0, 0, 0), in the model's space
+            L = self.axis_length()
+            GL.glUniformMatrix4fv(loc("mvp"), 1, GL.GL_TRUE, mvp)
+            GL.glUniform1i(loc("mode"), 2)
+            GL.glDisableVertexAttribArray(1)
+            GL.glDisableVertexAttribArray(2)
+            GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+            GL.glEnable(GL.GL_BLEND)
+            GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+            GL.glLineWidth(2.0)
+            for depth_pass, a in ((False, 0.30), (True, 1.0)):   # faint where hidden, full where visible
+                (GL.glEnable if depth_pass else GL.glDisable)(GL.GL_DEPTH_TEST)
+                GL.glUniform1f(loc("alpha"), a)
+                for i, c in enumerate(AXIS_COLORS):
+                    GL.glUniform3f(loc("color"), *c)
+                    e = [0.0, 0.0, 0.0]
+                    e[i] = L
+                    GL.glBegin(GL.GL_LINES)
+                    GL.glVertexAttrib3f(0, 0.0, 0.0, 0.0)
+                    GL.glVertexAttrib3f(0, *e)
+                    GL.glEnd()
+            GL.glLineWidth(1.0)
+            GL.glDisable(GL.GL_BLEND)
+
+        GL.glDisableVertexAttribArray(0)
+        GL.glDisableVertexAttribArray(1)
+        GL.glDisableVertexAttribArray(2)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+        GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, 0)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+        self._last = (proj, view, W, H)
+        GL.glDisable(GL.GL_DEPTH_TEST)
+        GL.glUseProgram(0)
+        # leave GL the way Qt's QPainter expects it (the overlay text uses Qt's glyph textures)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, 0)

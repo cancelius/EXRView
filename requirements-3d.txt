@@ -1,0 +1,2 @@
+assimp-py==1.2.0
+usd-core==26.11

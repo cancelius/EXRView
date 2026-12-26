@@ -1,0 +1,405 @@
+"""Move / rotate / scale gizmo in the 3D view. Every change goes straight into the vertices
+(transforms are always applied); rotation and scale turn around each object's pivot.
+
+The gizmo is drawn with QPainter over the 3D view; the handles are hit-tested in screen space:
+move – three arrows and three plane squares; rotate – three rings; scale – three axes with boxes and
+a centre box for uniform scale. Axes are World (the file's X / Y / Z) or Local (each object's own,
+from the file and turned along when the object is rotated)."""
+
+import math
+
+import numpy as np
+
+AXIS_RGB = [(230, 70, 70), (120, 205, 60), (70, 130, 242)]
+HOVER_RGB = (255, 214, 60)
+SIZE_PX = 95.0
+ANGLE_STEPS = [1, 5, 10, 15, 30, 45, 90]
+SCALE_STEPS = [1, 5, 10, 25, 50]
+
+
+def rotation(axis, angle):
+    a = np.asarray(axis, np.float64)
+    a = a / (np.linalg.norm(a) or 1.0)
+    x, y, z = a
+    c, s, C = math.cos(angle), math.sin(angle), 1 - math.cos(angle)
+    return np.array([[c + x * x * C, x * y * C - z * s, x * z * C + y * s],
+                     [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
+                     [z * x * C - y * s, z * y * C + x * s, c + z * z * C]])
+
+
+def orthonormal(m):
+    """The rotation part of a 3×3 matrix (columns = axes), without scale or shear."""
+    try:
+        u, _s, vt = np.linalg.svd(np.asarray(m, np.float64))
+        r = u @ vt
+        if np.linalg.det(r) < 0:
+            u[:, -1] *= -1
+            r = u @ vt
+        return r
+    except np.linalg.LinAlgError:
+        return np.identity(3)
+
+
+class Gizmo:
+    def __init__(self, main):
+        self.main = main
+        self.mode = "select"              # select / move / rotate / scale
+        self.hover = None
+        self.drag = None
+
+    # ---------- where the gizmo is
+    def r3d(self):
+        return self.main.viewer.r3d
+
+    def targets(self):
+        """[(name, mesh indices, pivot, frame)] the gizmo works on, or [] (nothing to do)."""
+        mw = self.main
+        m = mw.viewer.model
+        if m is None:
+            return []
+        grp = mw._edit_groups()
+        if grp is None:                    # nothing selected: the whole model around its pivot
+            return [(None, list(range(len(m.meshes))), np.asarray(mw.model_pivot, np.float64), np.identity(3))]
+        return [(n, list(ix), np.asarray(mw._obj_pivot(n, ix), np.float64), mw._obj_frame(n, ix)) for n, ix in grp]
+
+    def active(self):
+        return self.mode != "select" and self.main.viewer.model is not None and bool(self.targets())
+
+    def origin_axes(self):
+        t = self.targets()
+        o = np.mean([x[2] for x in t], axis=0)
+        local = self.main.gizmo_local and len(t) >= 1
+        A = t[0][3] if local else np.identity(3)
+        return o, A
+
+    def world_size(self, o):
+        """Gizmo size in model units: SIZE_PX pixels at the gizmo's distance."""
+        r = self.r3d()
+        if not getattr(r, "_last", None):
+            return 1.0
+        _p, _v, W, H = r._last
+        eye_m = np.linalg.inv(r.model_matrix())[:3, :3] @ r._eye()     # the eye in model space
+        d = float(np.linalg.norm(eye_m - o)) or 1.0
+        wpp = 2 * d * math.tan(math.radians(r.FOV) / 2) / max(1.0, H)
+        return SIZE_PX * self.main.viewer.devicePixelRatioF() * wpp
+
+    def _proj(self, p):
+        r = self.r3d()
+        q = r._project(p)
+        if not q:
+            return None
+        dpr = self.main.viewer.devicePixelRatioF()
+        return np.array([q[0] / dpr, q[1] / dpr])
+
+    def ray(self, x, y):
+        """Model-space ray (origin, direction) through the logical pixel (x, y)."""
+        r = self.r3d()
+        proj, view, W, H = r._last
+        dpr = self.main.viewer.devicePixelRatioF()
+        inv = np.linalg.inv(proj @ view @ r.model_matrix())
+        nx, ny = x * dpr / W * 2 - 1, 1 - y * dpr / H * 2
+        a = inv @ np.array([nx, ny, -1.0, 1.0])
+        b = inv @ np.array([nx, ny, 1.0, 1.0])
+        o = a[:3] / a[3]
+        d = b[:3] / b[3] - o
+        return o, d / (np.linalg.norm(d) or 1.0)
+
+    @staticmethod
+    def _plane_hit(ro, rd, po, n):
+        den = float(np.dot(rd, n))
+        if abs(den) < 1e-6:
+            return None
+        t = float(np.dot(po - ro, n)) / den
+        return ro + rd * t
+
+    # ---------- handles in screen space
+    def handles(self):
+        """[(key, kind, screen points)] – kind: 'line', 'poly' (filled area) or 'ring'."""
+        o, A = self.origin_axes()
+        S = self.world_size(o)
+        out = []
+        po = self._proj(o)
+        if po is None:
+            return []
+        if self.mode in ("move", "scale"):
+            for i, k in enumerate("xyz"):
+                e = self._proj(o + A[:, i] * S)
+                if e is not None:
+                    out.append((k, "line", [po, e]))
+            if self.mode == "move":
+                for k, (i, j) in (("xy", (0, 1)), ("yz", (1, 2)), ("xz", (0, 2))):
+                    pts = [self._proj(o + (A[:, i] * a + A[:, j] * b) * S) for a, b in
+                           ((0.25, 0.25), (0.5, 0.25), (0.5, 0.5), (0.25, 0.5))]
+                    if all(p is not None for p in pts):
+                        out.append((k, "poly", pts))
+            else:
+                h = 7.0
+                out.append(("xyz", "poly", [po + (-h, -h), po + (h, -h), po + (h, h), po + (-h, h)]))
+        elif self.mode == "rotate":
+            for i, k in enumerate("xyz"):
+                u, v = A[:, (i + 1) % 3], A[:, (i + 2) % 3]
+                pts = [self._proj(o + (u * math.cos(t) + v * math.sin(t)) * S * 0.9)
+                       for t in np.linspace(0, 2 * math.pi, 65)]
+                if all(p is not None for p in pts):
+                    out.append((k, "ring", pts))
+        return out
+
+    def hit(self, x, y):
+        p = np.array([x, y], np.float64)
+        best, bd = None, 8.0
+        for key, kind, pts in self.handles():
+            if kind == "poly":
+                if _inside(p, pts):
+                    return key
+                continue
+            segs = zip(pts[:-1], pts[1:])
+            for a, b in segs:
+                d = _seg_dist(p, a, b)
+                if d < bd:
+                    best, bd = key, d
+        return best
+
+    # ---------- drawing (QPainter, logical pixels)
+    def paint(self, painter, dpr):
+        if not self.active():
+            return
+        from PySide6 import QtCore, QtGui
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        active = self.drag["key"] if self.drag else self.hover
+        for key, kind, pts in self.handles():
+            ax = "xyz".index(key[0]) if len(key) == 1 else None
+            col = HOVER_RGB if key == active else (AXIS_RGB[ax] if ax is not None else (230, 230, 230))
+            qc = QtGui.QColor(*col)
+            if kind == "line":
+                a, b = pts
+                painter.setPen(QtGui.QPen(qc, 3.0 if key == active else 2.2, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+                painter.drawLine(QtCore.QPointF(*a), QtCore.QPointF(*b))
+                d = b - a
+                ln = float(np.hypot(*d)) or 1.0
+                d = d / ln
+                nrm = np.array([-d[1], d[0]])
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(qc)
+                if self.mode == "move":            # arrow head
+                    tip = b + d * 12
+                    painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(*tip), QtCore.QPointF(*(b + nrm * 5)),
+                                                         QtCore.QPointF(*(b - nrm * 5))]))
+                else:                              # scale: a box at the end
+                    painter.drawRect(QtCore.QRectF(b[0] - 5, b[1] - 5, 10, 10))
+                painter.setBrush(QtCore.Qt.NoBrush)
+            elif kind == "poly":
+                qc2 = QtGui.QColor(qc)
+                qc2.setAlpha(150 if key == active else 70)
+                painter.setPen(QtGui.QPen(qc, 1.2))
+                painter.setBrush(qc2)
+                painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(*p) for p in pts]))
+                painter.setBrush(QtCore.Qt.NoBrush)
+            else:
+                painter.setPen(QtGui.QPen(qc, 3.0 if key == active else 2.0))
+                painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(*p) for p in pts]))
+        if self.drag and self.drag.get("text"):
+            o, _A = self.origin_axes()
+            po = self._proj(o)
+            if po is not None:
+                painter.setPen(QtGui.QColor(255, 214, 60))
+                painter.drawText(QtCore.QPointF(po[0] + 14, po[1] - 14), self.drag["text"])
+
+    # ---------- dragging
+    def press(self, x, y):
+        """Start dragging a handle under (x, y); True when the gizmo took the click."""
+        if not self.active():
+            return False
+        key = self.hit(x, y)
+        if key is None:
+            return False
+        m = self.main.viewer.model
+        o, A = self.origin_axes()
+        tg = self.targets()
+        idx = sorted({i for t in tg for i in t[1]})
+        snap = {i: (m.meshes[i].positions.astype(np.float64).copy(), m.meshes[i].normals.astype(np.float64).copy(),
+                    None if m.meshes[i].edges is None else m.meshes[i].edges.astype(np.float64).copy(),
+                    None if getattr(m.meshes[i], "node_pivot", None) is None else np.array(m.meshes[i].node_pivot))
+                for i in idx}
+        ro, rd = self.ray(x, y)
+        n = None
+        if self.mode == "move" and len(key) == 2:
+            n = A[:, 3 - "xyz".index(key[0]) - "xyz".index(key[1])]
+        elif self.mode == "rotate":
+            n = A[:, "xyz".index(key)]
+        start_hit = self._plane_hit(ro, rd, o, n) if n is not None else None
+        self.drag = {"key": key, "x": x, "y": y, "o": o, "A": A, "S": self.world_size(o), "targets": tg,
+                     "snap": snap, "n": n, "hit0": start_hit, "text": "",
+                     "pivots": (dict(self.main.obj_pivots), np.array(self.main.model_pivot)),
+                     "frames": dict(self.main.obj_frames)}
+        self.r3d().set_check_highlights([])
+        self.r3d().set_heat([])
+        return True
+
+    def move(self, x, y):
+        if not self.drag:
+            h = self.hit(x, y) if self.active() else None
+            if h != self.hover:
+                self.hover = h
+                self.main.viewer.update()
+            return
+        d = self.drag
+        mw = self.main
+        key, o, A = d["key"], d["o"], d["A"]
+        M = np.identity(3)
+        t = np.zeros(3)
+        if self.mode == "move":
+            if len(key) == 1:
+                a = A[:, "xyz".index(key)]
+                po, pe = self._proj(o), self._proj(o + a * d["S"])
+                if po is None or pe is None:
+                    return
+                sd = pe - po
+                L = float(np.hypot(*sd)) or 1.0
+                amount = float(np.dot(np.array([x - d["x"], y - d["y"]]), sd / L)) / L * d["S"]
+                if mw.snap_grid:
+                    st = self._grid_step()
+                    amount = round(amount / st) * st
+                t = a * amount
+                d["text"] = f"{key.upper()} {self._len(amount)}"
+            else:
+                ro, rd = self.ray(x, y)
+                h = self._plane_hit(ro, rd, o, d["n"])
+                if h is None or d["hit0"] is None:
+                    return
+                t = h - d["hit0"]
+                c = A.T @ t
+                if mw.snap_grid:
+                    st = self._grid_step()
+                    c = np.round(c / st) * st
+                t = A @ c
+                d["text"] = "  ".join(f"{k.upper()} {self._len(c['xyz'.index(k)])}" for k in key)
+        elif self.mode == "rotate":
+            a = A[:, "xyz".index(key)]
+            ro, rd = self.ray(x, y)
+            h = self._plane_hit(ro, rd, o, a)
+            if h is None or d["hit0"] is None or abs(float(np.dot(rd, a))) < 0.08:
+                ang = (x - d["x"] - (y - d["y"])) * 0.01      # ring seen edge-on: drag sideways
+            else:
+                v0, v1 = d["hit0"] - o, h - o
+                ang = math.atan2(float(np.dot(np.cross(v0, v1), a)), float(np.dot(v0, v1)))
+                d["acc"] = d.get("acc", 0.0)
+                prev = d.get("prev", 0.0)                     # unwrap past ±180°
+                dlt = ang - prev
+                if dlt > math.pi:
+                    dlt -= 2 * math.pi
+                elif dlt < -math.pi:
+                    dlt += 2 * math.pi
+                d["acc"] += dlt
+                d["prev"] = ang
+                ang = d["acc"]
+            deg = math.degrees(ang)
+            if mw.snap_angle:
+                deg = round(deg / mw.angle_step) * mw.angle_step
+            M = rotation(a, math.radians(deg))
+            d["text"] = f"{key.upper()} {deg:+.1f}°"
+            d["R"] = M
+        else:                                                 # scale
+            if key == "xyz":
+                f = max(0.01, 1.0 + ((x - d["x"]) - (y - d["y"])) / 120.0)
+                s = np.array([f, f, f])
+            else:
+                i = "xyz".index(key)
+                po, pe = self._proj(o), self._proj(o + A[:, i] * d["S"])
+                if po is None or pe is None:
+                    return
+                sd = pe - po
+                L = float(np.hypot(*sd)) or 1.0
+                f = max(0.01, 1.0 + float(np.dot(np.array([x - d["x"], y - d["y"]]), sd / L)) / L)
+                s = np.ones(3)
+                s[i] = f
+            if mw.snap_scale:
+                st = mw.scale_step / 100.0
+                f = max(st, round(f / st) * st)
+                s = np.where(s != 1.0, f, 1.0) if key != "xyz" else np.array([f, f, f])
+            M = A @ np.diag(s) @ A.T
+            d["text"] = f"{key.upper()} {f * 100:.0f} %"
+        self._apply(M, t)
+
+    def _apply(self, M, t):
+        """Set the vertices to (snapshot transformed by M around each target's pivot) + t."""
+        d = self.drag
+        m = self.main.viewer.model
+        mw = self.main
+        try:
+            Ninv = np.linalg.inv(M).T
+        except np.linalg.LinAlgError:
+            Ninv = np.identity(3)
+        flip = np.linalg.det(M) < 0
+        for name, ix, pv, _fr in d["targets"]:
+            for i in ix:
+                p0, n0, e0, np0 = d["snap"][i]
+                me = m.meshes[i]
+                me.positions = np.ascontiguousarray((p0 - pv) @ M.T + pv + t, np.float32)
+                nn = n0 @ Ninv.T
+                nn /= np.maximum(np.linalg.norm(nn, axis=1, keepdims=True), 1e-30)
+                me.normals = np.ascontiguousarray(nn, np.float32)
+                if e0 is not None:
+                    me.edges = np.ascontiguousarray((e0 - pv) @ M.T + pv + t, np.float32)
+                if np0 is not None:
+                    me.node_pivot = (np0 - pv) @ M.T + pv + t
+                if flip != d.get("flipped", False):
+                    pass
+            if name is not None:
+                mw.obj_pivots[name] = d["pivots"][0].get(name, pv) + t
+        if d["targets"] and d["targets"][0][0] is None:       # whole model: every object's pivot goes along
+            mp = d["pivots"][1]
+            mw.model_pivot = mp + t
+            for n, p in d["pivots"][0].items():
+                mw.obj_pivots[n] = (np.asarray(p) - mp) @ M.T + mp + t
+        r = self.r3d()
+        r.dirty_meshes |= {i for _n, ix, _p, _f in d["targets"] for i in ix}
+        d["M"], d["t"] = M, t
+        mw._update_pivot_marks()
+
+    def release(self):
+        if not self.drag:
+            return
+        d = self.drag
+        self.drag = None
+        changed = "M" in d and (np.any(np.abs(d["M"] - np.identity(3)) > 1e-12) or np.any(np.abs(d["t"]) > 0))
+        if not changed:
+            self.main.viewer.update()
+            return
+        mw = self.main
+        if self.mode == "rotate" and "R" in d:                # local axes turn with the object
+            for name, ix, _pv, fr in d["targets"]:
+                if name is not None:
+                    mw.obj_frames[name] = orthonormal(d["R"] @ fr)
+        mw.edit_undo.append(("xform", d["snap"], d["pivots"], d["frames"]))
+        mw._geometry_edited()
+
+    def _grid_step(self):
+        return float(getattr(self.r3d(), "grid_step", 0) or 1.0)
+
+    def _len(self, v):
+        mpu = self.main._effective_units()[0]
+        if mpu:
+            import model3d
+            return model3d.format_length(v * mpu)
+        return f"{v:.4g}"
+
+
+def _seg_dist(p, a, b):
+    ab = b - a
+    L = float(np.dot(ab, ab))
+    if L < 1e-9:
+        return float(np.hypot(*(p - a)))
+    t = max(0.0, min(1.0, float(np.dot(p - a, ab)) / L))
+    return float(np.hypot(*(p - (a + ab * t))))
+
+
+def _inside(p, pts):
+    inside = False
+    n = len(pts)
+    for i in range(n):
+        a, b = pts[i], pts[(i + 1) % n]
+        if (a[1] > p[1]) != (b[1] > p[1]):
+            xc = a[0] + (p[1] - a[1]) * (b[0] - a[0]) / ((b[1] - a[1]) or 1e-12)
+            if p[0] < xc:
+                inside = not inside
+    return inside

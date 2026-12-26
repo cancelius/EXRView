@@ -1,0 +1,6951 @@
+"""
+EXR View - a fast image sequence viewer for EXR renders.
+
+Run:  python exrview.py [file_or_folder]
+"""
+import bisect
+import json
+import collections
+import ctypes
+import os
+import sys
+import time
+
+import numpy as np
+from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtOpenGLWidgets import QOpenGLWidget
+from OpenGL import GL
+
+import core
+import color
+import model3d
+import view3d
+import exporter
+import packing
+import grade as gradelib
+import audio
+import rename
+import overlays
+import meshcheck
+import checker
+import model_export
+import gizmo
+
+APP_NAME = "EXR View"
+VERSION = "1.57.1"
+
+IMG_PATTERNS = " ".join("*" + x for x in sorted(core.IMAGE_EXTS)) + " *.EXR"
+VIDEO_PATTERNS = " ".join("*" + x for x in sorted(core.VIDEO_EXTS))
+MODEL_PATTERNS = " ".join("*" + x for x in sorted(model3d.MODEL_EXTS))
+VIEW_MODES = ["Linear (raw)", "sRGB", "Rec.709", "Gamma 2.2", "OCIO"]
+EYES = [("Full", (0.0, 0.0, 1.0, 1.0)),
+        ("Top eye", (0.0, 0.0, 1.0, 0.5)),
+        ("Bottom eye", (0.0, 0.5, 1.0, 1.0)),
+        ("Left half", (0.0, 0.0, 0.5, 1.0)),
+        ("Right half", (0.5, 0.0, 1.0, 1.0))]
+CHANNELS = ["RGB", "R", "G", "B", "A", "L"]
+
+VERT = """
+#version 120
+varying vec2 uv;
+void main() {
+    uv = gl_MultiTexCoord0.xy;
+    gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0);
+}
+"""
+
+FRAG_HEAD = """
+uniform sampler2D img;
+uniform sampler2D imgB;    // A|B difference: the second image
+uniform int diffMode;      // 1: show |A - B| * diffGain
+uniform int wipeSide;      // A|B wipe: 0 off, -1 keep the A side of the line, 1 keep the B side
+uniform vec2 wipeP;        // a point on the wipe line (window pixels, y up)
+uniform vec2 wipeN;        // line normal, pointing to the B side
+uniform float diffGain;
+uniform sampler3D lut;
+uniform float gain;
+uniform float gammaInv;
+uniform int mode;
+uniform int chan;
+uniform int nch;
+uniform int checker;
+uniform vec3 checkA;       // the two checker colours (display values); equal = solid background
+uniform vec3 checkB;
+uniform float checkSize;   // square size in screen pixels
+uniform float lo;
+uniform float hi;
+uniform float lutN;
+
+""" + gradelib.GLSL + """
+float srgb(float c) { c = max(c, 0.0); return c <= 0.0031308 ? 12.92 * c : 1.055 * pow(c, 1.0 / 2.4) - 0.055; }
+float r709(float c) { c = max(c, 0.0); return c < 0.018 ? 4.5 * c : 1.099 * pow(c, 0.45) - 0.099; }
+
+vec3 viewTransform(vec3 c) {
+    vec3 o;
+    if (mode == 0) o = c;
+    else if (mode == 1) o = vec3(srgb(c.r), srgb(c.g), srgb(c.b));
+    else if (mode == 2) o = vec3(r709(c.r), r709(c.g), r709(c.b));
+    else if (mode == 3) o = pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+    else {
+        vec3 x = (log2(max(c, vec3(0.0)) + exp2(lo)) - lo) / (hi - lo);
+        x = clamp(x, 0.0, 1.0) * ((lutN - 1.0) / lutN) + 0.5 / lutN;
+        o = texture3D(lut, x).rgb;
+    }
+    if (gammaInv != 1.0) o = pow(max(o, vec3(0.0)), vec3(gammaInv));
+    return lookCube(o);
+}
+
+vec4 shade(vec4 t) {
+    vec3 c;
+    float a = 1.0;
+    if (nch == 1) { c = vec3(t.r); }
+    else if (nch == 2) { c = vec3(t.r); a = t.g; }
+    else { c = t.rgb; if (nch == 4) a = t.a; }
+
+    if (chan == 4) return vec4(vec3(clamp(a, 0.0, 1.0)), 1.0);
+    if (chan == 1) c = vec3(c.r);
+    else if (chan == 2) c = vec3(c.g);
+    else if (chan == 3) c = vec3(c.b);
+    else if (chan == 5) c = vec3(dot(c, vec3(0.2126, 0.7152, 0.0722)));
+
+    if (checker == 1 && (nch == 4 || nch == 2)) {
+        // premultiplied EXR: un-premultiply, transform, composite over a checkerboard
+        float aa = clamp(a, 0.0, 1.0);
+        vec3 cu = a > 0.00001 ? c / a : vec3(0.0);
+        vec2 q = floor(gl_FragCoord.xy / checkSize);
+        float k = mod(q.x + q.y, 2.0);
+        vec3 bg = mix(checkA, checkB, k);
+        return vec4(mix(bg, viewTransform(grade(cu * gain)), aa), 1.0);
+    }
+    return vec4(viewTransform(grade(c * gain)), 1.0);
+}
+"""
+
+FRAG = "#version 120\n" + FRAG_HEAD + """
+varying vec2 uv;
+void main() {
+    if (wipeSide != 0 && dot(gl_FragCoord.xy - wipeP, wipeN) * float(wipeSide) < 0.0) discard;
+    vec4 c = texture2D(img, uv);
+    if (diffMode == 1) c = vec4(abs(c.rgb - texture2D(imgB, uv).rgb) * diffGain, 1.0);
+    gl_FragColor = shade(c);
+}
+"""
+
+# 360 view: every screen pixel is a view ray; the equirectangular frame is
+# sampled by longitude/latitude (we stand in the centre of the sphere).
+VERT_PANO = VERT.replace("#version 120", "#version 130")
+
+FRAG_PANO = "#version 130\n" + FRAG_HEAD + """
+varying vec2 uv;            // here: normalized screen position, -1..1
+uniform float yaw;
+uniform float pitch;
+uniform float tanHalf;      // tan(horizontal FOV / 2)
+uniform float aspect;       // width / height
+uniform vec4 eye;           // u0, v0, u1, v1 of the eye area in the texture
+const float PI = 3.14159265358979;
+
+void main() {
+    if (wipeSide != 0 && dot(gl_FragCoord.xy - wipeP, wipeN) * float(wipeSide) < 0.0) discard;
+    vec3 d = normalize(vec3(uv.x * tanHalf, uv.y * tanHalf / aspect, 1.0));
+    float cp = cos(pitch), sp = sin(pitch);
+    d = vec3(d.x, d.y * cp + d.z * sp, -d.y * sp + d.z * cp);
+    float cy = cos(yaw), sy = sin(yaw);
+    d = vec3(d.x * cy + d.z * sy, d.y, -d.x * sy + d.z * cy);
+    float lon = atan(d.x, d.z);
+    float lat = asin(clamp(d.y, -1.0, 1.0));
+    vec2 st = vec2(0.5 + lon / (2.0 * PI), 0.5 - lat / PI);
+    vec2 size = eye.zw - eye.xy;
+    // texture gradients without the jump at the left/right seam (no blurry line)
+    vec2 dx = dFdx(st), dy = dFdy(st);
+    float w = fract(st.x + 0.5);
+    float dxw = dFdx(w), dyw = dFdy(w);
+    if (abs(dxw) < abs(dx.x)) dx.x = dxw;
+    if (abs(dyw) < abs(dy.x)) dy.x = dyw;
+    vec4 c = textureGrad(img, eye.xy + st * size, dx * size, dy * size);
+    if (diffMode == 1)
+        c = vec4(abs(c.rgb - textureGrad(imgB, eye.xy + st * size, dx * size, dy * size).rgb) * diffGain, 1.0);
+    gl_FragColor = shade(c);
+}
+"""
+
+
+def _compile(src, kind):
+    sh = GL.glCreateShader(kind)
+    GL.glShaderSource(sh, src)
+    GL.glCompileShader(sh)
+    if not GL.glGetShaderiv(sh, GL.GL_COMPILE_STATUS):
+        raise RuntimeError(GL.glGetShaderInfoLog(sh).decode(errors="replace"))
+    return sh
+
+
+class Viewer(QOpenGLWidget):
+    pixelHover = QtCore.Signal(float, float)   # image coords (full-res pixels), or -1
+    zoomChanged = QtCore.Signal(float)
+    fileDropped = QtCore.Signal(str)
+    scrubStart = QtCore.Signal()
+    scrubMove = QtCore.Signal(float)     # horizontal drag as fraction of the view width
+    infoRequested = QtCore.Signal(QtCore.QPoint)
+    bg3d = (0.20, 0.205, 0.22)                           # 3D background (Settings in 3D)
+    modelClicked = QtCore.Signal(float, float, bool)      # physical pixels, Ctrl held
+    wipeMoved = QtCore.Signal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(QtCore.Qt.StrongFocus)
+        self.setAcceptDrops(True)
+        self.prog = None
+        self.tex = None
+        self.lut_tex = None
+        self.tex_shape = None
+        self.frame = None          # FrameData currently on GPU (or to upload)
+        self.dirty = False
+        # A|B compare: the second image and how the two are shown
+        self.frame_b = None
+        self.tex_b = None
+        self.tex_b_shape = None
+        self.dirty_b = False
+        self.cmp_mode = "off"      # off (one image) | wipe | side | diff
+        self.show_b = False        # in "off" mode: show B instead of A
+        self.wipe = 0.5            # wipe point x: fraction of the image (360 view: of the window)
+        self.wipe_y = 0.5          # wipe point y
+        self.wipe_ang = 0.0        # wipe line angle, radians; 0 = vertical, B on the right
+        self.diff_gain = 1.0
+        self.label_a = ""
+        self.label_b = ""
+        self.show_labels = True    # A / B name tags on the image
+        self.b_missing = ""        # text when B's frame for this position is missing or broken
+        self.hover_b = False       # the last hovered pixel belongs to B
+        self.wipe_drag = None      # None | "move" | "rot"
+        self.overlays = None       # overlays.Overlays (set by the main window)
+        self.guide_drag = None     # index of the guide being dragged
+        self.mouse_pos = None      # last mouse position (for the ruler marks)
+        self.side_swap = False     # side by side: B on the left
+        self.info_b = False        # the last right-click was on B
+        self.zoom = 1.0
+        self.pan = QtCore.QPointF(0, 0)
+        self.fit_mode = True
+        self.drag_start = None
+        self.pano = False          # 360 view
+        self.yaw = 0.0             # radians
+        self.pitch = 0.0
+        self.fov = 90.0            # horizontal, degrees
+        self.prog_pano = None
+        self.pano_error = None
+        self.r3d = view3d.ModelRenderer()   # simple 3D model viewer
+        self.model = None
+        self.model_error = None
+        self.mode = 1
+        self.gain = 1.0
+        self.gamma = 1.0
+        self.chan = 0
+        self.checker = False
+        self.check_a = (0.33, 0.33, 0.33)   # checker colours and square size (see CHECKER_STYLES)
+        self.check_b = (0.39, 0.39, 0.39)
+        self.check_size = 12.0
+        self.eye = EYES[0][1]
+        self.scrub_x0 = None
+        self.pending_lut = None
+        self.mode_b = None         # A|B: B's own view transform (None = same as A)
+        self.lut_b_tex = None      # B's own OCIO LUT (input space of B)
+        self.lut_b_n = 2.0
+        self.pending_lut_b = None
+        self.use_lut_b = False
+        self.b_colour_tag = ""     # shown next to B's name, e.g. "sRGB"
+        self.grade_vals = None     # colour adjust: (slope, offset, power, sat) or None
+        self.look_vals = None      # opened CDL (slope, offset, power, sat) or None
+        self.cube_data = None      # opened .cube LUT (n, n, n, 3) or None
+        self._cube_uploaded = None
+        self.cube_n = 2.0
+        self.grade_b = True        # also on B
+        self.lut_n = 2.0
+        self.overlay = QtWidgets.QLabel(self)
+        self.overlay.setStyleSheet("color:#ffd36b; background:rgba(0,0,0,150); padding:6px 10px; "
+                                   "border-radius:4px; font-size:13px;")
+        self.overlay.hide()
+        self.freeze_badge = QtWidgets.QLabel(self)
+        self.freeze_badge.setStyleSheet("color:#bfe3ff; background:rgba(20,60,100,190); padding:4px 9px; "
+                                        "border-radius:4px; font-size:12px; font-weight:bold;")
+        self.freeze_badge.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        self.freeze_badge.hide()
+        self.freeze_a = None       # frame number A is frozen at (shown with the names / in the badge)
+        self.freeze_b = None
+        self.hint = QtWidgets.QLabel(
+            "Drop an EXR file or folder here\nor press Ctrl+O", self)
+        self.hint.setAlignment(QtCore.Qt.AlignCenter)
+        self.hint.setStyleSheet("color:#777; font-size:16px; background:transparent;")
+
+    # ---- state setters ----
+    def set_frame(self, fd):
+        first = self.frame is None
+        self.frame = fd
+        self.dirty = True
+        self.hint.hide()
+        if (first or self.fit_mode) and not self.pano:
+            self.fit()
+        self.update()
+
+    def set_frame_b(self, fd):
+        first = self.frame_b is None
+        self.frame_b = fd
+        self.dirty_b = fd is not None
+        if first and fd is not None and self.fit_mode and not self.pano and self.cmp_mode == "side":
+            self.fit()                     # side by side is twice as wide: fit again
+        self.update()
+
+    def compare_active(self):
+        return self.frame_b is not None and self.cmp_mode in ("wipe", "side", "diff")
+
+    def _side(self):
+        return self.cmp_mode == "side" and self.frame_b is not None
+
+    def set_model(self, model):
+        self.model = model
+        self.r3d.set_model(model)
+        if model is not None:
+            self.hint.hide()
+        self.update()
+
+    def render_model_image(self, w, h, transparent=False, grid=True, axes=True):
+        """Render the current 3D view off-screen at w x h pixels -> QImage (labels included)."""
+        from PySide6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat
+        if self.model is None:
+            return None
+        r = self.r3d
+        self.makeCurrent()
+        try:
+            maxsz = int(GL.glGetIntegerv(GL.GL_MAX_RENDERBUFFER_SIZE))
+            k = min(1.0, maxsz / max(w, h))
+            w, h = max(1, int(w * k)), max(1, int(h * k))
+            fmt = QOpenGLFramebufferObjectFormat()
+            fmt.setAttachment(QOpenGLFramebufferObject.CombinedDepthStencil)
+            fmt.setSamples(4)
+            fbo = QOpenGLFramebufferObject(w, h, fmt)
+            fbo.bind()
+            GL.glViewport(0, 0, w, h)
+            if transparent:      # premultiplied alpha: an empty pixel must be (0,0,0,0)
+                GL.glClearColor(0.0, 0.0, 0.0, 0.0)
+            else:
+                GL.glClearColor(*self.bg3d, 1.0)
+            GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
+            keep = (r.show_grid, r.show_axes)
+            r.show_grid, r.show_axes = grid, axes
+            r.draw(w, h)
+            img = fbo.toImage()
+            fbo.release()
+            if axes:
+                scale = w / max(1.0, self.width() * self._dpr())
+                p = QtGui.QPainter(img)
+                r.paint_overlay(p, w, h, 1.0, gizmo=False, scale=max(1.0, scale))
+                p.end()
+            r.show_grid, r.show_axes = keep
+        finally:
+            self.doneCurrent()
+            self.update()
+        return img
+
+    def set_freeze_badge(self, text, bottom=False):
+        if text:
+            if self.freeze_badge.text() != text:
+                self.freeze_badge.setText(text)
+                self.freeze_badge.adjustSize()
+            self._freeze_bottom = bottom
+            self._place_freeze_badge()
+            if not self.freeze_badge.isVisible():
+                self.freeze_badge.show()
+        elif self.freeze_badge.isVisible():
+            self.freeze_badge.hide()
+
+    def _ruler_gap(self):
+        """Extra space at the top / left while the rulers are shown, so notes do not cover them."""
+        ov = self.overlays
+        return overlays.RULER if (ov is not None and ov.s["rulers"] and self.model is None and not self.pano) else 0
+
+    def _place_freeze_badge(self):
+        b = self.freeze_badge
+        if getattr(self, "_freeze_bottom", False):
+            b.move((self.width() - b.width()) // 2, self.height() - b.height() - 12)
+        else:
+            b.move(self.width() - b.width() - 12, 12 + self._ruler_gap())
+
+    def _update_freeze_badge(self, in_compare):
+        """Frozen info: next to the A / B names in compare, otherwise a small badge."""
+        fa, fb = self.freeze_a, self.freeze_b
+        if in_compare and self.show_labels:
+            self.set_freeze_badge("")          # shown with the names instead
+        elif in_compare:
+            parts = ([f"A frozen at frame {fa}"] if fa is not None else []) + \
+                    ([f"B frozen at frame {fb}"] if fb is not None else [])
+            self.set_freeze_badge("   ·   ".join(parts), bottom=True)
+        else:
+            self.set_freeze_badge(f"Frozen at frame {fa}" if fa is not None else "")
+
+    def set_overlay(self, text):
+        if text:
+            self.overlay.setText(text)
+            self.overlay.adjustSize()
+            g = self._ruler_gap()
+            self.overlay.move(12 + g, 12 + g)
+            self.overlay.show()
+        else:
+            self.overlay.hide()
+
+    def set_lut(self, lut):
+        self.pending_lut = lut
+        self.update()
+
+    def set_lut_b(self, lut):
+        self.pending_lut_b = lut
+        self.use_lut_b = lut is not None
+        self.update()
+
+    # ---- geometry ----
+    def _dpr(self):
+        return self.devicePixelRatioF()
+
+    def disp_size(self):
+        if not self.frame:
+            return 1.0, 1.0
+        u0, v0, u1, v1 = self.eye
+        w, h = self.frame.full_width * (u1 - u0), self.frame.full_height * (v1 - v0)
+        return (w * 2, h) if self._side() else (w, h)
+
+    def set_pano(self, on):
+        self.pano = bool(on)
+        if not self.pano and self.fit_mode:
+            self.fit()
+        self.zoomChanged.emit(self.zoom)
+        self.update()
+
+    def reset_pano(self):
+        self.yaw = self.pitch = 0.0
+        self.fov = 90.0
+        self.zoomChanged.emit(self.zoom)
+        self.update()
+
+    def set_fov(self, fov):
+        self.fov = max(10.0, min(150.0, fov))
+        self.zoomChanged.emit(self.zoom)
+        self.update()
+
+    def fit(self):
+        if self.model is not None:
+            self.r3d.fit()
+            self.update()
+            return
+        if self.pano:
+            self.reset_pano()
+            return
+        if not self.frame:
+            return
+        dw, dh = self.disp_size()
+        W, H = self.width() * self._dpr(), self.height() * self._dpr()
+        self.zoom = max(1e-4, min(W / dw, H / dh))
+        self.pan = QtCore.QPointF(0, 0)
+        self.fit_mode = True
+        self.zoomChanged.emit(self.zoom)
+        self.update()
+
+    def set_zoom(self, z, anchor=None):
+        if not self.frame:
+            return
+        if self.pano:
+            # 100% = one image pixel per screen pixel in the middle of the view
+            eye_w = self.frame.full_width * (self.eye[2] - self.eye[0])
+            W = self.width() * self._dpr()
+            self.set_fov(360.0 * W / max(1.0, eye_w * z))
+            return
+        z = max(0.01, min(64.0, z))
+        if anchor is not None:
+            # keep the image point under the cursor fixed
+            W, H = self.width() * self._dpr(), self.height() * self._dpr()
+            ax, ay = anchor.x() * self._dpr(), anchor.y() * self._dpr()
+            cx, cy = W / 2 + self.pan.x(), H / 2 + self.pan.y()
+            k = z / self.zoom
+            ncx, ncy = ax - (ax - cx) * k, ay - (ay - cy) * k
+            self.pan = QtCore.QPointF(ncx - W / 2, ncy - H / 2)
+        else:
+            self.pan *= z / self.zoom
+        self.zoom = z
+        self.fit_mode = False
+        self.zoomChanged.emit(self.zoom)
+        self.update()
+
+    def image_rect(self):
+        dw, dh = self.disp_size()
+        W, H = self.width() * self._dpr(), self.height() * self._dpr()
+        w, h = dw * self.zoom, dh * self.zoom
+        cx, cy = W / 2 + self.pan.x(), H / 2 + self.pan.y()
+        return cx - w / 2, cy - h / 2, w, h, W, H
+
+    # ---- GL ----
+    def initializeGL(self):
+        self.prog = GL.glCreateProgram()
+        GL.glAttachShader(self.prog, _compile(VERT, GL.GL_VERTEX_SHADER))
+        GL.glAttachShader(self.prog, _compile(FRAG, GL.GL_FRAGMENT_SHADER))
+        GL.glLinkProgram(self.prog)
+        if not GL.glGetProgramiv(self.prog, GL.GL_LINK_STATUS):
+            raise RuntimeError(GL.glGetProgramInfoLog(self.prog).decode(errors="replace"))
+        try:
+            self.prog_pano = GL.glCreateProgram()
+            GL.glAttachShader(self.prog_pano, _compile(VERT_PANO, GL.GL_VERTEX_SHADER))
+            GL.glAttachShader(self.prog_pano, _compile(FRAG_PANO, GL.GL_FRAGMENT_SHADER))
+            GL.glLinkProgram(self.prog_pano)
+            if not GL.glGetProgramiv(self.prog_pano, GL.GL_LINK_STATUS):
+                raise RuntimeError(GL.glGetProgramInfoLog(self.prog_pano).decode(errors="replace"))
+        except Exception as e:   # very old GPU/driver: 360 view not available
+            self.prog_pano = None
+            self.pano_error = str(e)
+        try:
+            self.r3d.init_gl()
+        except Exception as ex:
+            self.model_error = str(ex)
+        self.tex = GL.glGenTextures(1)
+        self.tex_b = GL.glGenTextures(1)
+        self.lut_tex = GL.glGenTextures(1)
+        self.lut_b_tex = GL.glGenTextures(1)
+        self.cube_tex = GL.glGenTextures(1)
+        ident = np.zeros((2, 2, 2, 3), np.float32)
+        for b in range(2):
+            for g in range(2):
+                for r in range(2):
+                    ident[b, g, r] = (r, g, b)
+        self._upload_lut(ident)
+
+    def _upload_cube(self):
+        """The opened .cube on texture unit 3 (only when it changed)."""
+        d = self.cube_data
+        if d is None or self._cube_uploaded is d:
+            return
+        n = d.shape[0]
+        GL.glActiveTexture(GL.GL_TEXTURE3)
+        GL.glBindTexture(GL.GL_TEXTURE_3D, self.cube_tex)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+        arr = np.ascontiguousarray(d, np.float32)
+        GL.glTexImage3D(GL.GL_TEXTURE_3D, 0, GL.GL_RGB32F, n, n, n, 0, GL.GL_RGB, GL.GL_FLOAT,
+                        ctypes.c_void_p(arr.ctypes.data))
+        for p in (GL.GL_TEXTURE_MIN_FILTER, GL.GL_TEXTURE_MAG_FILTER):
+            GL.glTexParameteri(GL.GL_TEXTURE_3D, p, GL.GL_LINEAR)
+        for p in (GL.GL_TEXTURE_WRAP_S, GL.GL_TEXTURE_WRAP_T, GL.GL_TEXTURE_WRAP_R):
+            GL.glTexParameteri(GL.GL_TEXTURE_3D, p, GL.GL_CLAMP_TO_EDGE)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        self._cube_keep = arr
+        self._cube_uploaded = d
+        self.cube_n = float(n)
+
+    def _upload_lut(self, lut, b=False):
+        n = lut.shape[0]
+        GL.glActiveTexture(GL.GL_TEXTURE1)
+        GL.glBindTexture(GL.GL_TEXTURE_3D, self.lut_b_tex if b else self.lut_tex)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+        GL.glTexImage3D(GL.GL_TEXTURE_3D, 0, GL.GL_RGB32F, n, n, n, 0, GL.GL_RGB, GL.GL_FLOAT,
+                        ctypes.c_void_p(lut.ctypes.data))
+        for p in (GL.GL_TEXTURE_MIN_FILTER, GL.GL_TEXTURE_MAG_FILTER):
+            GL.glTexParameteri(GL.GL_TEXTURE_3D, p, GL.GL_LINEAR)
+        for p in (GL.GL_TEXTURE_WRAP_S, GL.GL_TEXTURE_WRAP_T, GL.GL_TEXTURE_WRAP_R):
+            GL.glTexParameteri(GL.GL_TEXTURE_3D, p, GL.GL_CLAMP_TO_EDGE)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        if b:
+            self.lut_b_n = float(n)
+        else:
+            self.lut_n = float(n)
+
+    def _upload_frame(self, fd, b=False):
+        px = fd.pixels
+        h, w, n = px.shape
+        fmt = {1: GL.GL_RED, 2: GL.GL_RG, 3: GL.GL_RGB, 4: GL.GL_RGBA}[n]
+        ifmt = {1: GL.GL_R16F, 2: GL.GL_RG16F, 3: GL.GL_RGB16F, 4: GL.GL_RGBA16F}[n]
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self.tex_b if b else self.tex)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+        ptr = ctypes.c_void_p(px.ctypes.data)
+        shape = self.tex_b_shape if b else self.tex_shape
+        if shape != (w, h, n):
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, ifmt, w, h, 0, fmt, GL.GL_HALF_FLOAT, ptr)
+            if b:
+                self.tex_b_shape = (w, h, n)
+            else:
+                self.tex_shape = (w, h, n)
+        else:
+            GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, w, h, fmt, GL.GL_HALF_FLOAT, ptr)
+        GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+
+    def paintGL(self):
+        GL.glClearColor(0.16, 0.16, 0.17, 1.0)
+        GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+        if self.pending_lut is not None:
+            self._upload_lut(self.pending_lut)
+            self.pending_lut = None
+        if self.pending_lut_b is not None:
+            self._upload_lut(self.pending_lut_b, b=True)
+            self.pending_lut_b = None
+        if self.model is not None:
+            GL.glClearColor(*self.bg3d, 1.0)
+            GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+            dpr = self._dpr()
+            self.r3d.draw(self.width() * dpr, self.height() * dpr)
+            p = QtGui.QPainter(self)
+            self.r3d.paint_overlay(p, self.width(), self.height(), dpr)
+            p.end()
+            return
+        if not self.frame or self.frame.pixels is None:
+            return
+        if self.dirty:
+            self._upload_frame(self.frame)
+            self.dirty = False
+        fb = self.frame_b if (self.frame_b is not None and self.frame_b.pixels is not None) else None
+        if self.dirty_b and fb is not None:
+            self._upload_frame(fb, b=True)
+            self.dirty_b = False
+
+        pano = self.pano and self.prog_pano is not None
+        x, y, w, h, W, H = self.image_rect()
+        mode = self.cmp_mode if fb is not None else "off"
+        if self.b_missing and mode == "diff":
+            mode = "off"                   # nothing to subtract: show A with the warning
+        A = (self.tex, self.frame)
+        B = (self.tex_b, fb)
+        if mode == "off":
+            passes = [(B if (self.show_b and fb is not None) else A, None, None, False)]
+        elif mode == "diff":
+            passes = [(A, None, None, True)]
+        elif mode == "wipe":
+            passes = [(A, -1, None, False), (B, 1, None, False)]
+        else:   # side by side
+            L, R = (B, A) if self.side_swap else (A, B)
+            if pano:
+                hw = int(W) // 2
+                passes = [(L, None, (0, 0, hw, int(H)), False), (R, None, (hw, 0, int(W) - hw, int(H)), False)]
+            else:
+                passes = [(L, None, ("left",), False), (R, None, ("right",), False)]
+        for (tex, fd), side, vp, diff in passes:
+            if self.b_missing and tex == self.tex_b and not (mode == "off" and self.show_b):
+                continue                   # B frame missing: leave its side empty
+            if self.b_missing and mode == "off" and self.show_b:
+                continue
+            if vp is not None and vp[0] != "left" and vp[0] != "right":
+                GL.glViewport(*vp)
+            self._draw_pass(tex, fd, pano, diff, vp, x, y, w, h, W, H, side or 0)
+            GL.glViewport(0, 0, int(W), int(H))
+        GL.glUseProgram(0)
+        in_cmp = bool(self.compare_active() or (fb is not None and self.label_b) or self.b_missing)
+        self._update_freeze_badge(in_cmp)
+        self._paint_view_aids(pano)            # overlays first, so the A / B names stay readable on top
+        if in_cmp:
+            self._paint_compare_overlay(mode, pano, x, y, w, h, W, H)
+
+    # ---- overlays, rulers and guides ----
+    def img_dims(self):
+        if not self.frame:
+            return 1.0, 1.0
+        u0, v0, u1, v1 = self.eye
+        return self.frame.full_width * (u1 - u0), self.frame.full_height * (v1 - v0)
+
+    def image_rects(self):
+        """The shown image(s) on screen in logical px: one, or two side by side."""
+        x, y, w, h, W, H = self.image_rect()
+        d = self._dpr()
+        if self._side():
+            return [QtCore.QRectF(x / d, y / d, w / 2 / d, h / d), QtCore.QRectF((x + w / 2) / d, y / d, w / 2 / d, h / d)]
+        return [QtCore.QRectF(x / d, y / d, w / d, h / d)]
+
+    def _paint_view_aids(self, pano):
+        ov = self.overlays
+        if ov is None or not (ov.s["on"] or ov.s["rulers"] or (ov.s["guides_on"] and ov.guides)):
+            return
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        vw, vh = self.width(), self.height()
+        rects = self.image_rects()
+        iw, ih = self.img_dims()
+        overlays.paint_overlays(p, ov, rects, pano, vw, vh)
+        if not pano:
+            overlays.paint_guides(p, ov, rects, iw, ih, vw, vh, self.guide_drag)
+            if ov.s["rulers"]:
+                overlays.paint_rulers(p, rects[0], iw, ih, vw, vh, self.mouse_pos)
+                if self.guide_drag is not None and self.guide_drag < len(ov.guides):
+                    o, pos = ov.guides[self.guide_drag]
+                    txt = f"{'x' if o == 'v' else 'y'} {pos:g}"
+                    mp = self.mouse_pos or QtCore.QPointF(40, 40)
+                    fm = p.fontMetrics()
+                    r = QtCore.QRectF(mp.x() + 12, mp.y() + 12, fm.horizontalAdvance(txt) + 10, fm.height() + 4)
+                    p.fillRect(r, QtGui.QColor(0, 0, 0, 190))
+                    p.setPen(QtGui.QColor(95, 215, 255))
+                    p.drawText(r, QtCore.Qt.AlignCenter, txt)
+        p.end()
+
+    def _guide_tools(self):
+        return (self.overlays is not None and self.model is None and not self.pano and self.frame is not None)
+
+    def guide_at(self, mx, my):
+        """Index of the guide under the mouse, or None."""
+        ov = self.overlays
+        if not self._guide_tools() or not ov.s["guides_on"] or not ov.guides:
+            return None
+        iw, ih = self.img_dims()
+        best = None
+        for k, (o, pos) in enumerate(ov.guides):
+            for r in self.image_rects():
+                v = overlays.guide_screen_pos(o, pos, r, iw, ih)
+                d = abs((mx if o == "v" else my) - v)
+                if d <= overlays.GUIDE_HIT and (best is None or d < best[0]):
+                    best = (d, k)
+        return best[1] if best else None
+
+    def _guide_value(self, o, mx, my, exact=False):
+        iw, ih = self.img_dims()
+        rects = self.image_rects()
+        r = rects[-1] if (len(rects) > 1 and mx >= rects[1].left()) else rects[0]
+        if o == "v":
+            v = (mx - r.left()) / max(1e-6, r.width()) * iw
+        else:
+            v = (my - r.top()) / max(1e-6, r.height()) * ih
+        return round(v, 1) if exact else float(round(v))
+
+    def clear_guides(self):
+        if self.overlays is not None:
+            self.overlays.guides = []
+            self.overlays.save()
+            self.update()
+
+    def new_guide_dialog(self, orient="v", pos=None, index=None):
+        if self.overlays is None or not self.frame:
+            return
+        iw, ih = self.img_dims()
+        if pos is None:
+            pos = iw / 2 if orient == "v" else ih / 2
+        dlg = overlays.GuideDialog(self, orient, pos, iw, ih, existing=index is not None)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        ov = self.overlays
+        if dlg.deleted and index is not None:
+            del ov.guides[index]
+        elif index is not None:
+            ov.guides[index] = dlg.value()
+        else:
+            ov.guides.append(dlg.value())
+            ov.s["guides_on"] = True
+        ov.save()
+        self.update()
+
+    def _draw_pass(self, tex, fd, pano, diff, vp, x, y, w, h, W, H, side=0):
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+        if pano:
+            minf, magf = GL.GL_LINEAR_MIPMAP_LINEAR, GL.GL_LINEAR
+        else:
+            # texel size on screen decides filtering
+            texel = self.zoom * fd.full_width / max(1, fd.width)
+            if texel >= 2.0:
+                minf, magf = GL.GL_NEAREST, GL.GL_NEAREST
+            elif texel >= 1.0:
+                minf, magf = GL.GL_LINEAR, GL.GL_LINEAR
+            else:
+                minf, magf = GL.GL_LINEAR_MIPMAP_LINEAR, GL.GL_LINEAR
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, minf)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, magf)
+        if diff:
+            GL.glActiveTexture(GL.GL_TEXTURE2)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self.tex_b)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, minf)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, magf)
+        is_b = tex == self.tex_b and not diff
+        mode = self.mode_b if (is_b and self.mode_b is not None) else self.mode
+        b_lut = is_b and mode == 4 and self.use_lut_b
+        GL.glActiveTexture(GL.GL_TEXTURE1)
+        GL.glBindTexture(GL.GL_TEXTURE_3D, self.lut_b_tex if b_lut else self.lut_tex)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+
+        p = self.prog_pano if pano else self.prog
+        GL.glUseProgram(p)
+        loc = lambda n: GL.glGetUniformLocation(p, n)
+        GL.glUniform1i(loc("img"), 0)
+        GL.glUniform1i(loc("lut"), 1)
+        GL.glUniform1i(loc("imgB"), 2)
+        GL.glUniform1i(loc("diffMode"), 1 if diff else 0)
+        g_on = self.grade_vals is not None and not diff and (not is_b or self.grade_b)
+        GL.glUniform1i(loc("gradeOn"), 1 if g_on else 0)
+        if g_on:
+            s, o, pw, sat = self.grade_vals
+            GL.glUniform3f(loc("gSlope"), *s)
+            GL.glUniform3f(loc("gOffset"), *o)
+            GL.glUniform3f(loc("gPower"), *pw)
+            GL.glUniform1f(loc("gSat"), sat)
+        GL.glUniform1i(loc("lookOn"), 1 if (g_on and self.look_vals is not None) else 0)
+        if g_on and self.look_vals is not None:
+            s, o, pw, sat = self.look_vals
+            GL.glUniform3f(loc("lSlope"), *s)
+            GL.glUniform3f(loc("lOffset"), *o)
+            GL.glUniform3f(loc("lPower"), *pw)
+            GL.glUniform1f(loc("lSat"), sat)
+        cube_on = g_on and self.cube_data is not None
+        if cube_on:
+            self._upload_cube()
+            GL.glActiveTexture(GL.GL_TEXTURE3)
+            GL.glBindTexture(GL.GL_TEXTURE_3D, self.cube_tex)
+            GL.glActiveTexture(GL.GL_TEXTURE0)
+            GL.glUniform1f(loc("cubeN"), self.cube_n)
+        GL.glUniform1i(loc("cubeLut"), 3)
+        GL.glUniform1i(loc("cubeOn"), 1 if cube_on else 0)
+        GL.glUniform1i(loc("wipeSide"), int(side))
+        if side:
+            (px, py), (nx, ny), _ = self.wipe_geom(device=True)
+            GL.glUniform2f(loc("wipeP"), px, H - py)      # window coordinates have y up
+            GL.glUniform2f(loc("wipeN"), nx, -ny)
+        GL.glUniform1f(loc("diffGain"), float(self.diff_gain))
+        GL.glUniform1f(loc("gain"), self.gain)
+        GL.glUniform1f(loc("gammaInv"), 1.0 / max(0.01, self.gamma))
+        GL.glUniform1i(loc("mode"), mode)
+        GL.glUniform1i(loc("chan"), self.chan)
+        GL.glUniform1i(loc("nch"), 3 if diff else fd.nch)
+        GL.glUniform1i(loc("checker"), 1 if self.checker else 0)
+        GL.glUniform3f(loc("checkA"), *self.check_a)
+        GL.glUniform3f(loc("checkB"), *self.check_b)
+        GL.glUniform1f(loc("checkSize"), float(self.check_size) * self.devicePixelRatioF())
+        GL.glUniform1f(loc("lo"), color.SHAPER_LO)
+        GL.glUniform1f(loc("hi"), color.SHAPER_HI)
+        GL.glUniform1f(loc("lutN"), self.lut_b_n if b_lut else self.lut_n)
+
+        if pano:
+            import math
+            vw, vh = (vp[2], vp[3]) if vp is not None else (W, H)
+            GL.glUniform1f(loc("yaw"), self.yaw)
+            GL.glUniform1f(loc("pitch"), self.pitch)
+            GL.glUniform1f(loc("tanHalf"), math.tan(math.radians(self.fov) / 2))
+            GL.glUniform1f(loc("aspect"), vw / max(1.0, vh))
+            GL.glUniform4f(loc("eye"), *self.eye)
+            GL.glBegin(GL.GL_QUADS)
+            GL.glTexCoord2f(-1, 1); GL.glVertex2f(-1, 1)
+            GL.glTexCoord2f(1, 1); GL.glVertex2f(1, 1)
+            GL.glTexCoord2f(1, -1); GL.glVertex2f(1, -1)
+            GL.glTexCoord2f(-1, -1); GL.glVertex2f(-1, -1)
+            GL.glEnd()
+            return
+
+        def ndc(px, py):
+            return 2.0 * px / W - 1.0, 1.0 - 2.0 * py / H
+
+        if vp is not None and vp[0] == "left":
+            w = w / 2
+        elif vp is not None and vp[0] == "right":
+            x, w = x + w / 2, w / 2
+        u0, v0, u1, v1 = self.eye
+        x0, y0 = ndc(x, y)
+        x1, y1 = ndc(x + w, y + h)
+        GL.glBegin(GL.GL_QUADS)
+        GL.glTexCoord2f(u0, v0); GL.glVertex2f(x0, y0)
+        GL.glTexCoord2f(u1, v0); GL.glVertex2f(x1, y0)
+        GL.glTexCoord2f(u1, v1); GL.glVertex2f(x1, y1)
+        GL.glTexCoord2f(u0, v1); GL.glVertex2f(x0, y1)
+        GL.glEnd()
+
+    WIPE_KNOB = 70     # distance of the rotate handle from the wipe centre, logical pixels
+
+    def wipe_geom(self, device=False):
+        """(point, normal towards B, line direction) of the wipe line, in logical or device pixels."""
+        import math
+        x, y, w, h, W, H = self.image_rect()
+        if self.pano and self.prog_pano is not None:
+            px, py = self.wipe * W, self.wipe_y * H
+        else:
+            px, py = x + self.wipe * w, y + self.wipe_y * h
+        k = 1.0 if device else 1.0 / self._dpr()
+        a = self.wipe_ang
+        return (px * k, py * k), (math.cos(a), math.sin(a)), (-math.sin(a), math.cos(a))
+
+    def wipe_hit(self, mx, my):
+        """'rot' near the rotate handle, 'move' near the centre or the line, else None."""
+        if self.cmp_mode != "wipe" or self.frame_b is None or self.model is not None:
+            return None
+        (px, py), (nx, ny), (dx, dy) = self.wipe_geom()
+        kx, ky = px + dx * self.WIPE_KNOB, py + dy * self.WIPE_KNOB
+        if (mx - kx) ** 2 + (my - ky) ** 2 <= 10 ** 2:
+            return "rot"
+        if (mx - px) ** 2 + (my - py) ** 2 <= 11 ** 2:
+            return "move"
+        if abs((mx - px) * nx + (my - py) * ny) <= 6:
+            return "move"
+        return None
+
+    def is_b_at(self, mx, my):
+        """True when the image under this widget position is B (A|B compare)."""
+        if self.frame_b is None or self.model is not None:
+            return False
+        if self.cmp_mode == "off":
+            return self.show_b
+        if self.cmp_mode == "wipe":
+            return self.wipe_side_b(mx, my)
+        if self.cmp_mode == "side":
+            if self.pano and self.prog_pano is not None:
+                return (mx >= self.width() / 2) != self.side_swap
+            x, y, w, h, W, H = self.image_rect()
+            return ((mx * self._dpr() - x) / max(1.0, w) >= 0.5) != self.side_swap
+        return False
+
+    def wipe_side_b(self, mx, my):
+        (px, py), (nx, ny), _ = self.wipe_geom()
+        return (mx - px) * nx + (my - py) * ny > 0
+
+    def reset_wipe(self, angle=0.0):
+        self.wipe, self.wipe_y, self.wipe_ang = 0.5, 0.5, angle
+        self.update()
+
+    def _paint_compare_overlay(self, mode, pano, x, y, w, h, W, H):
+        # reset what QPainter's text drawing depends on (see the 3D overlay)
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+        dpr = self._dpr()
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        f = p.font()
+        f.setPointSizeF(9.5)
+        f.setBold(True)
+        p.setFont(f)
+        vw, vh = self.width(), self.height()
+
+        def tag(text, px, py, right=False):
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(text) + 14
+            rx = px - tw if right else px
+            rect = QtCore.QRectF(rx, py, tw, fm.height() + 6)
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(QtGui.QColor(0, 0, 0, 160))
+            p.drawRoundedRect(rect, 4, 4)
+            p.setPen(QtGui.QColor(255, 214, 107))
+            p.drawText(rect, QtCore.Qt.AlignCenter, text)
+
+        la = "A  " + self.label_a if self.label_a else "A"
+        lb = "B  " + self.label_b if self.label_b else "B"
+        if self.freeze_a is not None:
+            la += f"  · frozen at {self.freeze_a}"
+        if self.freeze_b is not None:
+            lb += f"  · frozen at {self.freeze_b}"
+        if self.b_colour_tag:
+            lb += "  · " + self.b_colour_tag
+        if not self.show_labels:
+            tag = lambda *a, **k: None
+        if mode == "off":
+            tag(lb if self.show_b else la, 10, 10)
+        elif mode == "diff":
+            g = f"  ×{self.diff_gain:g}" if self.diff_gain != 1 else ""
+            tag(f"Difference |A − B|{g}", 10, 10)
+        elif mode == "wipe":
+            (cx, cy), (nx, ny), (dx, dy) = self.wipe_geom()
+            clip = QtCore.QRectF(0, 0, vw, vh) if pano else \
+                QtCore.QRectF(x / dpr, y / dpr, w / dpr, h / dpr).intersected(QtCore.QRectF(0, 0, vw, vh))
+            L = (vw + vh) * 4
+            p1, p2 = QtCore.QPointF(cx - dx * L, cy - dy * L), QtCore.QPointF(cx + dx * L, cy + dy * L)
+            p.save()
+            p.setClipRect(clip)
+            p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 140), 3))
+            p.drawLine(p1, p2)
+            p.setPen(QtGui.QPen(QtGui.QColor(255, 214, 107), 1.2))
+            p.drawLine(p1, p2)
+            p.restore()
+            gold, dark = QtGui.QColor(255, 214, 107), QtGui.QPen(QtGui.QColor(0, 0, 0, 170), 1)
+            p.setPen(dark)
+            p.setBrush(gold)
+            p.drawEllipse(QtCore.QPointF(cx, cy), 7, 7)                    # move handle
+            kx, ky = cx + dx * self.WIPE_KNOB, cy + dy * self.WIPE_KNOB
+            p.setPen(QtGui.QPen(gold, 2))
+            p.setBrush(QtGui.QColor(0, 0, 0, 120))
+            p.drawEllipse(QtCore.QPointF(kx, ky), 6, 6)                    # rotate handle
+            if self.show_labels:
+                # each name goes into the corner of its own side that is farthest from the line
+                fm = p.fontMetrics()
+                th = fm.height() + 6
+                r = clip.adjusted(8, 8, -8, -8)
+                corners = [(r.left(), r.top(), False, False), (r.right(), r.top(), True, False),
+                           (r.left(), r.bottom(), False, True), (r.right(), r.bottom(), True, True)]
+                used = None
+                for text, s in ((la, -1), (lb, 1)):
+                    best = None
+                    for k, (qx, qy, right, bottom) in enumerate(corners):
+                        dist = ((qx - cx) * nx + (qy - cy) * ny) * s
+                        if k != used and (best is None or dist > best[0]):
+                            best = (dist, k, qx, qy, right, bottom)
+                    _, k, qx, qy, right, bottom = best
+                    used = k
+                    tag(text, qx, qy - th if bottom else qy, right=right)
+        else:
+            if self.side_swap:
+                la, lb = lb, la
+            if pano:
+                tag(la, 10, 10)
+                tag(lb, vw / 2 + 10, 10)
+                p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0), 2))
+                p.drawLine(QtCore.QPointF(vw / 2, 0), QtCore.QPointF(vw / 2, vh))
+            else:
+                tag(la, max(4, x / dpr + 6), max(4, y / dpr + 6))
+                tag(lb, max(4, (x + w / 2) / dpr + 6), max(4, y / dpr + 6))
+        if self.b_missing:
+            fm = p.fontMetrics()
+            text = "⚠ " + self.b_missing
+            tw = fm.horizontalAdvance(text) + 18
+            rect = QtCore.QRectF((vw - tw) / 2, vh - fm.height() - 22, tw, fm.height() + 10)
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(QtGui.QColor(179, 38, 30, 230))
+            p.drawRoundedRect(rect, 4, 4)
+            p.setPen(QtGui.QColor(255, 255, 255))
+            p.drawText(rect, QtCore.Qt.AlignCenter, text)
+        p.end()
+
+    def resizeGL(self, w, h):
+        self.hint.setGeometry(0, 0, self.width(), self.height())
+        if self.freeze_badge.isVisible():
+            self._place_freeze_badge()
+        if self.fit_mode and not self.pano and self.model is None:
+            self.fit()                       # images refit; a 3D camera keeps its view on resize
+
+    # ---- mouse ----
+    def wheelEvent(self, e):
+        steps = e.angleDelta().y() / 120.0
+        if steps:
+            if self.model is not None:
+                self.r3d.zoom(steps)
+                self.update()
+            elif self.pano:
+                self.set_fov(self.fov / (1.15 ** steps))
+            else:
+                self.set_zoom(self.zoom * (1.25 ** steps), e.position())
+
+    def mousePressEvent(self, e):
+        alt = bool(e.modifiers() & QtCore.Qt.AltModifier)
+        mx, my = e.position().x(), e.position().y()
+        ov = self.overlays
+        if e.button() == QtCore.Qt.RightButton and self.guide_at(mx, my) is not None:
+            k = self.guide_at(mx, my)
+            menu = QtWidgets.QMenu(self)
+            menu.addAction("Set position…").triggered.connect(
+                lambda: self.new_guide_dialog(ov.guides[k][0], ov.guides[k][1], k))
+            menu.addAction("Delete guide").triggered.connect(lambda: (ov.guides.pop(k), ov.save(), self.update()))
+            menu.addAction("Delete all guides").triggered.connect(self.clear_guides)
+            menu.exec(e.globalPosition().toPoint())
+            return
+        if e.button() == QtCore.Qt.LeftButton and self._guide_tools():
+            if ov.s["rulers"] and (my < overlays.RULER or mx < overlays.RULER) and not (
+                    my < overlays.RULER and mx < overlays.RULER):
+                o = "h" if my < overlays.RULER else "v"       # top ruler: horizontal guide, left: vertical
+                ov.guides.append((o, self._guide_value(o, mx, my)))
+                ov.s["guides_on"] = True
+                self.guide_drag = len(ov.guides) - 1
+                self.update()
+                return
+            k = self.guide_at(mx, my)
+            if k is not None and not ov.s["guides_locked"]:
+                self.guide_drag = k
+                return
+        if e.button() == QtCore.Qt.RightButton:
+            self.info_b = self.is_b_at(e.position().x(), e.position().y())
+            self.infoRequested.emit(e.globalPosition().toPoint())
+            return
+        if self.model is not None:
+            g = getattr(self, "gizmo", None)
+            if e.button() == QtCore.Qt.LeftButton and g is not None and not alt and \
+                    g.press(e.position().x(), e.position().y()):
+                self.gizmo_drag = True                    # a gizmo handle took the click
+                self.click3d = None
+                return
+            # 3D: left = orbit, middle / Alt+left / Shift+left = pan
+            shift = bool(e.modifiers() & QtCore.Qt.ShiftModifier)
+            if e.button() in (QtCore.Qt.LeftButton, QtCore.Qt.MiddleButton):
+                pan = e.button() == QtCore.Qt.MiddleButton or alt or shift
+                self.drag3d = ("pan" if pan else "orbit")
+                self.look_last = e.position()
+                self.click3d = (e.position(), e.button() == QtCore.Qt.LeftButton and not (alt or shift))
+            return
+        if e.button() == QtCore.Qt.MiddleButton or (e.button() == QtCore.Qt.LeftButton and alt):
+            self.drag_start = (e.position(), QtCore.QPointF(self.pan), self.yaw, self.pitch)
+            self.look_last = e.position()
+        elif e.button() == QtCore.Qt.LeftButton and self.wipe_hit(e.position().x(), e.position().y()):
+            self.wipe_drag = self.wipe_hit(e.position().x(), e.position().y())   # move / rotate the wipe line
+        elif e.button() == QtCore.Qt.LeftButton:
+            self.scrub_x0 = e.position().x()
+            self.scrub_last = self.scrub_x0
+            self.scrub_accum = 0.0
+            self.scrubStart.emit()
+
+    def _wrap_cursor(self, pos):
+        """Endless dragging: jump the cursor to the other side at the window edges."""
+        w, h, m = max(1, self.width()), max(1, self.height()), 6
+        nx, ny = pos.x(), pos.y()
+        if w > 8 * m:
+            if nx <= m:
+                nx = w - 1 - 3 * m
+            elif nx >= w - 1 - m:
+                nx = 3 * m
+        if h > 8 * m:
+            if ny <= m:
+                ny = h - 1 - 3 * m
+            elif ny >= h - 1 - m:
+                ny = 3 * m
+        if (nx, ny) != (pos.x(), pos.y()):
+            self.look_last = QtCore.QPointF(nx, ny)
+            QtGui.QCursor.setPos(self.mapToGlobal(QtCore.QPoint(int(nx), int(ny))))
+
+    def mouseMoveEvent(self, e):
+        if self.model is not None:
+            g = getattr(self, "gizmo", None)
+            if getattr(self, "gizmo_drag", False) and g is not None:
+                g.move(e.position().x(), e.position().y())
+                self.update()
+                return
+            if g is not None and not getattr(self, "drag3d", None):
+                g.move(e.position().x(), e.position().y())      # hover highlight
+            if getattr(self, "drag3d", None):
+                pos = e.position()
+                dx, dy = pos.x() - self.look_last.x(), pos.y() - self.look_last.y()
+                self.look_last = pos
+                if abs(dx) < self.width() * 0.5 and abs(dy) < self.height() * 0.5:
+                    if self.drag3d == "orbit":
+                        self.r3d.orbit(dx, dy)
+                    else:
+                        self.r3d.pan(dx, dy, self.height())
+                    self.update()
+                    self._wrap_cursor(pos)
+            return
+        ov = self.overlays
+        if ov is not None and (ov.s["rulers"] or self.guide_drag is not None):
+            self.mouse_pos = e.position()
+            self.update()
+        if self.guide_drag is not None and ov is not None and self.guide_drag < len(ov.guides):
+            o = ov.guides[self.guide_drag][0]
+            exact = bool(e.modifiers() & QtCore.Qt.ShiftModifier)
+            ov.guides[self.guide_drag] = (o, self._guide_value(o, e.position().x(), e.position().y(), exact))
+            self.update()
+            return
+        if ov is not None and self.wipe_drag is None and self.scrub_x0 is None and not self.drag_start:
+            k = self.guide_at(e.position().x(), e.position().y())
+            if k is not None and not ov.s["guides_locked"]:
+                want = QtCore.Qt.SplitHCursor if ov.guides[k][0] == "v" else QtCore.Qt.SplitVCursor
+                if self.cursor().shape() != want:
+                    self.setCursor(want)
+            elif self.cursor().shape() in (QtCore.Qt.SplitHCursor, QtCore.Qt.SplitVCursor):
+                self.unsetCursor()
+        if self.wipe_drag == "move":
+            X, Y = e.position().x() * self._dpr(), e.position().y() * self._dpr()
+            ix, iy, iw, ih, W, H = self.image_rect()
+            if self.pano and self.prog_pano is not None:
+                self.wipe, self.wipe_y = X / max(1.0, W), Y / max(1.0, H)
+            else:
+                self.wipe, self.wipe_y = (X - ix) / max(1.0, iw), (Y - iy) / max(1.0, ih)
+            self.wipe = min(1.0, max(0.0, self.wipe))
+            self.wipe_y = min(1.0, max(0.0, self.wipe_y))
+            self.update()
+        elif self.wipe_drag == "rot":
+            import math
+            (px, py), _, _ = self.wipe_geom()
+            a = math.atan2(e.position().y() - py, e.position().x() - px) - math.pi / 2
+            if e.modifiers() & QtCore.Qt.ShiftModifier:          # snap to 15 degrees
+                a = round(a / (math.pi / 12)) * (math.pi / 12)
+            self.wipe_ang = math.atan2(math.sin(a), math.cos(a))
+            self.update()
+        elif self.frame_b is not None and self.cmp_mode == "wipe" and self.model is None:
+            hit = self.wipe_hit(e.position().x(), e.position().y())
+            want = {"move": QtCore.Qt.SizeAllCursor, "rot": QtCore.Qt.PointingHandCursor}.get(hit)
+            if want is None:
+                if self.cursor().shape() in (QtCore.Qt.SizeAllCursor, QtCore.Qt.PointingHandCursor):
+                    self.unsetCursor()
+            elif self.cursor().shape() != want:
+                self.setCursor(want)
+        if self.scrub_x0 is not None:
+            x, w = e.position().x(), max(1, self.width())
+            dx = x - self.scrub_last
+            self.scrub_last = x
+            # A jump of more than half the view can only be a stale event from
+            # before/after a cursor wrap -> ignore it (no frame jump, no new wrap).
+            if abs(dx) < w * 0.5:
+                self.scrub_accum += dx
+                self.scrubMove.emit(self.scrub_accum / w)
+                # endless scrubbing: at the left/right edge jump the cursor to the
+                # other side; only relative movement is counted, so nothing jumps
+                m = 6
+                if w > 8 * m and (x <= m or x >= w - 1 - m):
+                    new_x = (w - 1 - 3 * m) if x <= m else 3 * m
+                    self.scrub_last = new_x
+                    QtGui.QCursor.setPos(self.mapToGlobal(QtCore.QPoint(int(new_x), int(e.position().y()))))
+        if self.drag_start:
+            p0, pan0, yaw0, pitch0 = self.drag_start
+            if self.pano:
+                import math
+                # "grab the scene": the point under the cursor follows the mouse.
+                # Only relative movement is used, and the cursor wraps at the window
+                # edges, so you can keep turning without hitting the screen border.
+                pos = e.position()
+                w, h = max(1, self.width()), max(1, self.height())
+                dx, dy = pos.x() - self.look_last.x(), pos.y() - self.look_last.y()
+                self.look_last = pos
+                if abs(dx) < w * 0.5 and abs(dy) < h * 0.5:      # ignore stale events after a wrap
+                    k = math.radians(self.fov) / w
+                    self.yaw -= dx * k
+                    self.pitch = max(-1.5703, min(1.5703, self.pitch + dy * k))
+                    self.update()
+                    m = 6
+                    nx, ny = pos.x(), pos.y()
+                    if w > 8 * m:
+                        if nx <= m:
+                            nx = w - 1 - 3 * m
+                        elif nx >= w - 1 - m:
+                            nx = 3 * m
+                    if h > 8 * m:
+                        if ny <= m:
+                            ny = h - 1 - 3 * m
+                        elif ny >= h - 1 - m:
+                            ny = 3 * m
+                    if (nx, ny) != (pos.x(), pos.y()):
+                        self.look_last = QtCore.QPointF(nx, ny)
+                        QtGui.QCursor.setPos(self.mapToGlobal(QtCore.QPoint(int(nx), int(ny))))
+            else:
+                d = (e.position() - p0) * self._dpr()
+                self.pan = pan0 + d
+                self.fit_mode = False
+                self.update()
+        if self.frame and self.pano:
+            mx, my = e.position().x(), e.position().y()
+            self.hover_b = False
+            if self._side():
+                half = self.width() / 2
+                right = mx >= half
+                self.hover_b = right != self.side_swap
+                u, v = self.pano_uv(mx - half if right else mx, my, half)
+            else:
+                if self.cmp_mode == "wipe" and self.frame_b is not None:
+                    self.hover_b = self.wipe_side_b(mx, my)
+                elif self.cmp_mode == "off":
+                    self.hover_b = self.show_b and self.frame_b is not None
+                u, v = self.pano_uv(mx, my)
+            fd = self.frame_b if self.hover_b else self.frame
+            u0, v0, u1, v1 = self.eye
+            self.pixelHover.emit((u0 + u * (u1 - u0)) * fd.full_width,
+                                 (v0 + v * (v1 - v0)) * fd.full_height)
+        elif self.frame:
+            x, y, w, h, W, H = self.image_rect()
+            px = (e.position().x() * self._dpr() - x) / w
+            py = (e.position().y() * self._dpr() - y) / h
+            self.hover_b = False
+            if self._side():
+                right = px >= 0.5
+                self.hover_b = right != self.side_swap
+                px = (px - 0.5) * 2 if right else px * 2
+            elif self.cmp_mode == "wipe" and self.frame_b is not None:
+                self.hover_b = self.wipe_side_b(e.position().x(), e.position().y())
+            elif self.cmp_mode == "off":
+                self.hover_b = self.show_b and self.frame_b is not None
+            if 0 <= px < 1 and 0 <= py < 1:
+                fd = self.frame_b if self.hover_b else self.frame
+                u0, v0, u1, v1 = self.eye
+                ix = (u0 + px * (u1 - u0)) * fd.full_width
+                iy = (v0 + py * (v1 - v0)) * fd.full_height
+                self.pixelHover.emit(ix, iy)
+            else:
+                self.pixelHover.emit(-1, -1)
+
+    def pano_uv(self, mx, my, view_w=None):
+        """Widget position -> (u, v) 0..1 inside the eye area, same maths as the shader."""
+        import math
+        W, H = max(1, view_w or self.width()), max(1, self.height())
+        nx, ny = 2.0 * mx / W - 1.0, 1.0 - 2.0 * my / H
+        t = math.tan(math.radians(self.fov) / 2)
+        d = (nx * t, ny * t * H / W, 1.0)
+        n = math.sqrt(d[0] ** 2 + d[1] ** 2 + d[2] ** 2)
+        x, y, z = d[0] / n, d[1] / n, d[2] / n
+        cp, sp = math.cos(self.pitch), math.sin(self.pitch)
+        y, z = y * cp + z * sp, -y * sp + z * cp
+        cy, sy = math.cos(self.yaw), math.sin(self.yaw)
+        x, z = x * cy + z * sy, -x * sy + z * cy
+        lon, lat = math.atan2(x, z), math.asin(max(-1.0, min(1.0, y)))
+        u = 0.5 + lon / (2 * math.pi)
+        v = 0.5 - lat / math.pi
+        return min(max(u, 0.0), 0.999999), min(max(v, 0.0), 0.999999)
+
+    def mouseReleaseEvent(self, e):
+        if getattr(self, "gizmo_drag", False):
+            self.gizmo_drag = False
+            if getattr(self, "gizmo", None) is not None:
+                self.gizmo.release()
+            self.update()
+            return
+        if self.guide_drag is not None:
+            ov = self.overlays
+            k = self.guide_drag
+            self.guide_drag = None
+            if ov is not None and k < len(ov.guides):
+                mx, my = e.position().x(), e.position().y()
+                o = ov.guides[k][0]
+                outside = not self.rect().contains(e.position().toPoint())
+                on_ruler = ov.s["rulers"] and ((o == "h" and my < overlays.RULER) or (o == "v" and mx < overlays.RULER))
+                if outside or on_ruler:
+                    del ov.guides[k]          # dropped back on the ruler: delete
+                ov.save()
+            self.update()
+            return
+        if self.wipe_drag:
+            self.wipe_drag = None
+        c = getattr(self, "click3d", None)
+        self.click3d = None
+        if self.model is not None and c and c[1] and e.button() == QtCore.Qt.LeftButton:
+            d = e.position() - c[0]
+            if abs(d.x()) + abs(d.y()) < 4:              # a click, not a drag: select what is under it
+                r = self.devicePixelRatioF()
+                self.modelClicked.emit(e.position().x() * r, e.position().y() * r,
+                                       bool(e.modifiers() & QtCore.Qt.ControlModifier))
+        self.drag3d = None
+        self.drag_start = None
+        self.scrub_x0 = None
+
+    def mouseDoubleClickEvent(self, e):
+        k = self.guide_at(e.position().x(), e.position().y())
+        if k is not None:
+            o, pos = self.overlays.guides[k]
+            self.new_guide_dialog(o, pos, k)     # exact position
+            return
+        if self.overlays is not None and self.overlays.s["rulers"] and \
+                (e.position().y() < overlays.RULER or e.position().x() < overlays.RULER):
+            return
+        if self.wipe_hit(e.position().x(), e.position().y()):
+            self.reset_wipe()                 # double-click a wipe handle: back to a vertical line
+            return
+        self.fit()
+
+    def leaveEvent(self, e):
+        self.pixelHover.emit(-1, -1)
+        if self.mouse_pos is not None:
+            self.mouse_pos = None
+            self.update()
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        urls = e.mimeData().urls()
+        if urls:
+            self.fileDropped.emit(urls[0].toLocalFile())
+
+
+MARKER_COLOURS = [("Red", "#ff5a50"), ("Orange", "#ff9f40"), ("Yellow", "#ffd66b"), ("Green", "#6bdc7a"),
+                  ("Cyan", "#5fd7ff"), ("Blue", "#5a8cff"), ("Purple", "#b77bff"), ("Pink", "#ff7bc4"),
+                  ("White", "#e8e8e8")]
+
+
+class MarkerDialog(QtWidgets.QDialog):
+    """Name, frame and colour of a timeline marker."""
+
+    def __init__(self, parent, frame, name="", colour="#ff9f40", frames=None, existing=False):
+        super().__init__(parent)
+        self.setWindowTitle("Edit marker" if existing else "Add marker")
+        lay = QtWidgets.QFormLayout(self)
+        self.ed = QtWidgets.QLineEdit(name)
+        self.ed.setPlaceholderText("e.g. camera cut, check hair, v2 changes here")
+        lay.addRow("Name", self.ed)
+        self.sp = QtWidgets.QSpinBox()
+        lo, hi = (frames[0], frames[-1]) if frames else (-10 ** 7, 10 ** 7)
+        self.sp.setRange(lo, hi)
+        self.sp.setValue(frame)
+        lay.addRow("Frame", self.sp)
+        self.colour = colour
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(3)
+        self.btns = []
+        for n, c in MARKER_COLOURS:
+            b = QtWidgets.QToolButton()
+            b.setToolTip(n)
+            b.setCheckable(True)
+            b.setFixedSize(22, 22)
+            b.clicked.connect(lambda _=False, c=c: self._pick(c))
+            self.btns.append((b, c))
+            row.addWidget(b)
+        other = QtWidgets.QToolButton()
+        other.setText("…")
+        other.setToolTip("Other colour")
+        other.clicked.connect(self._other)
+        row.addWidget(other)
+        row.addStretch(1)
+        lay.addRow("Colour", row)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        self.deleted = False
+        if existing:
+            d = bb.addButton("Delete", QtWidgets.QDialogButtonBox.DestructiveRole)
+            d.clicked.connect(self._delete)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addRow(bb)
+        self._pick(colour)
+        self.ed.setFocus()
+
+    def _pick(self, c):
+        self.colour = c
+        for b, bc in self.btns:
+            sel = bc.lower() == c.lower()
+            b.setChecked(sel)
+            b.setStyleSheet(f"QToolButton {{ background:{bc}; border:{'2px solid #fff' if sel else '1px solid #333'}; "
+                            "border-radius:3px; }")
+
+    def _other(self):
+        c = QtWidgets.QColorDialog.getColor(QtGui.QColor(self.colour), self, "Marker colour")
+        if c.isValid():
+            self._pick(c.name())
+
+    def _delete(self):
+        self.deleted = True
+        self.accept()
+
+    def value(self):
+        return {"frame": self.sp.value(), "name": self.ed.text().strip(), "colour": self.colour}
+
+
+class Timeline(QtWidgets.QWidget):
+    scrubbed = QtCore.Signal(int)
+    markerMenu = QtCore.Signal(int, QtCore.QPoint)      # index under the mouse, global position
+    markerEdit = QtCore.Signal(int)                     # index of the marker frame double-clicked
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.n = 0
+        self.cur = 0
+        self.frames = []
+        self.cached = set()
+        self.loading = set()
+        self.bad = set()          # unreadable / empty frames (red)
+        self.small = set()        # suspiciously small files (orange)
+        self.gaps = []            # indices i: frames are missing between i and i+1
+        self.rng = None           # In / Out (first, last index) or None
+        self.markers = []         # [(index, frame, name, colour)]
+        self.marker_show = {"frame": True, "colour": True, "name": True}
+        self.setMinimumHeight(36)
+        self.setMouseTracking(True)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.setCursor(QtCore.Qt.PointingHandCursor)
+
+    def set_state(self, n, cur, frames, cached, loading):
+        self.n, self.cur, self.frames = n, cur, frames
+        self.cached, self.loading = cached, loading
+        self.update()
+
+    def paintEvent(self, e):
+        p = QtGui.QPainter(self)
+        r = self.rect()
+        p.fillRect(r, QtGui.QColor(34, 34, 36))
+        if self.n == 0:
+            return
+        m = 8
+        track = QtCore.QRectF(m, 6, self.width() - 2 * m, 10)
+        p.fillRect(track, QtGui.QColor(60, 60, 64))
+        # cached / loading spans
+        if self.n > 0:
+            seg_w = max(1.0, track.width() / max(1, self.n))
+
+            def spans(s):
+                arr = np.zeros(self.n + 1, bool)
+                if s:
+                    arr[list(s)] = True
+                d = np.diff(np.concatenate([[0], arr.astype(np.int8)]))
+                starts = np.where(d == 1)[0]
+                ends = np.where(d == -1)[0]
+                return zip(starts, ends)
+
+            for s, en in spans(self.loading):
+                x0 = track.left() + track.width() * s / self.n
+                p.fillRect(QtCore.QRectF(x0, track.top(), max(seg_w, track.width() * (en - s) / self.n),
+                                         track.height()), QtGui.QColor(200, 160, 40))
+            for s, en in spans(self.cached):
+                x0 = track.left() + track.width() * s / self.n
+                p.fillRect(QtCore.QRectF(x0, track.top(), max(seg_w, track.width() * (en - s) / self.n),
+                                         track.height()), QtGui.QColor(70, 170, 90))
+            # problems: suspicious files (orange), unreadable / empty (red), missing frames (red ticks)
+            for marks, col in ((self.small, QtGui.QColor(235, 150, 40)), (self.bad, QtGui.QColor(225, 50, 50))):
+                for s, en in spans(marks):
+                    x0 = track.left() + track.width() * s / self.n
+                    p.fillRect(QtCore.QRectF(x0, track.top() - 3, max(3.0, track.width() * (en - s) / self.n),
+                                             track.height() + 6), col)
+            p.setPen(QtGui.QPen(QtGui.QColor(225, 50, 50), 2))
+            for i in self.gaps:
+                xg = track.left() + track.width() * (i + 1) / self.n
+                p.drawLine(QtCore.QPointF(xg, 1), QtCore.QPointF(xg, track.bottom() + 4))
+                p.setBrush(QtGui.QColor(225, 50, 50))
+                p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(xg - 4, 0), QtCore.QPointF(xg + 4, 0),
+                                               QtCore.QPointF(xg, 5)]))
+            p.setBrush(QtCore.Qt.NoBrush)
+            if self.rng:
+                # In / Out: dim what is outside, gold brackets at both ends
+                a, b = self.rng
+                xa = track.left() + track.width() * a / self.n
+                xb = track.left() + track.width() * (b + 1) / self.n
+                dim = QtGui.QColor(20, 20, 22, 190)
+                p.fillRect(QtCore.QRectF(track.left(), track.top() - 3, xa - track.left(), track.height() + 6), dim)
+                p.fillRect(QtCore.QRectF(xb, track.top() - 3, track.right() - xb, track.height() + 6), dim)
+                gold = QtGui.QColor(255, 214, 107)
+                p.setPen(QtGui.QPen(gold, 2))
+                for xx, s in ((xa, 1), (xb, -1)):
+                    p.drawLine(QtCore.QPointF(xx, track.top() - 4), QtCore.QPointF(xx, track.bottom() + 4))
+                    p.drawLine(QtCore.QPointF(xx, track.top() - 4), QtCore.QPointF(xx + 5 * s, track.top() - 4))
+                    p.drawLine(QtCore.QPointF(xx, track.bottom() + 4), QtCore.QPointF(xx + 5 * s, track.bottom() + 4))
+        # markers: a flag above the track, a line through it, and frame number / name below
+        if self.markers:
+            f = p.font()
+            f.setPointSizeF(8.0)
+            p.setFont(f)
+            fm = p.fontMetrics()
+            last_right = -1e9
+            for idx, frame, name, colour in sorted(self.markers, key=lambda mk: mk[0]):
+                xm = track.left() + track.width() * (idx + 0.5) / self.n
+                c = QtGui.QColor(colour if self.marker_show["colour"] else "#d8d8d8")
+                p.setPen(QtGui.QPen(c, 2))
+                p.drawLine(QtCore.QPointF(xm, 3), QtCore.QPointF(xm, track.bottom() + 2))
+                p.setPen(QtCore.Qt.NoPen)
+                p.setBrush(c)
+                p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(xm - 4, 0), QtCore.QPointF(xm + 4, 0),
+                                               QtCore.QPointF(xm, 6)]))
+                p.setBrush(QtCore.Qt.NoBrush)
+                parts = []
+                if self.marker_show["frame"]:
+                    parts.append(str(frame))
+                if self.marker_show["name"] and name:
+                    parts.append(name)
+                txt = "  ".join(parts)
+                if txt and xm + 3 > last_right + 6:
+                    tw = fm.horizontalAdvance(txt)
+                    p.setPen(c)
+                    p.drawText(QtCore.QRectF(xm + 3, 18, tw + 2, 16), QtCore.Qt.AlignLeft, txt)
+                    last_right = xm + 3 + tw
+        # labels
+        p.setPen(QtGui.QColor(150, 150, 150))
+        f = p.font()
+        f.setPointSizeF(8.5)
+        p.setFont(f)
+        x = track.left() + track.width() * (self.cur + 0.5) / self.n
+        if self.frames:
+            if x - m > 70:
+                p.drawText(QtCore.QRectF(m, 18, 100, 16), QtCore.Qt.AlignLeft, str(self.frames[0]))
+            if self.width() - m - x > 70:
+                p.drawText(QtCore.QRectF(self.width() - m - 100, 18, 100, 16), QtCore.Qt.AlignRight,
+                           str(self.frames[-1]))
+        # playhead
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255), 2))
+        p.drawLine(QtCore.QPointF(x, 2), QtCore.QPointF(x, 20))
+        if self.frames:
+            txt = str(self.frames[self.cur])
+            if self.markers:
+                tw = p.fontMetrics().horizontalAdvance(txt) + 6
+                p.fillRect(QtCore.QRectF(x - tw / 2, 19, tw, 14), QtGui.QColor(34, 34, 36))
+            p.setPen(QtGui.QColor(255, 255, 255))
+            p.drawText(QtCore.QRectF(x - 40, 18, 80, 16), QtCore.Qt.AlignHCenter, txt)
+
+    def _index_at(self, x):
+        m = 8
+        t = (x - m) / max(1, self.width() - 2 * m)
+        return int(max(0, min(self.n - 1, t * self.n)))
+
+    def marker_at(self, x, tol=5):
+        """The marker near x (closest), or None."""
+        if not self.markers or self.n == 0:
+            return None
+        m = 8
+        w = self.width() - 2 * m
+        best = None
+        for mk in self.markers:
+            xm = m + w * (mk[0] + 0.5) / self.n
+            d = abs(xm - x)
+            if d <= tol and (best is None or d < best[0]):
+                best = (d, mk)
+        return best[1] if best else None
+
+    def _scrub(self, x):
+        if self.n == 0:
+            return
+        self.scrubbed.emit(self._index_at(x))
+
+    def mousePressEvent(self, e):
+        if self.n == 0:
+            return
+        if e.button() == QtCore.Qt.RightButton:
+            mk = self.marker_at(e.position().x())
+            self.markerMenu.emit(mk[0] if mk else self._index_at(e.position().x()), e.globalPosition().toPoint())
+            return
+        mk = self.marker_at(e.position().x())
+        if mk is not None:
+            self.scrubbed.emit(mk[0])         # click on a marker: exactly its frame
+            return
+        self._scrub(e.position().x())
+
+    def mouseDoubleClickEvent(self, e):
+        mk = self.marker_at(e.position().x())
+        if mk is not None and e.button() == QtCore.Qt.LeftButton:
+            self.markerEdit.emit(mk[0])
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() & QtCore.Qt.LeftButton:
+            self._scrub(e.position().x())
+            return
+        mk = self.marker_at(e.position().x())
+        tip = f"Frame {mk[1]}" + (f" – {mk[2]}" if mk[2] else "") + "\nDouble-click to edit, right-click for more" \
+            if mk else ""
+        if tip != self.toolTip():
+            self.setToolTip(tip)
+
+
+def _fmt_size(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024.0
+
+
+class _ResetHandle(QtWidgets.QSplitterHandle):
+    """Splitter bar: double-click or right-click puts the panels back to their default sizes."""
+
+    def mouseDoubleClickEvent(self, e):
+        self.splitter().reset.emit()
+
+    def mousePressEvent(self, e):
+        if e.button() == QtCore.Qt.RightButton:
+            self.splitter().reset.emit()
+            return
+        super().mousePressEvent(e)
+
+
+class ResetSplitter(QtWidgets.QSplitter):
+    reset = QtCore.Signal()
+
+    def createHandle(self):
+        h = _ResetHandle(self.orientation(), self)
+        h.setToolTip("Drag to resize · double-click or right-click: back to the default sizes")
+        return h
+
+
+class InfoPopup(QtWidgets.QFrame):
+    """Right-click popup with information about the sequence; closes when clicking elsewhere."""
+
+    def __init__(self, html, plain, actions, parent=None):
+        super().__init__(parent, QtCore.Qt.Popup)
+        self.setFrameShape(QtWidgets.QFrame.StyledPanel)
+        self.setStyleSheet("InfoPopup { background:#1f1f22; border:1px solid #555; border-radius:4px; }"
+                           "QLabel { color:#ddd; }"
+                           "QPushButton { padding:4px 10px; }")
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lbl = QtWidgets.QLabel(html)
+        lbl.setTextFormat(QtCore.Qt.RichText)
+        lbl.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        lay.addWidget(lbl)
+        row = QtWidgets.QHBoxLayout()
+        for text, fn in actions:
+            b = QtWidgets.QPushButton(text)
+            b.clicked.connect(lambda checked=False, f=fn: (f(), self.close()))
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.plain = plain
+
+    def show_at(self, pos):
+        self.adjustSize()
+        scr = QtGui.QGuiApplication.screenAt(pos) or QtGui.QGuiApplication.primaryScreen()
+        g = scr.availableGeometry()
+        x = min(max(g.left(), pos.x() + 8), g.right() - self.width())
+        y = min(max(g.top(), pos.y() + 8), g.bottom() - self.height())
+        self.move(x, y)
+        self.show()
+
+
+class Bridge(QtCore.QObject):
+    loaded = QtCore.Signal(int)
+    loadedB = QtCore.Signal(int)                     # A|B compare: frame of the B sequence loaded
+    audioReady = QtCore.Signal(object)               # a sound track finished decoding
+    modelLoaded = QtCore.Signal(object, str, int)   # model or None, error text, request id
+    verified = QtCore.Signal(int, str, int)          # frame index (-1 = done), error, job id
+
+
+class ExportModelDialog(QtWidgets.QDialog):
+    """Export the model, the selected objects or every object to its own file."""
+
+    def __init__(self, main):
+        super().__init__(main)
+        self.main = main
+        s = main.settings
+        m = main.viewer.model
+        self.setWindowTitle("Export 3D model")
+        lay = QtWidgets.QVBoxLayout(self)
+        form = QtWidgets.QFormLayout()
+        self.cb_fmt = QtWidgets.QComboBox()
+        for label, ext in model_export.FORMATS:
+            self.cb_fmt.addItem(f"{label}   ({ext})", ext)
+        self.cb_fmt.setCurrentIndex(max(0, self.cb_fmt.findData(s.value("mexp_fmt", ".fbx"))))
+        self.cb_fmt.currentIndexChanged.connect(self._update)
+        form.addRow("Format", self.cb_fmt)
+        self.cb_what = QtWidgets.QComboBox()
+        n_sel = len(main._edit_groups() or [])
+        self.cb_what.addItem("Whole model", "all")
+        self.cb_what.addItem("Only the objects shown", "visible")
+        if n_sel:
+            self.cb_what.addItem(f"Selected objects ({n_sel})", "selected")
+        self.cb_what.addItem("Every object to its own file" + (" (the selected ones)" if n_sel else
+                                                             " (the ones shown)"), "each")
+        self.cb_what.setCurrentIndex(max(0, self.cb_what.findData(s.value("mexp_what", "all"))))
+        self.cb_what.currentIndexChanged.connect(self._update)
+        form.addRow("Export", self.cb_what)
+        self.ck_origin = QtWidgets.QCheckBox("Put each object at 0, 0, 0 (its pivot at the origin)")
+        self.ck_origin.setToolTip("Every object is moved so its pivot sits at the origin – handy for single assets.\n"
+                                  "Off: objects stay where they are in the scene")
+        self.ck_origin.setChecked(s.value("mexp_origin", "false") in (True, "true"))
+        self.ck_origin.clicked.connect(lambda *_: setattr(self, "_origin_touched", True))
+        form.addRow("", self.ck_origin)
+        self.cb_fbx_up = QtWidgets.QComboBox()
+        self.cb_fbx_up.addItem("Z up, centimetres – 3ds Max, Unreal", True)
+        self.cb_fbx_up.addItem("Y up, centimetres – Maya, Blender, Unity", False)
+        self.cb_fbx_up.setToolTip("The points are converted to these axes and units, so the program reading the FBX\n"
+                                  "has nothing to convert: objects come in with 0° rotation and 100 % scale")
+        self.cb_fbx_up.setCurrentIndex(0 if s.value("mexp_fbx_zup", "true") in (True, "true") else 1)
+        self.lb_fbx_up = QtWidgets.QLabel("FBX axes")
+        form.addRow(self.lb_fbx_up, self.cb_fbx_up)
+        row = QtWidgets.QHBoxLayout()
+        self.ed_path = QtWidgets.QLineEdit()
+        b = QtWidgets.QPushButton("Browse…")
+        b.clicked.connect(self._browse)
+        row.addWidget(self.ed_path, 1)
+        row.addWidget(b)
+        form.addRow("Save to", row)
+        lay.addLayout(form)
+        self.lbl = QtWidgets.QLabel()
+        self.lbl.setWordWrap(True)
+        self.lbl.setStyleSheet("color:#aaa;")
+        lay.addWidget(self.lbl)
+        bb = QtWidgets.QDialogButtonBox()
+        self.btn_ok = bb.addButton("Export", QtWidgets.QDialogButtonBox.AcceptRole)
+        bb.addButton(QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(self._export)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        folder = s.value("mexp_dir", "") or os.path.dirname(m.path)
+        self._stem = os.path.splitext(os.path.basename(m.path))[0]
+        self._folder = folder
+        self.resize(560, 10)
+        self._update()
+
+    def _ext(self):
+        return self.cb_fmt.currentData()
+
+    def _what(self):
+        return self.cb_what.currentData()
+
+    def _update(self, *_):
+        ext, what = self._ext(), self._what()
+        each = what == "each"
+        p = self.ed_path.text().strip()
+        if each:
+            self.ed_path.setText(p if p and not os.path.splitext(p)[1] else os.path.join(self._folder, self._stem + "_objects"))
+        else:
+            base = os.path.splitext(p)[0] if p and os.path.splitext(p)[1] else os.path.join(self._folder, self._stem + "_export")
+            self.ed_path.setText(base + ext)
+        if each and not self.ck_origin.isChecked() and not getattr(self, "_origin_touched", False):
+            self.ck_origin.setChecked(True)
+        objs = self._objects()
+        notes = [f"{len(objs)} object(s)" + (" – one file each, named after the object" if each else "")]
+        if ext == ".obj":
+            notes.append("OBJ has no pivots or object positions: the vertices are written where they are; "
+                         "one UV set only")
+        else:
+            notes.append("each object is written at its pivot (its position in the scene)")
+        notes.append("textures go along when the model has them (copied next to the file, or packed into "
+                     "GLB / USDZ)")
+        self.cb_fbx_up.setVisible(ext == ".fbx")
+        self.lb_fbx_up.setVisible(ext == ".fbx")
+        if ext == ".fbx":
+            notes.append("FBX is written as text (FBX 7.4 ASCII) – 3ds Max, Maya, Blender and Unreal read it; "
+                         "converted to the axes and centimetres chosen above")
+        mpu = self.main._effective_units()[0]
+        if ext in (".glb", ".gltf"):
+            notes.append("glTF is always Y-up in metres – converted" + ("" if mpu else " (units not known: 1 unit = 1 m)"))
+        if getattr(self.main.viewer.model, "edited", False):
+            notes.append("with your pivot / move changes")
+        self.lbl.setText("• " + "<br>• ".join(notes))
+        self.btn_ok.setEnabled(bool(objs))
+
+    def _objects(self):
+        main = self.main
+        m = main.viewer.model
+        hid = main.viewer.r3d.hidden
+        what = self._what()
+        sel = main._edit_groups()
+        out = []
+        for n, ix, _t in main.objects_panel.groups or [(me.name, [k], 0) for k, me in enumerate(m.meshes)]:
+            if what == "visible" and all(i in hid for i in ix):
+                continue
+            if what == "selected" and not (sel and any(n == g[0] for g in sel)):
+                continue
+            if what == "each" and (sel and not any(n == g[0] for g in sel) or (not sel and all(i in hid for i in ix))):
+                continue
+            out.append(model_export.Obj(n, [m.meshes[i] for i in ix]))
+        if not main.objects_panel.groups:
+            out = [model_export.Obj(m.meshes[0].name if m.meshes else "model", list(m.meshes))] if what != "selected" else []
+        return out
+
+    def _browse(self):
+        if self._what() == "each":
+            p = QtWidgets.QFileDialog.getExistingDirectory(self, "Folder for the object files", self._folder)
+            if p:
+                self.ed_path.setText(p)
+        else:
+            ext = self._ext()
+            p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export 3D model", self.ed_path.text(),
+                                                         f"{ext[1:].upper()} (*{ext})")
+            if p:
+                if not p.lower().endswith(ext):
+                    p += ext
+                self.ed_path.setText(p)
+        self._folder = os.path.dirname(self.ed_path.text()) if self._what() != "each" else self.ed_path.text()
+
+    def _export(self):
+        main = self.main
+        s = main.settings
+        ext, what = self._ext(), self._what()
+        path = self.ed_path.text().strip()
+        objs = self._objects()
+        if not path or not objs:
+            return
+        s.setValue("mexp_fmt", ext)
+        s.setValue("mexp_what", what)
+        s.setValue("mexp_origin", self.ck_origin.isChecked())
+        s.setValue("mexp_fbx_zup", bool(self.cb_fbx_up.currentData()))
+        s.setValue("mexp_dir", os.path.dirname(path) if what != "each" else os.path.dirname(path.rstrip("/\\")))
+        pivots = {}
+        for n, ix, _t in main.objects_panel.groups:
+            pivots[n] = main._obj_pivot(n, ix)
+        z_up, mpu = main.viewer.r3d.z_up, main._effective_units()[0]
+        targets = []
+        if what == "each":
+            os.makedirs(path, exist_ok=True)
+            used = set()
+            for o in objs:
+                nm = model_export.safe_name(o.name)
+                b, k = nm, 1
+                while nm.lower() in used:
+                    nm, k = f"{b}_{k}", k + 1
+                used.add(nm.lower())
+                targets.append((os.path.join(path, nm + ext), [o]))
+        else:
+            targets.append((path, objs))
+        exist = [p for p, _o in targets if os.path.exists(p)]
+        if exist and QtWidgets.QMessageBox.question(
+                self, "Export 3D model", f"{len(exist)} file(s) already exist, e.g.\n{exist[0]}\n\nReplace them?") \
+                != QtWidgets.QMessageBox.Yes:
+            return
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            for p, ob in targets:
+                os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+                model_export.export(p, main.viewer.model, ob, z_up, mpu, at_origin=self.ck_origin.isChecked(),
+                                    pivots=pivots, fbx_z_up=bool(self.cb_fbx_up.currentData()))
+        except Exception as e:
+            QtWidgets.QApplication.restoreOverrideCursor()
+            QtWidgets.QMessageBox.warning(self, "Export 3D model", f"Could not export:\n{e}")
+            return
+        QtWidgets.QApplication.restoreOverrideCursor()
+        main.statusBar().showMessage(f"Exported {len(targets)} file(s): {targets[0][0]}" +
+                                     (" …" if len(targets) > 1 else ""), 8000)
+        self.accept()
+
+
+class ObjectsPanel(QtWidgets.QWidget):
+    """The separate objects of a 3D model, each with a tick to show or hide it (in the Objects menu)."""
+
+    def __init__(self, main):
+        super().__init__()
+        self.main = main
+        self.groups = []            # (name, [mesh indices], triangles)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(6, 6, 6, 6)
+        self.ed = QtWidgets.QLineEdit()
+        self.ed.setPlaceholderText("Filter by name…")
+        self.ed.setClearButtonEnabled(True)
+        self.ed.textChanged.connect(self._filter)
+        lay.addWidget(self.ed)
+        self.lst = QtWidgets.QListWidget()
+        self.lst.setMinimumSize(300, 260)
+        self.lst.itemChanged.connect(self._changed)
+        self.lst.itemDoubleClicked.connect(self._only)
+        self.lst.itemClicked.connect(self._clicked)
+        lay.addWidget(self.lst, 1)
+        row = QtWidgets.QHBoxLayout()
+        for txt, tip, fn in (("All", "Show every object", lambda: self._set_all(True)),
+                             ("None", "Hide every object", lambda: self._set_all(False)),
+                             ("Invert", "Show the hidden ones, hide the shown ones", self._invert),
+                             ("Fit", "Frame the objects that are shown", self._fit)):
+            b = QtWidgets.QPushButton(txt)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        lay.addLayout(row)
+        row2 = QtWidgets.QHBoxLayout()
+        for txt, tip, fn in (("Hide selected", "Hide the selected objects (H)", lambda: self.main.hide_selected()),
+                             ("Hide unselected", "Hide all but the selected objects (Shift+H)",
+                              lambda: self.main.hide_unselected()),
+                             ("Show all", "Show every object again (Alt+H)", lambda: self.main.show_all_objects())):
+            b = QtWidgets.QPushButton(txt)
+            b.setToolTip(tip)
+            b.clicked.connect(fn)
+            row2.addWidget(b)
+        lay.addLayout(row2)
+        hint = QtWidgets.QLabel("Click an object to select it (also in the 3D view); double-click\n"
+                                "to show only that one.  H / Shift+H / Alt+H: hide selected / unselected / show all.")
+        hint.setStyleSheet("color:#999;")
+        lay.addWidget(hint)
+
+    def load(self, model):
+        by = {}
+        for k, me in enumerate(model.meshes):
+            name = (me.name or "").strip() or f"Mesh {k + 1}"
+            by.setdefault(name, []).append(k)
+        self.groups = [(n, ix, sum(len(model.meshes[i].indices) // 3 for i in ix)) for n, ix in by.items()]
+        self.main.viewer.r3d.box_groups = [list(ix) for _n, ix, _t in self.groups]
+        self.refresh()
+        self.main.act_objects.setVisible(len(self.groups) > 1)
+
+    def refresh(self):
+        hid = self.main.viewer.r3d.hidden
+        self.lst.blockSignals(True)
+        self.lst.clear()
+        for n, ix, tris in self.groups:
+            it = QtWidgets.QListWidgetItem(n)
+            it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
+            it.setCheckState(QtCore.Qt.Unchecked if all(i in hid for i in ix) else QtCore.Qt.Checked)
+            it.setToolTip(f"{n}\n{tris:,} triangles".replace(",", " ")
+                          + (f", {len(ix)} parts (one per material)" if len(ix) > 1 else ""))
+            self.lst.addItem(it)
+        self.lst.blockSignals(False)
+        self._filter(self.ed.text())
+        self._update_button()
+        self.show_selection(getattr(self.main, "sel_meshes", set()))
+
+    def _filter(self, txt):
+        txt = txt.lower().strip()
+        for r in range(self.lst.count()):
+            it = self.lst.item(r)
+            it.setHidden(bool(txt) and txt not in it.text().lower())
+
+    def _apply(self):
+        hid = set()
+        for r in range(self.lst.count()):
+            if self.lst.item(r).checkState() != QtCore.Qt.Checked:
+                hid.update(self.groups[r][1])
+        self.main.viewer.r3d.hidden = hid
+        self.main.viewer.update()
+        self._update_button()
+
+    def _update_button(self):
+        n = len(self.groups)
+        hid = self.main.viewer.r3d.hidden
+        shown = sum(1 for _n, ix, _t in self.groups if not all(i in hid for i in ix))
+        self.main.btn_objects.setText(f"Objects ({shown}/{n})" if shown < n else "Objects")
+        self.main.viewer.r3d.hidden_note = (f"{n - shown} OF {n} OBJECTS HIDDEN  –  Alt+H shows all"
+                                            if shown < n else "")
+
+    def _changed(self, *_):
+        self._apply()
+
+    def _visible_rows(self):
+        return [r for r in range(self.lst.count()) if not self.lst.item(r).isHidden()]
+
+    def _set_all(self, on):
+        self.lst.blockSignals(True)
+        for r in self._visible_rows():               # with a filter: only the objects listed
+            self.lst.item(r).setCheckState(QtCore.Qt.Checked if on else QtCore.Qt.Unchecked)
+        self.lst.blockSignals(False)
+        self._apply()
+
+    def _invert(self):
+        self.lst.blockSignals(True)
+        for r in self._visible_rows():
+            it = self.lst.item(r)
+            it.setCheckState(QtCore.Qt.Unchecked if it.checkState() == QtCore.Qt.Checked else QtCore.Qt.Checked)
+        self.lst.blockSignals(False)
+        self._apply()
+
+    def _only(self, item):
+        self.lst.blockSignals(True)
+        for r in range(self.lst.count()):
+            it = self.lst.item(r)
+            it.setCheckState(QtCore.Qt.Checked if it is item else QtCore.Qt.Unchecked)
+        self.lst.blockSignals(False)
+        self._apply()
+
+    def _clicked(self, item):
+        r = self.lst.row(item)
+        if 0 <= r < len(self.groups):
+            n, ix, _t = self.groups[r]
+            self.main.select_objects(set(ix), n)
+
+    def group_of(self, mesh_index):
+        for n, ix, _t in self.groups:
+            if mesh_index in ix:
+                return n, ix
+        return None
+
+    def names_of(self, meshes):
+        return [n for n, ix, _t in self.groups if set(ix) <= set(meshes)]
+
+    def show_selection(self, meshes):
+        self.lst.blockSignals(True)
+        self.lst.clearSelection()
+        for r, (n, ix, _t) in enumerate(self.groups):
+            if ix and set(ix) <= meshes:
+                self.lst.item(r).setSelected(True) if r < self.lst.count() else None
+        self.lst.blockSignals(False)
+
+    def _fit(self):
+        self.main.viewer.r3d.fit()
+        self.main.viewer.update()
+
+    def hidden_names(self):
+        hid = self.main.viewer.r3d.hidden
+        return [n for n, ix, _t in self.groups if all(i in hid for i in ix)]
+
+    def set_hidden_names(self, names):
+        names = set(names)
+        hid = set()
+        for n, ix, _t in self.groups:
+            if n in names:
+                hid.update(ix)
+        self.main.viewer.r3d.hidden = hid
+        self.refresh()
+        self.main.viewer.update()
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.settings = QtCore.QSettings("ExrView", "ExrView")
+        checker.load(self.settings)
+        model3d.MAX_TEXTURE = int(self.settings.value("max_texture", 4096))
+        meshcheck.CACHE_LIMIT = int(self.settings.value("check_cache_mb", 1024)) * 1024 ** 2
+        self.setWindowTitle(f"{APP_NAME} {VERSION}")
+        self.resize(1400, 860)
+        self.seq = None
+        self._seq_sessions = []
+        self.in_idx = None         # In / Out: play only this part of the sequence (indices)
+        self.out_idx = None
+        self.freeze_a = None       # (index, FrameData): the picture of A held on one frame
+        self.freeze_b = None       # (index in B, FrameData)
+        self.packing = None            # channel layout shown (packing.BUILTIN entry) or None
+        self.packing_auto = False      # True when chosen automatically from the file name
+        self.health = self._empty_health()
+        self.verify_job = None
+        self.layers = []
+        self.layer_name = None
+        self.cur = 0
+        self.playing = 0          # 0 stopped, 1 forward, -1 backward
+        self.shown_index = -1
+        self.play_times = collections.deque(maxlen=30)
+        self.ocio = color.OcioManager()
+
+        total = core.total_ram_bytes()
+        self.total_ram_gb = total / 1024 ** 3
+        ram_gb = float(self.settings.value("ram_gb", round(self.total_ram_gb * 0.5)))
+        cpu = os.cpu_count() or 4
+        workers = int(self.settings.value("workers", max(2, min(8, cpu // 2))))
+
+        self.bridge = Bridge()
+        self.bridge.loaded.connect(self.on_loaded)
+        self.bridge.modelLoaded.connect(self.on_model_loaded)
+        self.bridge.verified.connect(self.on_verified)
+        self.model_req = 0
+        self.cache = core.FrameCache(self.bridge.loaded.emit, workers=workers,
+                                     budget_bytes=ram_gb * 1024 ** 3,
+                                     proxy=int(self.settings.value("proxy", 1)))
+
+        self.viewer = Viewer()
+        self.overlays = overlays.Overlays(self.settings)
+        self.viewer.overlays = self.overlays
+        self.viewer.pixelHover.connect(self.on_hover)
+        self.viewer.zoomChanged.connect(self.on_zoom)
+        self.viewer.fileDropped.connect(self._on_drop)
+        self.viewer.scrubStart.connect(self.on_view_scrub_start)
+        self.viewer.scrubMove.connect(self.on_view_scrub_move)
+        self.viewer.infoRequested.connect(self.show_info)
+        self.viewer.modelClicked.connect(self._model_clicked)
+        self._apply_3d_settings()
+        self.sel_meshes, self.sel_name = set(), ""
+        self.obj_pivots, self.model_pivot, self.edit_undo = {}, np.zeros(3), []
+        self.show_pivots = self.settings.value("show_pivots", "true") in (True, "true")
+        self.obj_frames = {}
+        st = self.settings
+        b = lambda k, d: st.value(k, d) in (True, "true")
+        self.gizmo_local = b("gizmo_local", "false")
+        self.snap_grid, self.snap_angle, self.snap_scale = b("snap_grid", "false"), b("snap_angle", "true"), \
+            b("snap_scale", "false")
+        self.angle_step = int(st.value("angle_step", 15))
+        self.scale_step = int(st.value("scale_step", 10))
+        self.gizmo = gizmo.Gizmo(self)
+        self.viewer.gizmo = self.gizmo
+        self.viewer.r3d.overlay_cb = self.gizmo.paint
+        self.viewer.r3d.length_text = self._length_text
+        self.bridge.loadedB.connect(self.on_loaded_b)
+        self.seq_b = None          # A|B compare: second sequence and its own RAM cache
+        self.grade = gradelib.Grade()
+        self.grade.from_json(self.settings.value("grade", ""))
+        self.grade_changed(save=False)
+        self.viewer.show_labels = self.settings.value("cmp_labels", True) in (True, "true")
+        self.cache_b = None
+        self.b_index = {}          # frame number -> index in seq_b
+        self.b_by_number = False   # B follows A by frame number (else by position)
+        self.health_b = None
+        self.shown_b = -1
+        self.scrub_origin = 0
+        self.timeline = Timeline()
+        self.timeline.scrubbed.connect(self.on_scrub)
+        self.timeline.markerMenu.connect(self.timeline_menu)
+        self.timeline.markerEdit.connect(lambda i: self.edit_marker_at(i))
+        self.markers = []          # [{"frame", "name", "colour"}] of the open sequence (kept in session files)
+        self.settings.remove("markers_map")        # markers were remembered per sequence in 1.29
+        try:
+            self.timeline.marker_show.update(json.loads(self.settings.value("marker_show", "{}") or "{}"))
+        except Exception:
+            pass
+
+        self._build_toolbars(ram_gb, workers)
+        self._build_toolbar_b()
+        self._build_transport()
+
+        central = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(central)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        # the view can be split: 3D model | UV map | model check (side panels only in 3D)
+        self.split = ResetSplitter(QtCore.Qt.Horizontal)
+        self.split.reset.connect(self._split_sizes)
+        self.split.setChildrenCollapsible(False)
+        self.split.setHandleWidth(5)
+        self.split.addWidget(self.viewer)
+        self.check_bar, self.uv_panel = meshcheck.make_widgets(self)
+        self.split.addWidget(self.uv_panel)
+        self.split.addWidget(self.check_bar)
+        self.uv_panel.hide()
+        self.check_bar.hide()
+        self.split.setStretchFactor(0, 1)
+        lay.addWidget(self.split, 1)
+        lay.addWidget(self.transport)
+        self.setCentralWidget(central)
+
+        # Status line: one container (pixel readout on the left, info on the right).
+        # The info text is fitted to the real width in refresh_ui(), so nothing is cut.
+        sb = self.statusBar()
+        sb.setSizeGripEnabled(False)
+        self.status_box = QtWidgets.QWidget()
+        hb = QtWidgets.QHBoxLayout(self.status_box)
+        hb.setContentsMargins(4, 0, 12, 0)
+        hb.setSpacing(16)
+        self.status_px = QtWidgets.QLabel("")
+        self.status_px.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.status_px.setMinimumWidth(0)
+        self.status_info = QtWidgets.QLabel("")
+        self.status_info.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self.status_info.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.status_info.setMinimumWidth(0)
+        self.banner = QtWidgets.QPushButton("")
+        self.banner.setCursor(QtCore.Qt.PointingHandCursor)
+        self.banner.setFocusPolicy(QtCore.Qt.NoFocus)
+        self.banner.setToolTip("Problems in this sequence – click for the list and to check every frame")
+        self.banner.clicked.connect(self.show_health)
+        self.banner.hide()
+        hb.addWidget(self.banner, 0)
+        self.btn_sessions = QtWidgets.QToolButton()
+        self.btn_sessions.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.btn_sessions.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_sessions.setStyleSheet("QToolButton { color:#bfe3ff; background:#1f3f5f; border-radius:3px; "
+                                        "padding:1px 8px; } QToolButton::menu-indicator { image:none; }")
+        self.btn_sessions.setToolTip("Session files saved for this sequence – click to open one")
+        self.sessions_menu = QtWidgets.QMenu(self)
+        self.sessions_menu.aboutToShow.connect(lambda: self._fill_sessions_menu(self.sessions_menu))
+        self.btn_sessions.setMenu(self.sessions_menu)
+        self.btn_sessions.hide()
+        sb.addPermanentWidget(self.btn_sessions, 0)      # stays visible while messages are shown
+        hb.addWidget(self.status_px, 2)
+        hb.addWidget(self.status_info, 3)
+        sb.addWidget(self.status_box, 1)
+
+        self._look_timer = QtCore.QTimer(self)
+        self._look_timer.setSingleShot(True)
+        self._look_timer.timeout.connect(self._look_save)
+        self.audio = audio.make_player(self)     # sound: video's own track or an attached file
+        self.track = None
+        self.sound_on = self.settings.value("sound_on", "true") in (True, "true")
+        self.audio.set_volume(float(self.settings.value("volume", 0.8)))
+        self._audio_done = False
+        self.bridge.audioReady.connect(self._on_audio_ready)
+        self.play_timer = QtCore.QTimer(self)
+        self.play_timer.setTimerType(QtCore.Qt.PreciseTimer)
+        self.play_timer.timeout.connect(self.on_tick)
+        self.ui_timer = QtCore.QTimer(self)
+        self.ui_timer.timeout.connect(self.refresh_ui)
+        self.ui_timer.start(120)
+
+        self._shortcuts()
+        self.grade_changed(save=False)       # button text for a grade kept from last time
+        self._fix_focus()
+        self.setAcceptDrops(True)
+        geo = self.settings.value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+        self.viewer.checker = self.act_checker.isChecked()
+        self.viewer.pano = self.act_pano.isChecked()
+        self.apply_view_settings()
+
+    # ---------- UI building ----------
+    def _build_toolbars(self, ram_gb, workers):
+        tb = self.addToolBar("Main")
+        self.tb_main = tb
+        tb.setMovable(False)
+        tb.setIconSize(QtCore.QSize(16, 16))
+        self.btn_open = QtWidgets.QToolButton()
+        self.btn_open.setText("Open…")
+        self.btn_open.setToolTip("Open a sequence (Ctrl+O). The arrow shows recently opened sequences.\n"
+                                 "You can also drag a file or folder into the window.")
+        self.btn_open.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        self.btn_open.clicked.connect(self.open_dialog)
+        self.recent_menu = QtWidgets.QMenu(self)
+        self.recent_menu.aboutToShow.connect(self._fill_recent)
+        self.btn_open.setMenu(self.recent_menu)
+        tb.addWidget(self.btn_open)
+        a = tb.addAction("Export…")
+        self.act_export_main = a
+        self.EXPORT_TIP_2D = ("Save the current frame, a range, the whole sequence or the folder as PNG, JPEG, TIFF,\n"
+                              "EXR, TGA, DPX or BMP – as seen on screen or with raw values (Ctrl+E)")
+        self.EXPORT_TIP_3D = ("Export the model: FBX, OBJ, GLB / glTF, USD / USDA / USDZ – the whole model, the objects\n"
+                              "shown, the selected objects or every object to its own file (Ctrl+Shift+E)")
+        a.setToolTip(self.EXPORT_TIP_2D)
+        a.triggered.connect(lambda: self.export_model_dialog() if self.viewer.model is not None
+                            else exporter.run_export(self))
+        a = tb.addAction("Print…")
+        a.setToolTip("Print the current frame as it looks on screen, on an A4 page (Ctrl+P)")
+        a.triggered.connect(lambda: exporter.print_view(self))
+        a = tb.addAction("PDF…")
+        a.setToolTip("Save the current frame as it looks on screen as an A4 PDF page")
+        a.triggered.connect(lambda: exporter.print_view(self, to_pdf=True))
+        a = tb.addAction("Rename…")
+        a.setToolTip("Rename the frames of this sequence (or this file): new name, find / replace,\n"
+                     "separator, case and frame numbers – with a preview and Undo (F2)")
+        a.triggered.connect(lambda: rename.run_rename(self))
+        self.btn_maps = QtWidgets.QToolButton()
+        self.btn_maps.setText("Maps")
+        self.btn_maps.setToolTip("Channel-packed texture maps (ORM, ARM, RMA, MRA, Unity Mask Map ...):\n"
+                                 "show the channels with their map names, extract them or pack maps together")
+        self.btn_maps.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.maps_menu = QtWidgets.QMenu(self)
+        self.maps_menu.aboutToShow.connect(self._fill_maps_menu)
+        self.btn_maps.setMenu(self.maps_menu)
+        self._maps_action = tb.addWidget(self.btn_maps)
+        self.btn_cmp = QtWidgets.QToolButton()
+        self.btn_cmp.setText("Compare")
+        self.btn_cmp.setToolTip("A|B compare: open a second sequence (B) and compare it with the current one (A)\n"
+                                "Wipe, side by side, difference, or flip between A and B (Q).\n"
+                                "Tip: drop a file with Ctrl held to open it as B.")
+        self.btn_cmp.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.cmp_menu = QtWidgets.QMenu(self)
+        self.cmp_menu.setToolTipsVisible(True)
+        self.cmp_menu.aboutToShow.connect(self._fill_compare_menu)
+        self.btn_cmp.setMenu(self.cmp_menu)
+        tb.addWidget(self.btn_cmp)
+        tb.addSeparator()
+
+        tb.addWidget(QtWidgets.QLabel(" View "))
+        self.cb_mode = QtWidgets.QComboBox()
+        self.cb_mode.addItems(VIEW_MODES)
+        self.cb_mode.setToolTip("How linear EXR data is shown on screen")
+        self.cb_mode.setCurrentIndex(int(self.settings.value("mode", 1)))
+        self.cb_mode.currentIndexChanged.connect(self.apply_view_settings)
+        tb.addWidget(self.cb_mode)
+
+        self.cb_in = QtWidgets.QComboBox()
+        self.cb_in.setToolTip("OCIO: colour space of the files (Unreal Engine renders are usually Linear Rec.709 (sRGB))")
+        self.cb_disp = QtWidgets.QComboBox()
+        self.cb_disp.setToolTip("OCIO: display")
+        self.cb_view = QtWidgets.QComboBox()
+        self.cb_view.setToolTip("OCIO: view transform")
+        self.lbl_in = QtWidgets.QLabel(" In ")
+        self.lbl_out = QtWidgets.QLabel(" → ")
+        self.act_in_lbl = tb.addWidget(self.lbl_in)
+        self.act_in = tb.addWidget(self.cb_in)
+        self.act_out_lbl = tb.addWidget(self.lbl_out)
+        self.act_disp = tb.addWidget(self.cb_disp)
+        self.act_view = tb.addWidget(self.cb_view)
+        self.btn_cfg = QtWidgets.QToolButton()
+        self.btn_cfg.setText("Config…")
+        self.btn_cfg.setToolTip("Load your own OCIO config (.ocio). Otherwise the built-in ACES studio config is used.")
+        self.btn_cfg.clicked.connect(self.choose_ocio_config)
+        self.act_cfg = tb.addWidget(self.btn_cfg)
+        self._fill_ocio()
+        for cb in (self.cb_in, self.cb_view):
+            cb.currentIndexChanged.connect(self.rebuild_lut)
+        self.cb_disp.currentIndexChanged.connect(self._disp_changed)
+        tb.addSeparator()
+
+        b = QtWidgets.QPushButton("Exposure")
+        b.setFlat(True)
+        b.setToolTip("Click to reset exposure to 0")
+        b.clicked.connect(lambda: self.sl_exp.setValue(0))
+        tb.addWidget(b)
+        self.sl_exp = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.sl_exp.setRange(-100, 100)
+        self.sl_exp.setFixedWidth(140)
+        self.sl_exp.setToolTip("Exposure in stops (click the number to reset to 0)")
+        self.sl_exp.valueChanged.connect(self.apply_view_settings)
+        tb.addWidget(self.sl_exp)
+        self.lbl_exp = QtWidgets.QPushButton("+0.0")
+        self.lbl_exp.setFlat(True)
+        self.lbl_exp.setFixedWidth(46)
+        self.lbl_exp.setToolTip("Click to reset exposure to 0")
+        self.lbl_exp.clicked.connect(lambda: self.sl_exp.setValue(0))
+        tb.addWidget(self.lbl_exp)
+
+        b = QtWidgets.QPushButton("Gamma")
+        b.setFlat(True)
+        b.setToolTip("Click to reset gamma to 1.00")
+        b.clicked.connect(lambda: self.sp_gamma.setValue(1.0))
+        tb.addWidget(b)
+        self.sp_gamma = QtWidgets.QDoubleSpinBox()
+        self.sp_gamma.setRange(0.1, 5.0)
+        self.sp_gamma.setSingleStep(0.1)
+        self.sp_gamma.setValue(1.0)
+        self.sp_gamma.setToolTip("Extra gamma applied after the view transform (1.0 = no change)")
+        self.sp_gamma.valueChanged.connect(self.apply_view_settings)
+        tb.addWidget(self.sp_gamma)
+        self.act_grade = tb.addAction("Grade")
+        self.act_grade.setToolTip("Colour adjust: temperature, tint, contrast, saturation, lift / gamma / gain\n"
+                                  "(view, export, print; LUT and CDL)  ·  Ctrl+G switches it on / off")
+        self.act_grade.triggered.connect(self.show_grade)
+
+        tb2 = QtWidgets.QToolBar("View")
+        tb2.setMovable(False)
+        self.addToolBarBreak()
+        self.addToolBar(tb2)
+        self.tb_view = tb2
+        self._build_toolbar_3d()
+        tb2.addWidget(QtWidgets.QLabel(" Layer "))
+        self.cb_layer = QtWidgets.QComboBox()
+        self.cb_layer.setMinimumWidth(150)
+        self.cb_layer.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
+        self.cb_layer.setToolTip("AOV / layer of multilayer EXR files (PageUp / PageDown)")
+        self.cb_layer.setEnabled(False)
+        self.cb_layer.currentIndexChanged.connect(self.on_layer)
+        tb2.addWidget(self.cb_layer)
+        tb2.addSeparator()
+        tb2.addWidget(QtWidgets.QLabel(" Channel "))
+        self.chan_group = QtGui.QActionGroup(self)
+        for i, name in enumerate(CHANNELS):
+            act = tb2.addAction(name)
+            act.setCheckable(True)
+            act.setData(i)
+            act.setToolTip({"L": "Luminance", "A": "Alpha channel", "RGB": "All colour channels"}.get(name, f"Channel {name}"))
+            self.chan_group.addAction(act)
+            if i == 0:
+                act.setChecked(True)
+        self.chan_group.triggered.connect(lambda a: self.set_channel(a.data()))
+        self.act_checker = tb2.addAction("Checker")
+        self.act_checker.setCheckable(True)
+        self.act_checker.setToolTip("Show alpha as real transparency over a checkerboard (T)")
+        self.act_checker.setChecked(self.settings.value("checker", "false") in (True, "true"))
+        self.act_checker.toggled.connect(self.set_checker)
+        self.checker_menu = QtWidgets.QMenu(self)
+        self.checker_menu.aboutToShow.connect(self._fill_checker_menu)
+        self.act_checker.setMenu(self.checker_menu)
+        w = tb2.widgetForAction(self.act_checker)
+        if isinstance(w, QtWidgets.QToolButton):
+            w.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)   # click: on/off, arrow: style
+        self.act_checker.setToolTip("Show alpha as real transparency over a checkerboard (T)\n"
+                                    "The arrow chooses the checker strength, size or a solid colour")
+        self._apply_checker_style()
+        self.act_overlays = tb2.addAction("Overlays")
+        self.act_overlays.setCheckable(True)
+        self.act_overlays.setChecked(bool(self.overlays.s["on"]))
+        self.act_overlays.setToolTip("Centre cross, grid, thirds, safe areas, aspect masks … (Ctrl+')\n"
+                                     "The arrow: choose overlays, rulers (Ctrl+R) and guides (Ctrl+;)")
+        self.act_overlays.toggled.connect(lambda on: (self.overlays.set(on=bool(on)), self.overlays_changed()))
+        self.overlay_menu = QtWidgets.QMenu(self)
+        self.overlay_menu.aboutToShow.connect(self._fill_overlay_menu)
+        self.act_overlays.setMenu(self.overlay_menu)
+        w = tb2.widgetForAction(self.act_overlays)
+        if isinstance(w, QtWidgets.QToolButton):
+            w.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        tb2.addSeparator()
+
+        tb2.addWidget(QtWidgets.QLabel(" Stereo "))
+        self.cb_eye = QtWidgets.QComboBox()
+        self.cb_eye.addItems([n for n, _ in EYES])
+        self.cb_eye.setToolTip("360 stereo: show the whole frame or only one eye (Top/Bottom or Left/Right layouts)")
+        self.cb_eye.setCurrentIndex(int(self.settings.value("eye", 0)))
+        self.cb_eye.currentIndexChanged.connect(self.apply_view_settings)
+        tb2.addWidget(self.cb_eye)
+        self.act_pano = tb2.addAction("360°")
+        self.act_pano.setCheckable(True)
+        self.act_pano.setToolTip("360 view: look around inside the equirectangular frame (P)\n"
+                                 "Middle-drag or Alt+left-drag: look around · wheel: field of view ·\n"
+                                 "double-click or F: reset view · left-drag still scrubs frames")
+        self.act_pano.setChecked(self.settings.value("pano", "false") in (True, "true"))
+        self.act_pano.toggled.connect(self.set_pano)
+        tb2.addSeparator()
+
+        tb2.addWidget(QtWidgets.QLabel(" Proxy "))
+        self.cb_proxy = QtWidgets.QComboBox()
+        self.cb_proxy.addItems(["Full", "1/2", "1/4", "1/8"])
+        self.cb_proxy.setToolTip("Keep downscaled frames in RAM: 1/2 = 4x less RAM, 1/4 = 16x less, 1/8 = 64x less.\n"
+                                 "Useful for long 8K sequences (1/8 of 8K is about 1K).")
+        self.cb_proxy.setCurrentIndex({1: 0, 2: 1, 4: 2, 8: 3}.get(self.cache.proxy, 0))
+        self.cb_proxy.currentIndexChanged.connect(self.on_proxy)
+        tb2.addWidget(self.cb_proxy)
+
+        # RAM cache and threads live in the Settings window (set once, not while viewing)
+        self.sp_ram = QtWidgets.QDoubleSpinBox()
+        self.sp_ram.setRange(1, max(2.0, round(self.total_ram_gb * 0.9)))
+        self.sp_ram.setDecimals(0)
+        self.sp_ram.setSuffix(" GB")
+        self.sp_ram.setValue(ram_gb)
+        self.sp_ram.setToolTip(f"How much RAM to use for cached frames (this computer has {self.total_ram_gb:.0f} GB)")
+        self.sp_ram.valueChanged.connect(self.on_ram)
+        self.sp_workers = QtWidgets.QSpinBox()
+        self.sp_workers.setRange(1, 32)
+        self.sp_workers.setValue(workers)
+        self.sp_workers.setToolTip("How many frames are read in parallel. More = faster, if the disk keeps up.")
+        self.sp_workers.valueChanged.connect(self.on_workers)
+        tb2.addSeparator()
+
+        a = tb2.addAction("Fit")
+        a.setToolTip("Fit to window (F or double-click)")
+        a.triggered.connect(self.viewer.fit)
+        a = tb2.addAction("1:1")
+        a.setToolTip("100% – one image pixel = one screen pixel (1)")
+        a.triggered.connect(lambda: self.viewer.set_zoom(1.0))
+        self.lbl_zoom = QtWidgets.QLabel("  100%")
+        tb2.addWidget(self.lbl_zoom)
+        # Settings and About are on the right of the top bar (for images and 3D alike)
+
+    def _build_transport(self):
+        self.transport = QtWidgets.QWidget()
+        self.transport.setStyleSheet("background:#222224;")
+        h = QtWidgets.QHBoxLayout(self.transport)
+        h.setContentsMargins(6, 4, 6, 4)
+
+        def btn(text, tip, fn):
+            b = QtWidgets.QToolButton()
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setAutoRaise(True)
+            b.setMinimumWidth(30)
+            b.clicked.connect(fn)
+            h.addWidget(b)
+            return b
+
+        btn("⏮", "Go to start (Home) – to In when set; press again for the first frame", self.go_start)
+        btn("◀|", "Previous frame (← or ,)", lambda: self.step(-1))
+        self.btn_rev = btn("◀", "Play backwards (Shift+Space)", lambda: self.toggle_play(-1))
+        self.btn_play = btn("▶", "Play / pause (Space)", lambda: self.toggle_play(1))
+        btn("|▶", "Next frame (→ or .)", lambda: self.step(1))
+        btn("⏭", "Go to end (End) – to Out when set; press again for the last frame", self.go_end)
+
+        self.sp_frame = QtWidgets.QSpinBox()
+        self.sp_frame.setRange(0, 0)
+        self.sp_frame.setToolTip("Frame number")
+        self.sp_frame.setKeyboardTracking(False)
+        self.sp_frame.valueChanged.connect(self.on_frame_spin)
+        h.addWidget(self.sp_frame)
+
+        h.addWidget(QtWidgets.QLabel(" FPS"))
+        self.sp_fps = QtWidgets.QDoubleSpinBox()
+        self.sp_fps.setRange(1, 240)
+        self.sp_fps.setDecimals(2)
+        self.sp_fps.setValue(float(self.settings.value("fps", 30)))
+        self.sp_fps.valueChanged.connect(self._update_timer)
+        h.addWidget(self.sp_fps)
+
+        self.btn_sound = QtWidgets.QToolButton()
+        self.btn_sound.setText("♪")
+        self.btn_sound.setAutoRaise(True)
+        self.btn_sound.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.sound_menu = QtWidgets.QMenu(self)
+        self.sound_menu.aboutToShow.connect(self._fill_sound_menu)
+        self.btn_sound.setMenu(self.sound_menu)
+        h.addWidget(self.btn_sound)
+
+        self.btn_folder = QtWidgets.QToolButton()
+        self.btn_folder.setText("Folder")
+        self.btn_folder.setCheckable(True)
+        self.btn_folder.setAutoRaise(True)
+        self.btn_folder.setToolTip("Show all images in the folder, not only the numbered sequence (like Windows Photos).\n"
+                                   "A single image that is not part of a sequence always opens with its folder.")
+        self.btn_folder.setChecked(self.settings.value("folder_mode", "false") in (True, "true"))
+        self.btn_folder.toggled.connect(self.on_folder_mode)
+        h.addWidget(self.btn_folder)
+        self.btn_freeze = QtWidgets.QToolButton()
+        self.btn_freeze.setText("Freeze")
+        self.btn_freeze.setCheckable(True)
+        self.btn_freeze.setAutoRaise(True)
+        self.btn_freeze.setToolTip("Freeze the picture on this frame (Shift+F): the timeline, playback and\n"
+                                   "sound go on, the picture stays. With A|B this freezes A – B keeps playing.")
+        self.btn_freeze.toggled.connect(lambda on: self.set_freeze("a", on))
+        h.addWidget(self.btn_freeze)
+        self.btn_in = QtWidgets.QToolButton()
+        self.btn_in.setText("In")
+        self.btn_in.setAutoRaise(True)
+        self.btn_in.setToolTip("Play from this frame (I).  Right-click: clear In.\n"
+                               "Shift+I: go to In.  Alt+X: clear In / Out")
+        self.btn_in.clicked.connect(self.set_in)
+        self.btn_in.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.btn_in.customContextMenuRequested.connect(lambda _: self.clear_in_out(out=False))
+        h.addWidget(self.btn_in)
+        self.btn_out = QtWidgets.QToolButton()
+        self.btn_out.setText("Out")
+        self.btn_out.setAutoRaise(True)
+        self.btn_out.setToolTip("Play up to this frame (O).  Right-click: clear Out.\n"
+                                "Shift+O: go to Out.  Alt+X: clear In / Out")
+        self.btn_out.clicked.connect(self.set_out)
+        self.btn_out.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.btn_out.customContextMenuRequested.connect(lambda _: self.clear_in_out(in_=False))
+        h.addWidget(self.btn_out)
+        self.btn_inout_clear = QtWidgets.QToolButton()
+        self.btn_inout_clear.setText("✕")
+        self.btn_inout_clear.setAutoRaise(True)
+        self.btn_inout_clear.setToolTip("Clear In / Out – play the whole sequence again (Alt+X)")
+        self.btn_inout_clear.clicked.connect(lambda: self.clear_in_out())
+        self.btn_inout_clear.setVisible(False)
+        h.addWidget(self.btn_inout_clear)
+        self.cb_loop = QtWidgets.QComboBox()
+        self.cb_loop.addItems(["Loop", "Ping-Pong", "Once"])
+        self.cb_loop.setToolTip("Loop – start again from the beginning\nPing-Pong – forwards and backwards\nOnce – stop at the end")
+        self.cb_loop.setCurrentIndex(int(self.settings.value("loop_mode", 0)))
+        self.cb_loop.currentIndexChanged.connect(self.on_loop_mode)
+        self.cache.set_loop(self.cb_loop.currentIndex() == 0)
+        h.addWidget(self.cb_loop)
+        h.addWidget(self.timeline, 1)
+
+    def _shortcuts(self):
+        def sc(key, fn):
+            s = QtGui.QShortcut(QtGui.QKeySequence(key), self)
+            s.setContext(QtCore.Qt.ApplicationShortcut)
+            s.activated.connect(fn)
+
+        sc("Ctrl+O", self.open_dialog)
+        sc("F1", self.show_about)
+        sc("Ctrl+E", lambda: exporter.save_3d_view(self) if self.viewer.model is not None else exporter.run_export(self))
+        sc("Ctrl+P", lambda: exporter.print_view(self))
+        sc("F2", lambda: rename.run_rename(self))
+        sc("Ctrl+Alt+O", self.replace_a_dialog)
+        sc("Shift+F", lambda: self.set_freeze("a", self.freeze_a is None))
+        sc("Ctrl+'", lambda: self.act_overlays.toggle())
+        sc("Ctrl+R", lambda: self._toggle_overlay("rulers"))
+        sc("Ctrl+;", lambda: self._toggle_overlay("guides_on"))
+        sc("I", self.set_in)
+        sc("O", self.set_out)
+        sc("Alt+X", self.clear_in_out)
+        sc("Shift+I", lambda: self.seq and self.goto(self.play_range_full()[0]))
+        sc("Shift+O", lambda: self.seq and self.goto(self.play_range_full()[1]))
+        sc("Ctrl+Shift+F", lambda: self.seq_b is not None and self.set_freeze("b", self.freeze_b is None))
+        sc("PgUp", lambda: self.cycle_layer(-1))
+        sc("PgDown", lambda: self.cycle_layer(1))
+        sc("Space", lambda: self.toggle_play(1))
+        sc("Shift+Space", lambda: self.toggle_play(-1))
+        sc("Ctrl+M", lambda: self.seq and self.edit_marker_at(self.cur))
+        sc("Alt+Left", lambda: self.jump_marker(-1))
+        sc("Alt+Right", lambda: self.jump_marker(1))
+        sc("Left", lambda: self.step(-1))
+        sc("Right", lambda: self.step(1))
+        sc(",", lambda: self.step(-1))
+        sc(".", lambda: self.step(1))
+        sc("Home", self.go_start)
+        sc("End", self.go_end)
+        sc("F", self.viewer.fit)
+        sc("1", lambda: self.viewer.set_zoom(1.0))
+        sc("2", lambda: self.viewer.set_zoom(2.0))
+        sc("+", lambda: self.sl_exp.setValue(self.sl_exp.value() + 5))
+        sc("=", lambda: self.sl_exp.setValue(self.sl_exp.value() + 5))
+        sc("-", lambda: self.sl_exp.setValue(self.sl_exp.value() - 5))
+        sc("0", lambda: self.sl_exp.setValue(0))
+        sc("R", lambda: self.set_gizmo_mode("scale") if self.viewer.model is not None else self._chan_key(1))
+        sc("E", lambda: self.set_gizmo_mode("rotate"))
+        sc("G", lambda: self.act_grid3d.toggle() if self.viewer.model is not None else self._chan_key(2))
+        sc("B", lambda: self._chan_key(3))
+        sc("A", lambda: self._chan_key(4))
+        sc("L", lambda: self._chan_key(5))
+        sc("C", lambda: self._chan_key(0))
+        sc("Ctrl+Z", lambda: self.undo_edit() if self.viewer.model is not None else None)
+        sc("Ctrl+B", lambda: self.drop_to_origin() if self.viewer.model is not None else None)
+        sc("Ctrl+Shift+E", lambda: self.export_model_dialog() if self.viewer.model is not None else None)
+        sc("H", lambda: self.hide_selected() if self.viewer.model is not None else None)
+        sc("Shift+H", lambda: self.hide_unselected() if self.viewer.model is not None else None)
+        sc("Alt+H", lambda: self.show_all_objects() if self.viewer.model is not None else None)
+        sc("T", lambda: self.act_tex3d.toggle() if self.viewer.model is not None else self.act_checker.toggle())
+        sc("W", lambda: self.set_gizmo_mode("move"))
+        sc("D", lambda: self.viewer.model is not None and self.cb_disp3d.setCurrentIndex(
+            (self.cb_disp3d.currentIndex() + 1) % self.cb_disp3d.count()))
+        sc("U", lambda: self.viewer.model is not None and self.act_zup.toggle())
+        sc("X", lambda: self.viewer.model is not None and self.act_axes3d.toggle())
+        sc("P", lambda: self.act_pano.toggle())
+        sc("Q", lambda: self.set_gizmo_mode("select") if self.viewer.model is not None else self.toggle_ab())
+        sc("Shift+Q", self.cycle_compare)
+        sc("Ctrl+Shift+O", self.open_b_dialog)
+        sc("Shift+N", self.toggle_cmp_labels)
+        sc("Ctrl+G", self.toggle_grade)
+        sc("M", self.toggle_sound)
+        sc("Ctrl+S", self.save_session)
+
+    # ---------- A|B compare toolbar (shown only while B is open) ----------
+    def _build_toolbar_b(self):
+        tb = QtWidgets.QToolBar("Compare B")
+        tb.setMovable(False)
+        self.addToolBarBreak()
+        self.addToolBar(tb)
+        self.tb_b = tb
+        tb.setStyleSheet("QToolBar { border-top: 1px solid #5a4a1e; background: #2b2820; }")
+        self.lbl_b = QtWidgets.QLabel()
+        self.lbl_b.setStyleSheet("color:#ffd66b; font-weight:bold; padding: 0 6px;")
+        self.lbl_b.setMaximumWidth(360)
+        tb.addWidget(self.lbl_b)
+        tb.addSeparator()
+        self.b_mode_btns = {}
+        grp = QtWidgets.QButtonGroup(tb)
+        grp.setExclusive(True)
+        for key, text, tip in (("A", "A", "Show A only (Q flips)"), ("B", "B", "Show B only (Q flips)"),
+                               ("wipe", "Wipe", "A and B divided by a line – drag the dot to move, the ring to turn"),
+                               ("side", "Side by side", "A and B next to each other"),
+                               ("diff", "Difference", "|A − B|: black where they are equal")):
+            b = QtWidgets.QToolButton()
+            b.setText(text)
+            b.setToolTip(tip + ("\nShift+Q: next mode" if key in ("wipe", "side", "diff") else ""))
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=False, k=key: self.set_compare("off", False) if k == "A" else
+                              self.set_compare("off", True) if k == "B" else self.set_compare(k))
+            grp.addButton(b)
+            tb.addWidget(b)
+            self.b_mode_btns[key] = b
+        tb.addSeparator()
+        self.b_wipe_lbl = QtWidgets.QLabel(" Line ")
+        self.act_b_wipe_lbl = tb.addWidget(self.b_wipe_lbl)
+        import math
+        self.b_wipe_acts = []
+        for text, ang, tip in (("|", 0.0, "Vertical line"), ("—", math.pi / 2, "Horizontal line"),
+                               ("/", -math.pi / 4, "Diagonal line")):
+            a = tb.addAction(text)
+            a.setToolTip(tip + " (or drag the ring on the line; Shift: 15° steps)")
+            a.triggered.connect(lambda _=False, g=ang: (self.set_compare("wipe"), self.viewer.reset_wipe(g)))
+            self.b_wipe_acts.append(a)
+        self.b_diff_lbl = QtWidgets.QLabel(" Strength ")
+        self.act_b_diff_lbl = tb.addWidget(self.b_diff_lbl)
+        self.cb_b_diff = QtWidgets.QComboBox()
+        for k in (1, 4, 16, 64):
+            self.cb_b_diff.addItem(f"×{k}", k)
+        self.cb_b_diff.setToolTip("Makes small differences (noise, flicker) visible")
+        self.cb_b_diff.currentIndexChanged.connect(lambda _: self._set_diff_gain(self.cb_b_diff.currentData()))
+        self.act_b_diff = tb.addWidget(self.cb_b_diff)
+        tb.addSeparator()
+        tb.addWidget(QtWidgets.QLabel(" B colour "))
+        self.cb_b_colour = QtWidgets.QComboBox()
+        self.cb_b_colour.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
+        self.cb_b_colour.setToolTip("How B is shown when it was made differently from A:\n"
+                                    "Linear (raw) for a display-ready PNG / JPG, another view,\n"
+                                    "or (with View = OCIO) B's own OCIO input space")
+        self.cb_b_colour.activated.connect(lambda _: self.set_b_colour(self.cb_b_colour.currentData()))
+        tb.addWidget(self.cb_b_colour)
+        self.ck_b_grade = QtWidgets.QCheckBox("Grade on B")
+        self.ck_b_grade.setToolTip("Apply the colour adjust (Grade) to B too")
+        self.ck_b_grade.toggled.connect(self._b_grade_toggled)
+        tb.addWidget(self.ck_b_grade)
+        self.ck_b_names = QtWidgets.QCheckBox("Names")
+        self.ck_b_names.setToolTip("Show the A / B names on the image (Shift+N)")
+        self.ck_b_names.toggled.connect(lambda on: on != self.viewer.show_labels and self.toggle_cmp_labels())
+        tb.addWidget(self.ck_b_names)
+        tb.addSeparator()
+        self.btn_freeze_a = QtWidgets.QToolButton()
+        self.btn_freeze_a.setText("Freeze A")
+        self.btn_freeze_a.setCheckable(True)
+        self.btn_freeze_a.setToolTip("A stays on its current frame, B keeps playing (Shift+F)")
+        self.btn_freeze_a.toggled.connect(lambda on: self.set_freeze("a", on))
+        tb.addWidget(self.btn_freeze_a)
+        self.btn_freeze_b = QtWidgets.QToolButton()
+        self.btn_freeze_b.setText("Freeze B")
+        self.btn_freeze_b.setCheckable(True)
+        self.btn_freeze_b.setToolTip("B stays on its current frame, A keeps playing (Ctrl+Shift+F)")
+        self.btn_freeze_b.toggled.connect(lambda on: self.set_freeze("b", on))
+        tb.addWidget(self.btn_freeze_b)
+        tb.addSeparator()
+        a = tb.addAction("Swap A ↔ B")
+        a.setToolTip("Swap the sides of A and B on screen\n(Compare → Make B the main sequence: B drives the timeline)")
+        a.triggered.connect(self.swap_sides)
+        a = tb.addAction("Close B")
+        a.setToolTip("Stop comparing")
+        a.triggered.connect(self.close_b)
+        tb.setVisible(False)
+
+    def _b_grade_toggled(self, on):
+        self.grade.apply_b = bool(on)
+        if getattr(self, "_grade_panel", None):
+            self._grade_panel.load()
+        self.grade_changed()
+
+    def _sync_b_toolbar(self):
+        if not hasattr(self, "tb_b"):
+            return
+        has_b = self.seq_b is not None and self.viewer.model is None
+        self.tb_b.setVisible(has_b)
+        if not has_b:
+            return
+        v = self.viewer
+        name = self.viewer.label_b or (self.seq_b.label if self.seq_b else "")
+        self.lbl_b.setText("B  " + name)
+        self.lbl_b.setToolTip(self.seq_b.paths[0] if self.seq_b else "")
+        key = ("B" if v.show_b else "A") if v.cmp_mode == "off" else v.cmp_mode
+        for k, b in self.b_mode_btns.items():
+            b.setChecked(k == key)
+        wipe = v.cmp_mode == "wipe"
+        self.act_b_wipe_lbl.setVisible(wipe)
+        for a in self.b_wipe_acts:
+            a.setVisible(wipe)
+        diff = v.cmp_mode == "diff"
+        self.act_b_diff_lbl.setVisible(diff)
+        self.act_b_diff.setVisible(diff)
+        self.cb_b_diff.blockSignals(True)
+        self.cb_b_diff.setCurrentIndex(max(0, self.cb_b_diff.findData(v.diff_gain)))
+        self.cb_b_diff.blockSignals(False)
+        # B colour choices (OCIO input spaces only while View = OCIO)
+        cur = str(self.settings.value("b_colour", "same"))
+        cb = self.cb_b_colour
+        cb.blockSignals(True)
+        cb.clear()
+        cb.addItem("Same as A", "same")
+        for k in range(4):
+            cb.addItem(VIEW_MODES[k], str(k))
+        if self.ocio.available and self.cb_mode.currentIndex() == 4:
+            cb.insertSeparator(cb.count())
+            for i in range(self.cb_in.count()):
+                cb.addItem("OCIO: " + self.cb_in.itemText(i), "ocio:" + self.cb_in.itemText(i))
+        i = cb.findData(cur)
+        cb.setCurrentIndex(i if i >= 0 else 0)
+        cb.blockSignals(False)
+        self.ck_b_grade.blockSignals(True)
+        self.ck_b_grade.setChecked(self.grade.apply_b)
+        self.ck_b_grade.setEnabled(not self.grade.is_identity())
+        self.ck_b_grade.blockSignals(False)
+        self.ck_b_names.blockSignals(True)
+        self.ck_b_names.setChecked(v.show_labels)
+        self.ck_b_names.blockSignals(False)
+
+    # ---------- 3D model viewer ----------
+    def _build_toolbar_3d(self):
+        tb = QtWidgets.QToolBar("3D")
+        tb.setMovable(False)
+        self.addToolBar(tb)
+        self.tb_3d = tb
+        tb.addWidget(QtWidgets.QLabel(" Display "))
+        self.cb_disp3d = QtWidgets.QComboBox()
+        self.cb_disp3d.addItems(view3d.DISPLAY_MODES)
+        self.cb_disp3d.setToolTip("Shaded / wireframe / normals / X-Ray / bounding box (D cycles)")
+        self.cb_disp3d.setCurrentIndex(int(self.settings.value("disp3d", 0)))
+        self.cb_disp3d.currentIndexChanged.connect(self._apply_3d)
+        tb.addWidget(self.cb_disp3d)
+        self.btn_lines3d = QtWidgets.QToolButton()
+        self.btn_lines3d.setText("Lines")
+        self.btn_lines3d.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.btn_lines3d.setToolTip("Colour of the lines: Shaded + Wire has its own colour,\n"
+                                    "Wireframe and X-Ray share one")
+        self.lines_menu = QtWidgets.QMenu(self)
+        self.lines_menu.aboutToShow.connect(self._fill_lines_menu)
+        self.btn_lines3d.setMenu(self.lines_menu)
+        self.act_lines3d = tb.addWidget(self.btn_lines3d)
+        self._set_line_colour(self.settings.value("swire_col3d", "#141417"), save=False, key="swire_col3d")
+        self._set_line_colour(self.settings.value("line_col3d", "#d9dee8"), save=False, key="line_col3d")
+        self.act_tex3d = tb.addAction("Textures")
+        self.act_tex3d.setCheckable(True)
+        self.act_tex3d.setChecked(self.settings.value("tex3d", "true") in (True, "true"))
+        self.act_tex3d.setToolTip("Show textures (T); the list next to it chooses which map –\n"
+                                  "or a UV checker (large / medium / small) to see stretching and seams")
+        self.act_tex3d.toggled.connect(self._apply_3d)
+        self.cb_map3d = QtWidgets.QComboBox()
+        self.cb_map3d.setToolTip("Which texture map of the model is shown: base colour, normal, roughness ...")
+        self.cb_map3d.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
+        self.cb_map3d.currentIndexChanged.connect(self._apply_3d)
+        self.act_map3d = tb.addWidget(self.cb_map3d)
+        self.cb_uvset3d = QtWidgets.QComboBox()
+        self.cb_uvset3d.setToolTip("Which UV set the textures (and the UV checker) use – e.g. UV 2 is often\n"
+                                   "the lightmap UV in Unreal Engine")
+        self.cb_uvset3d.activated.connect(lambda *_: self.set_uv_set(self.cb_uvset3d.currentData() or 0))
+        self.act_uvset3d = tb.addWidget(self.cb_uvset3d)
+        self.act_uvset3d.setVisible(False)
+        self.act_grid3d = tb.addAction("Grid")
+        self.act_grid3d.setCheckable(True)
+        self.act_grid3d.setChecked(self.settings.value("grid3d", "true") in (True, "true"))
+        self.act_grid3d.setToolTip("Ground grid (G)")
+        self.act_grid3d.toggled.connect(self._apply_3d)
+        self.act_axes3d = tb.addAction("Axes")
+        self.act_axes3d.setCheckable(True)
+        self.act_axes3d.setChecked(self.settings.value("axes3d", "true") in (True, "true"))
+        self.act_axes3d.setToolTip("Coloured X / Y / Z axes at the model's origin (X).\n"
+                                   "The small axes in the bottom-left corner are always shown.")
+        self.act_axes3d.toggled.connect(self._apply_3d)
+        self.act_zup = tb.addAction("Z-up")
+        self.act_zup.setCheckable(True)
+        self.act_zup.setToolTip("The model uses Z as up (e.g. exported from 3ds Max) – rotate it upright (U)")
+        self.act_zup.toggled.connect(self._toggle_zup)
+        tb.addWidget(QtWidgets.QLabel("  Units "))
+        self.cb_units3d = QtWidgets.QComboBox()
+        self.cb_units3d.addItems(["from file"] + [n for n, _ in model3d.UNIT_CHOICES])
+        self.cb_units3d.setToolTip("What one unit in the file means.\n"
+                                   "FBX, USD, DAE and glTF store their units; OBJ, STL, PLY and 3DS do not,\n"
+                                   "so choose the unit your program exported with (e.g. cm from 3ds Max).")
+        i = self.cb_units3d.findText(self.settings.value("units3d", "from file"))
+        self.cb_units3d.setCurrentIndex(max(0, i))
+        self.cb_units3d.currentIndexChanged.connect(self._apply_units)
+        tb.addWidget(self.cb_units3d)
+        tb.addSeparator()
+        a = tb.addAction("Fit")
+        a.setToolTip("Frame the model (F or double-click)")
+        a.triggered.connect(self.viewer.fit)
+        tb.addSeparator()
+        self.btn_objects = QtWidgets.QToolButton()
+        self.btn_objects.setText("Objects")
+        self.btn_objects.setToolTip("Show or hide the separate objects of the model")
+        self.btn_objects.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.objects_panel = ObjectsPanel(self)
+        m_obj = QtWidgets.QMenu(self.btn_objects)
+        wa = QtWidgets.QWidgetAction(m_obj)
+        wa.setDefaultWidget(self.objects_panel)
+        m_obj.addAction(wa)
+        m_obj.aboutToShow.connect(self.objects_panel.refresh)
+        self.btn_objects.setMenu(m_obj)
+        self.act_objects = tb.addWidget(self.btn_objects)
+        self.act_objects.setVisible(False)
+        self.btn_model = QtWidgets.QToolButton()
+        self.btn_model.setText("Model")
+        self.btn_model.setToolTip("Pivot, move to 0, 0, 0, undo and back to the file")
+        self.btn_model.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        m_mod = QtWidgets.QMenu(self.btn_model)
+        m_mod.aboutToShow.connect(lambda: self._fill_model_menu(m_mod))
+        self.btn_model.setMenu(m_mod)
+        tb.addWidget(self.btn_model)
+        tb.addSeparator()
+        self.gizmo_btns = {}
+        for mode, txt, key, tip in (("select", "Select", "Q", "Select objects (click), no gizmo"),
+                                    ("move", "Move", "W", "Move the selected objects (or the whole model)"),
+                                    ("rotate", "Rotate", "E", "Rotate around each object's pivot"),
+                                    ("scale", "Scale", "R", "Scale around each object's pivot (centre box: uniform)")):
+            b = QtWidgets.QToolButton()
+            b.setText(txt)
+            b.setCheckable(True)
+            b.setChecked(mode == "select")
+            b.setToolTip(f"{tip} ({key}) – changes go straight into the vertices; Ctrl+Z undoes")
+            b.clicked.connect(lambda _=False, m_=mode: self.set_gizmo_mode(m_))
+            tb.addWidget(b)
+            self.gizmo_btns[mode] = b
+        self.cb_gizmo_axes = QtWidgets.QComboBox()
+        self.cb_gizmo_axes.addItems(["World", "Local"])
+        self.cb_gizmo_axes.setToolTip("Gizmo axes: World (the file's X / Y / Z) or Local (the object's own)")
+        self.cb_gizmo_axes.setCurrentIndex(1 if self.gizmo_local else 0)
+        self.cb_gizmo_axes.currentIndexChanged.connect(self._gizmo_axes_changed)
+        tb.addWidget(self.cb_gizmo_axes)
+        self.btn_snap_grid = QtWidgets.QToolButton()
+        self.btn_snap_grid.setText("Snap grid")
+        self.btn_snap_grid.setCheckable(True)
+        self.btn_snap_grid.setChecked(self.snap_grid)
+        self.btn_snap_grid.setToolTip("Move in steps of the ground grid")
+        self.btn_snap_grid.toggled.connect(lambda on: self._set_snap("snap_grid", on))
+        tb.addWidget(self.btn_snap_grid)
+        self.btn_snap_angle = self._snap_button("angle", gizmo.ANGLE_STEPS, "°", "Rotate in steps of")
+        tb.addWidget(self.btn_snap_angle)
+        self.btn_snap_scale = self._snap_button("scale", gizmo.SCALE_STEPS, " %", "Scale in steps of")
+        tb.addWidget(self.btn_snap_scale)
+        self.act_check = tb.addAction("Check model")
+        self.act_check.setCheckable(True)
+        self.act_check.setToolTip("Open / non-manifold edges, flipped normals, degenerate and duplicate faces,\n"
+                                  "loose parts, n-gons, loose vertices and UV problems – in a panel on the right")
+        self.act_check.toggled.connect(self.toggle_check_panel)
+        self.act_uv = tb.addAction("UV map")
+        self.act_uv.setCheckable(True)
+        self.act_uv.setToolTip("Show the UV map next to the model: islands, overlaps, wire, checker;\n"
+                               "drag the bar between them to change the sizes")
+        self.act_uv.toggled.connect(self.toggle_uv_panel)
+        b = QtWidgets.QToolButton()
+        b.setText("Save view")
+        b.setToolTip("Save the 3D view as a PNG / JPEG image, up to 4× the window size, optionally with a\n"
+                     "transparent background (Ctrl+E); the arrow: Print (Ctrl+P) and PDF")
+        b.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        b.clicked.connect(lambda: exporter.save_3d_view(self))
+        m_sv = QtWidgets.QMenu(b)
+        m_sv.addAction("Save view…\tCtrl+E").triggered.connect(lambda: exporter.save_3d_view(self))
+        m_sv.addAction("Print…\tCtrl+P").triggered.connect(lambda: exporter.print_view(self))
+        m_sv.addAction("PDF…").triggered.connect(lambda: exporter.print_view(self, to_pdf=True))
+        b.setMenu(m_sv)
+        # in the top bar, right after Export (shown in 3D only)
+        acts = self.tb_main.actions()
+        k = acts.index(self.act_export_main)
+        before = acts[k + 1] if k + 1 < len(acts) else None
+        sv = self.tb_main.insertWidget(before, b) if before is not None else self.tb_main.addWidget(b)
+        self._save_view_action = sv
+        # the mouse hint and About go to the top bar in 3D (this bar is full): see _set_model_mode
+        tm = self.tb_main
+        self._tb_main_3d_only = [self._save_view_action]
+        self._tb_main_always = []
+        spacer = QtWidgets.QWidget()
+        spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+        self._tb_main_always.append(tm.addWidget(spacer))
+        hint = QtWidgets.QLabel("Drag: orbit · Middle-drag: pan · Wheel: zoom   ")
+        hint.setToolTip("Left-drag: orbit · Middle / Alt / Shift + drag: pan · Wheel: zoom · double-click: fit")
+        hint.setStyleSheet("color:#999;")
+        self._tb_main_3d_only.append(tm.addWidget(hint))
+        a = tm.addAction("Settings")
+        a.setToolTip("Images: RAM cache, frame rate and reading threads\n"
+                     "3D: background, largest texture size and saved model checks")
+        a.triggered.connect(self.show_settings)
+        self._tb_main_always.append(a)
+        a = tm.addAction(f"About  v{VERSION}")
+        a.setToolTip("Version, libraries, license and shortcuts (F1)")
+        a.triggered.connect(self.show_about)
+        self._tb_main_always.append(a)
+        for a in self._tb_main_3d_only:
+            a.setVisible(False)
+        tb.setVisible(False)
+
+    def _split_sizes(self):
+        """Viewer | UV map | check bar: the check bar about 1/5, the UV map half of the rest."""
+        W = max(400, self.split.width())
+        chk = int(W * 0.2) if self.check_bar.isVisible() else 0
+        if self.check_bar.isVisible():
+            chk = max(240, min(chk, 340))
+        rest = W - chk
+        uv = rest // 2 if self.uv_panel.isVisible() else 0
+        self.split.setSizes([rest - uv, uv, chk])
+
+    def toggle_check_panel(self, on):
+        on = bool(on) and self.viewer.model is not None
+        self.act_check.blockSignals(True)
+        self.act_check.setChecked(on)
+        self.act_check.blockSignals(False)
+        self.check_bar.setVisible(on)
+        if on:
+            self.check_bar.run(fresh=False)
+        else:
+            self.viewer.r3d.set_check_highlights([])
+            self.viewer.update()
+        self._split_sizes()
+
+    def toggle_uv_panel(self, on):
+        on = bool(on) and self.viewer.model is not None
+        self.act_uv.blockSignals(True)
+        self.act_uv.setChecked(on)
+        self.act_uv.blockSignals(False)
+        self.uv_panel.setVisible(on)
+        if not on:
+            self.viewer.r3d.set_heat([])            # the texel density heatmap goes with the panel
+            self.viewer.update()
+        self._split_sizes()
+        if on:
+            self.uv_panel.run()
+
+    LINE_COLOURS = [("White", "#d9dee8"), ("Light grey", "#9aa0a8"), ("Dark grey", "#4a4d52"), ("Black", "#000000"),
+                    ("Yellow", "#ffd66b"), ("Orange", "#ff9f40"), ("Cyan", "#5fd7ff"), ("Green", "#6bdc7a"),
+                    ("Magenta", "#ff6bd6"), ("Red", "#ff5a50")]
+
+    def _line_key(self):
+        """Which line colour the Lines button changes: Shaded + Wire has its own."""
+        return "swire_col3d" if self.cb_disp3d.currentIndex() == 1 else "line_col3d"
+
+    def _line_default(self, key):
+        return "#141417" if key == "swire_col3d" else "#d9dee8"
+
+    def _fill_lines_menu(self):
+        m = self.lines_menu
+        m.clear()
+        key = self._line_key()
+        cur = self.settings.value(key, self._line_default(key)).lower()
+        for n, c in self.LINE_COLOURS:
+            pm = QtGui.QPixmap(12, 12)
+            pm.fill(QtGui.QColor(c))
+            a = m.addAction(QtGui.QIcon(pm), n)
+            a.setCheckable(True)
+            a.setChecked(c.lower() == cur)
+            a.triggered.connect(lambda _=False, c=c: self._set_line_colour(c))
+        m.addSeparator()
+        m.addAction("Other colour…").triggered.connect(self._other_line_colour)
+
+    def _other_line_colour(self):
+        key = self._line_key()
+        c = QtWidgets.QColorDialog.getColor(QtGui.QColor(self.settings.value(key, self._line_default(key))), self,
+                                            "Line colour")
+        if c.isValid():
+            self._set_line_colour(c.name())
+
+    def _set_line_colour(self, hexcol, save=True, key=None):
+        key = key or self._line_key()
+        c = QtGui.QColor(hexcol)
+        rgb = (c.redF(), c.greenF(), c.blueF())
+        if key == "swire_col3d":
+            self.viewer.r3d.shaded_wire_color = rgb
+        else:
+            self.viewer.r3d.line_color = rgb
+        if save:
+            self.settings.setValue(key, c.name())
+        self._update_lines_button()
+        self.viewer.update()
+
+    def _update_lines_button(self):
+        key = self._line_key()
+        pm = QtGui.QPixmap(12, 12)
+        pm.fill(QtGui.QColor(self.settings.value(key, self._line_default(key))))
+        self.btn_lines3d.setIcon(QtGui.QIcon(pm))
+        self.btn_lines3d.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+
+    def _apply_3d(self):
+        r = self.viewer.r3d
+        r.display = self.cb_disp3d.currentIndex()
+        self.act_lines3d.setVisible(r.display in (1, 2, 4, 5, 6))  # Shaded + Wire, Wireframe, X-Ray, boxes
+        self._update_lines_button()
+        r.use_textures = self.act_tex3d.isChecked()
+        data = self.cb_map3d.currentData()
+        picked = self.cb_map3d.currentIndex() != getattr(self, "_map3d_prev", -1)   # a new choice in the list
+        if data and data[0] == "__picture__":
+            data = self._pick_picture()
+        if data and data[0] == "__checker__":              # open the checker window, show the checker
+            self.show_checker_settings()
+            k = self.cb_map3d.findText(view3d.CHECKER_PREFIX)
+            self.cb_map3d.blockSignals(True)
+            self.cb_map3d.setCurrentIndex(k if k >= 0 else max(0, getattr(self, "_map3d_prev", 0)))
+            self.cb_map3d.blockSignals(False)
+            data = self.cb_map3d.currentData()
+        if data:
+            self._map3d_prev = self.cb_map3d.currentIndex()
+            r.map_name, r.tex_chan = data
+            # picking the checker or a picture shows it; Textures can still be switched off afterwards
+            if picked and r.map_name.startswith((view3d.CHECKER_PREFIX, view3d.PICTURE_PREFIX)) and not r.use_textures:
+                self.act_tex3d.blockSignals(True)
+                self.act_tex3d.setChecked(True)          # picking the checker shows it
+                self.act_tex3d.blockSignals(False)
+                r.use_textures = True
+        self.cb_map3d.setEnabled(r.use_textures and self.cb_map3d.count() > 1)
+        self.cb_uvset3d.setEnabled(r.use_textures)
+        r.show_grid = self.act_grid3d.isChecked()
+        r.show_axes = self.act_axes3d.isChecked()
+        self.settings.setValue("axes3d", r.show_axes)
+        self.settings.setValue("disp3d", r.display)
+        self.settings.setValue("tex3d", r.use_textures)
+        self.settings.setValue("grid3d", r.show_grid)
+        self.viewer.update()
+        if self.viewer.model is not None:
+            self.refresh_ui()
+
+    def _model_clicked(self, x, y, ctrl):
+        k = self.viewer.r3d.pick(x, y)
+        if k is None:
+            if not ctrl:
+                self.select_objects(set())
+            return
+        self._select_mesh(k, ctrl)
+
+    def _select_mesh(self, k, ctrl=False):
+        """Select the object that mesh k belongs to (Ctrl: add / remove it)."""
+        grp = self.objects_panel.group_of(k)
+        if grp is None:
+            return
+        name, ix = grp
+        if ctrl and self.sel_meshes:                       # Ctrl+click: add / remove an object
+            ix = set(ix)
+            new = (self.sel_meshes - ix) if ix <= self.sel_meshes else (self.sel_meshes | ix)
+            names = self.objects_panel.names_of(new)
+            self.select_objects(new, names[0] if len(names) == 1 else f"{len(names)} objects")
+        else:
+            self.select_objects(set(ix), name)
+
+    # ---------- pivots, move to the origin, export
+    def _edit_groups(self):
+        """[(name, mesh indices)] the pivot commands work on: the selected objects, else None (whole model)."""
+        if not self.sel_meshes:
+            return None
+        return [(n, ix) for n, ix, _t in self.objects_panel.groups if set(ix) <= self.sel_meshes]
+
+    def _obj_pivot(self, name, ix):
+        m = self.viewer.model
+        if name not in self.obj_pivots:
+            self.obj_pivots[name] = model_export.original_pivot([m.meshes[i] for i in ix])
+        return self.obj_pivots[name]
+
+    def _length_text(self, v):
+        """A length in model units as text in the units chosen in the toolbar (or 'units')."""
+        mpu = self._effective_units()[0]
+        if not mpu:
+            return f"{v:.4g} units"
+        for name, u in model3d.UNIT_CHOICES:            # the unit in use (chosen, or the file's own)
+            if abs(mpu - u) / u < 1e-4:
+                x = v * mpu / u
+                return f"{x:.4g} {name}" if abs(x) < 1e5 else model3d.format_length(v * mpu)
+        return model3d.format_length(v * mpu)
+
+    def _obj_frame(self, name, ix):
+        """The object's own axes (Local): from the file, turned along when it is rotated."""
+        if name not in self.obj_frames:
+            m = self.viewer.model
+            rot = next((getattr(m.meshes[i], "node_rot", None) for i in ix
+                        if getattr(m.meshes[i], "node_rot", None) is not None), None)
+            self.obj_frames[name] = gizmo.orthonormal(rot) if rot is not None else np.identity(3)
+        return self.obj_frames[name]
+
+    def _geometry_edited(self):
+        """After a gizmo drag or its undo: bounds, panels and saved checks follow the new vertices."""
+        m = self.viewer.model
+        m.finish()
+        m.edited = True
+        r = self.viewer.r3d
+        r._grid_dirty = True
+        meshcheck.forget()
+        self._update_pivot_marks()
+        if self.check_bar.isVisible():
+            self.check_bar.run(fresh=False)
+        if self.uv_panel.isVisible():
+            self.uv_panel.run()
+        self.viewer.update()
+
+    def set_gizmo_mode(self, mode):
+        if self.viewer.model is None:
+            return
+        self.gizmo.mode = mode
+        for k, b in self.gizmo_btns.items():
+            b.setChecked(k == mode)
+        self.viewer.update()
+
+    def _fill_model_menu(self, menu):
+        menu.clear()
+        m = self.viewer.model
+        if m is None:
+            return
+        grp = self._edit_groups()
+        who = "whole model" if grp is None else (grp[0][0] if len(grp) == 1 else f"{len(grp)} selected objects")
+        # the shortcut is only written in the menu (\t): a real one here would clash with the window's own
+        a = menu.addAction(f"Drop to origin – {who}  (pivot to the bottom, move to 0, 0, 0, reset transforms)\tCtrl+B")
+        a.triggered.connect(self.drop_to_origin)
+        menu.addSeparator()
+        hdr = menu.addAction(f"Pivot – {who}")
+        hdr.setEnabled(False)
+        for key, label in model_export.PIVOTS:
+            a = menu.addAction("    " + label)
+            a.triggered.connect(lambda _=False, k=key: self.set_pivot(k))
+        menu.addSeparator()
+        a = menu.addAction(f"Move to 0, 0, 0  ({who}: pivot to the origin)")
+        a.triggered.connect(self.move_to_origin)
+        a = menu.addAction("Show pivots")
+        a.setCheckable(True)
+        a.setChecked(self.show_pivots)
+        a.toggled.connect(self._toggle_pivots)
+        menu.addSeparator()
+        a = menu.addAction("Undo\tCtrl+Z")
+        a.setEnabled(bool(self.edit_undo))
+        a.triggered.connect(self.undo_edit)
+        a = menu.addAction("Back to the file (reload)")
+        a.setEnabled(bool(getattr(m, "edited", False)))
+        a.triggered.connect(lambda: self.open_path(m.path))
+
+
+    def _snap_button(self, kind, steps, unit, tip):
+        b = QtWidgets.QToolButton()
+        b.setCheckable(True)
+        b.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        on = self.snap_angle if kind == "angle" else self.snap_scale
+        step = self.angle_step if kind == "angle" else self.scale_step
+        b.setChecked(on)
+        b.setText(f"Snap {step}{unit}")
+        b.setToolTip(f"{tip} … (the arrow chooses the step)")
+        menu = QtWidgets.QMenu(b)
+        for s in steps:
+            a = menu.addAction(f"{s}{unit}")
+            a.triggered.connect(lambda _=False, s=s: self._set_step(kind, s, b, unit))
+        b.setMenu(menu)
+        b.toggled.connect(lambda v: self._set_snap("snap_angle" if kind == "angle" else "snap_scale", v))
+        return b
+
+    def _set_step(self, kind, s, btn, unit):
+        if kind == "angle":
+            self.angle_step = s
+        else:
+            self.scale_step = s
+        self.settings.setValue(f"{kind}_step", s)
+        btn.setText(f"Snap {s}{unit}")
+        btn.setChecked(True)
+
+    def _set_snap(self, key, on):
+        setattr(self, key, bool(on))
+        self.settings.setValue(key, bool(on))
+
+    def _gizmo_axes_changed(self, i):
+        self.gizmo_local = i == 1
+        self.settings.setValue("gizmo_local", self.gizmo_local)
+        self.viewer.update()
+
+    def _toggle_pivots(self, on):
+        self.show_pivots = bool(on)
+        self.settings.setValue("show_pivots", self.show_pivots)
+        self._update_pivot_marks()
+
+    def _update_pivot_marks(self):
+        """The pivots drawn in the view: of the selected objects, else of the whole model."""
+        r = self.viewer.r3d
+        marks = []
+        if self.show_pivots and self.viewer.model is not None:
+            grp = self._edit_groups()
+            if grp is None:
+                marks.append((np.asarray(self.model_pivot), "pivot"))
+            else:
+                for n, ix in grp[:50]:
+                    marks.append((np.asarray(self._obj_pivot(n, ix)), n if len(grp) > 1 else "pivot"))
+        r.pivot_marks = marks
+        self.viewer.update()
+
+    def set_pivot(self, which):
+        m = self.viewer.model
+        r = self.viewer.r3d
+        grp = self._edit_groups()
+        self.edit_undo.append(("pivot", dict(self.obj_pivots), self.model_pivot.copy(), None))
+        if grp is None:
+            meshes = [me for k, me in enumerate(m.meshes) if k not in r.hidden] or m.meshes
+            self.model_pivot = np.zeros(3) if which == "origin" else (
+                model_export.original_pivot(m.meshes) * 0 if which == "original" else
+                model_export.anchor(meshes, which, r.z_up))
+        else:
+            for n, ix in grp:
+                ms = [m.meshes[i] for i in ix]
+                self.obj_pivots[n] = np.zeros(3) if which == "origin" else (
+                    model_export.original_pivot(ms) if which == "original" else model_export.anchor(ms, which, r.z_up))
+        if not self.show_pivots:
+            self.show_pivots = True
+        self._update_pivot_marks()
+        self.statusBar().showMessage(f"Pivot: {dict(model_export.PIVOTS)[which]}", 4000)
+
+    def drop_to_origin(self):
+        """Ctrl+B: pivot to the lowest point (centre of the base), move to 0, 0, 0 and reset the transforms
+        (the object's own axes become the world axes) – for the selected objects (each), else the whole model.
+        One step for Undo."""
+        m = self.viewer.model
+        if m is None:
+            return
+        r = self.viewer.r3d
+        grp = self._edit_groups()
+        if grp is None:
+            parts = [(None, [k for k in range(len(m.meshes))])]
+        else:
+            parts = [(n, list(ix)) for n, ix in grp]
+        idx = sorted({i for _n, ix in parts for i in ix})
+        snap = {i: (m.meshes[i].positions.astype(np.float64).copy(), m.meshes[i].normals.astype(np.float64).copy(),
+                    None if m.meshes[i].edges is None else m.meshes[i].edges.astype(np.float64).copy(),
+                    None if getattr(m.meshes[i], "node_pivot", None) is None else np.array(m.meshes[i].node_pivot))
+                for i in idx}
+        self.edit_undo.append(("xform", snap, (dict(self.obj_pivots), np.array(self.model_pivot)),
+                               dict(self.obj_frames)))
+        for name, ix in parts:
+            meshes = [m.meshes[i] for i in ix]
+            if name is None:                              # the whole model: its base (shown objects)
+                shown = [me for k, me in enumerate(m.meshes) if k not in r.hidden] or meshes
+                piv = model_export.anchor(shown, "bottom", r.z_up)
+            else:
+                piv = model_export.anchor(meshes, "bottom", r.z_up)
+            model_export.move_meshes(meshes, -piv)
+            for me in meshes:                             # reset transforms: at the origin, world axes
+                me.node_pivot = np.zeros(3)
+                me.node_rot = np.identity(3)
+            if name is None:
+                self.model_pivot = np.zeros(3)
+                for n, gix, _t in self.objects_panel.groups:
+                    gm = [m.meshes[i] for i in gix]
+                    self.obj_pivots[n] = model_export.original_pivot(gm)   # their pivots go along (now 0)
+                    self.obj_frames[n] = np.identity(3)
+            else:
+                self.obj_pivots[name] = np.zeros(3)
+                self.obj_frames[name] = np.identity(3)
+        r.dirty_meshes |= set(idx)
+        r.set_check_highlights([])
+        r.set_heat([])
+        self._geometry_edited()
+        r.fit()
+        self.viewer.update()
+        who = "the whole model" if grp is None else (grp[0][0] if len(grp) == 1 else f"{len(grp)} objects")
+        self.statusBar().showMessage(f"Dropped to the origin: {who} – pivot at the bottom, at 0, 0, 0, transforms "
+                                     "reset (Ctrl+Z undoes)", 6000)
+
+    def move_to_origin(self):
+        """Move the whole model (or each selected object) so its pivot is at 0, 0, 0."""
+        m = self.viewer.model
+        grp = self._edit_groups()
+        moves = []
+        if grp is None:
+            off = -np.asarray(self.model_pivot, np.float64)
+            moves.append((list(range(len(m.meshes))), off))
+        else:
+            for n, ix in grp:
+                moves.append((list(ix), -np.asarray(self._obj_pivot(n, ix), np.float64)))
+        if all(not np.any(o) for _ix, o in moves):
+            self.statusBar().showMessage("Already at 0, 0, 0", 4000)
+            return
+        self.edit_undo.append(("move", dict(self.obj_pivots), self.model_pivot.copy(), moves))
+        self._apply_moves(moves, grp is None)
+        self.statusBar().showMessage("Moved to 0, 0, 0 – Model ▸ Export… saves it; Undo (Ctrl+Z) or "
+                                     "Back to the file undoes it", 6000)
+
+    def _apply_moves(self, moves, whole, sign=1.0):
+        m = self.viewer.model
+        for ix, off in moves:
+            model_export.move_meshes([m.meshes[i] for i in ix], sign * off)
+            if whole:
+                self.model_pivot = self.model_pivot + sign * off
+                for n in list(self.obj_pivots):
+                    self.obj_pivots[n] = self.obj_pivots[n] + sign * off
+            else:
+                for n, gix, _t in self.objects_panel.groups:
+                    if set(gix) == set(ix) and n in self.obj_pivots:
+                        self.obj_pivots[n] = self.obj_pivots[n] + sign * off
+        self._model_geometry_changed(refit=whole)
+
+    def _model_geometry_changed(self, refit=False):
+        m = self.viewer.model
+        r = self.viewer.r3d
+        m.finish()
+        m.edited = True
+        r._release()
+        r.pending_upload = True
+        r._grid_dirty = True
+        r.set_check_highlights([])
+        r.set_heat([])
+        meshcheck.forget()
+        if refit:
+            r.fit()
+        self._update_pivot_marks()
+        if self.check_bar.isVisible():
+            self.check_bar.run(fresh=False)
+        if self.uv_panel.isVisible():
+            self.uv_panel.run()
+        self.viewer.update()
+
+    def undo_edit(self):
+        if not self.edit_undo or self.viewer.model is None:
+            return
+        entry = self.edit_undo.pop()
+        if entry[0] == "xform":                            # a gizmo drag: put the vertices back
+            _k, snap, (piv, mpiv), frames = entry
+            m = self.viewer.model
+            for i, (p0, n0, e0, np0) in snap.items():
+                me = m.meshes[i]
+                me.positions = np.ascontiguousarray(p0, np.float32)
+                me.normals = np.ascontiguousarray(n0, np.float32)
+                if e0 is not None:
+                    me.edges = np.ascontiguousarray(e0, np.float32)
+                if np0 is not None:
+                    me.node_pivot = np0
+            self.viewer.r3d.dirty_meshes |= set(snap)
+            self.obj_pivots, self.model_pivot, self.obj_frames = dict(piv), np.array(mpiv), dict(frames)
+            self._geometry_edited()
+            self.statusBar().showMessage("Undone", 3000)
+            return
+        kind, piv, mpiv, moves = entry
+        if kind == "move":
+            self._apply_moves(list(reversed(moves)), whole=(len(moves) == 1 and
+                                                            len(moves[0][0]) == len(self.viewer.model.meshes)),
+                              sign=-1.0)
+        self.obj_pivots, self.model_pivot = dict(piv), mpiv.copy()
+        self._update_pivot_marks()
+        self.statusBar().showMessage("Undone", 3000)
+
+    def export_model_dialog(self):
+        if self.viewer.model is None:
+            return
+        ExportModelDialog(self).exec()
+
+    def _set_hidden(self, hid):
+        self.viewer.r3d.hidden = set(hid)
+        self.objects_panel.refresh()
+        self.viewer.update()
+
+    def hide_selected(self):
+        """H: hide the selected objects."""
+        if not self.sel_meshes:
+            self.statusBar().showMessage("Nothing selected – click an object first", 4000)
+            return
+        hid = self.viewer.r3d.hidden | self.sel_meshes
+        self.select_objects(set())                         # a hidden object is not selected any more
+        self._set_hidden(hid)
+
+    def hide_unselected(self):
+        """Shift+H: hide everything but the selected objects."""
+        if not self.sel_meshes:
+            self.statusBar().showMessage("Nothing selected – click an object first", 4000)
+            return
+        self._set_hidden(set(range(len(self.viewer.model.meshes))) - self.sel_meshes)
+
+    def show_all_objects(self):
+        """Alt+H: show every object again."""
+        self._set_hidden(set())
+
+    def select_objects(self, meshes, name=""):
+        """Select an object (its meshes): highlighted in 3D; Check model and the UV map show only it."""
+        meshes = set(meshes)
+        if meshes == self.sel_meshes:
+            return
+        self.sel_meshes, self.sel_name = meshes, (name if meshes else "")
+        self.viewer.r3d.selected = set(meshes)
+        self.viewer.r3d.selected_label = self.sel_name
+        self.viewer.update()
+        self.objects_panel.show_selection(meshes)
+        self._update_pivot_marks()
+        if meshes:
+            tris = sum(len(self.viewer.model.meshes[i].indices) // 3 for i in meshes)
+            self.statusBar().showMessage(f"Selected: {self.sel_name}  ({tris:,} triangles)".replace(",", " ")
+                                         + "  –  click an empty place to clear", 5000)
+        if self.check_bar.isVisible():
+            self.check_bar.run(fresh=False)
+        if self.uv_panel.isVisible():
+            self.uv_panel.run()
+
+    def show_checker_settings(self):
+        if getattr(self, "_checker_dlg", None) is None:
+            self._checker_dlg = checker.make_dialog(self, self.checker_changed)
+        self._checker_dlg.show()
+        self._checker_dlg.raise_()
+        self._checker_dlg.activateWindow()
+
+    def checker_changed(self):
+        """The UV checker options changed: save them, redraw the model and the UV map."""
+        checker.save(self.settings)
+        self.viewer.update()
+        if self.uv_panel.isVisible():
+            self.uv_panel._checker = None
+            self.uv_panel.compose(True)
+
+    def set_uv_set(self, k, from_panel=False):
+        """Use UV set k on the model (and show it in the UV map panel)."""
+        k = int(k)
+        self.viewer.r3d.uv_set = k
+        i = self.cb_uvset3d.findData(k)
+        if i >= 0:
+            self.cb_uvset3d.setCurrentIndex(i)
+        if not from_panel and self.uv_panel.isVisible():
+            self.uv_panel.select_set(k)
+        self.viewer.update()
+
+    def _picture_index(self):
+        """Index of the 'Picture…' entry, or -1."""
+        for i in range(self.cb_map3d.count()):
+            d = self.cb_map3d.itemData(i)
+            if d and d[0] == "__picture__":
+                return i
+        return -1
+
+    def _add_picture_item(self, path):
+        """Add (or replace) the 'Picture: name' entry just above 'Picture…'; returns its index."""
+        for i in range(self.cb_map3d.count()):
+            d = self.cb_map3d.itemData(i)
+            if d and str(d[0]).startswith(view3d.PICTURE_PREFIX):
+                self.cb_map3d.removeItem(i)
+                break
+        k = self._picture_index()
+        k = self.cb_map3d.count() if k < 0 else k
+        self.cb_map3d.insertItem(k, "Picture: " + os.path.basename(path), (view3d.PICTURE_PREFIX + path, -1))
+        self.cb_map3d.setItemData(k, path + "\nTemporary – not one of the model's maps", QtCore.Qt.ToolTipRole)
+        return k
+
+    def _pick_picture(self):
+        """Choose a picture to put on the model; returns its combo data, or the previous choice's."""
+        start = self.settings.value("pic3d", "") or (os.path.dirname(self.viewer.model.path)
+                                                     if self.viewer.model is not None else "")
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Picture to put on the model (temporary – not one of its maps)", start,
+            "Pictures (*.png *.jpg *.jpeg *.tga *.tif *.tiff *.exr *.hdr *.bmp *.webp *.psd);;All files (*)")
+        self.cb_map3d.blockSignals(True)
+        if p:
+            self.settings.setValue("pic3d", p)
+            k = self._add_picture_item(p)
+        else:
+            k = min(getattr(self, "_map3d_prev", 0), self.cb_map3d.count() - 1)
+        self.cb_map3d.setCurrentIndex(k)
+        self.cb_map3d.blockSignals(False)
+        if p:
+            self.statusBar().showMessage("Temporary picture on the model – it is not one of the model's maps", 6000)
+        return self.cb_map3d.currentData()
+
+    def _effective_units(self):
+        """(metres per unit or None, note for the viewport)."""
+        m = self.viewer.model
+        choice = self.cb_units3d.currentText()
+        if choice != "from file":
+            mpu = dict(model3d.UNIT_CHOICES)[choice]
+            return mpu, f"Units: {choice} (set by you)"
+        if m is not None and m.mpu:
+            return m.mpu, f"Units: {model3d.unit_label(m.mpu)} ({m.units_source})"
+        return None, "Units: not stored in this file – choose them in the toolbar"
+
+    def _apply_units(self):
+        self.settings.setValue("units3d", self.cb_units3d.currentText())
+        r = self.viewer.r3d
+        r.mpu, r.units_note = self._effective_units()
+        r._grid_dirty = True
+        self.viewer.update()
+        if self.uv_panel.isVisible():
+            self.uv_panel.compose(True)              # texel density depends on the units
+
+    def _toggle_zup(self, on):
+        r = self.viewer.r3d
+        if r.model is not None and r.z_up != on:
+            r.toggle_up()
+            self.viewer.update()
+
+    def _set_model_mode(self, on):
+        if not on:
+            self.toggle_check_panel(False)       # the side panels belong to the 3D view
+            self.toggle_uv_panel(False)
+        self.tb_view.setVisible(not on)
+        if on and hasattr(self, "tb_b"):
+            self.tb_b.setVisible(False)
+        self.tb_3d.setVisible(on)
+        maps_act = getattr(self, "_maps_action", None)
+        exp_act = getattr(self, "act_export_main", None)
+        only3d = getattr(self, "_tb_main_3d_only", [])
+        always = getattr(self, "_tb_main_always", [])
+        for a in self.tb_main.actions()[1:]:
+            if a in always:
+                a.setVisible(True)                       # spacer, Settings, About
+            elif a in only3d:
+                a.setVisible(on)                         # mouse hint and About (the 3D bar has no room)
+            else:
+                a.setVisible(not on or a is maps_act or a is exp_act)   # Maps and Export stay (Export: the model)
+        if exp_act is not None:
+            exp_act.setToolTip(self.EXPORT_TIP_3D if on else self.EXPORT_TIP_2D)
+        self.transport.setVisible(not on)
+        if not on:
+            self.apply_view_settings()       # restores the OCIO widgets' visibility
+
+    def open_model(self, path):
+        self.stop()
+        if self.seq_b is not None:
+            self.close_b()
+        if self.viewer.model_error:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, "The 3D viewer could not start on this GPU/driver:\n\n"
+                                          + self.viewer.model_error)
+            return
+        self.stop()
+        self._clear_freeze()
+        self.seq = None
+        self.btn_sessions.hide()
+        self.layers = []
+        self.health = self._empty_health()
+        if self.verify_job:
+            self.verify_job["cancel"] = True
+            self.verify_job = None
+        self.banner.hide()
+        self.cache.set_sequence(None)
+        self.settings.setValue("last_dir", os.path.dirname(path))
+        self._add_recent(os.path.abspath(path))
+        self.model_req += 1
+        req = self.model_req
+        self.viewer.set_overlay(f"Loading model {os.path.basename(path)}…")
+        self.setWindowTitle(f"{os.path.basename(path)}  —  {APP_NAME} {VERSION}")
+
+        def work():
+            try:
+                m = model3d.load_model(path)
+                self.bridge.modelLoaded.emit(m, "", req)
+            except Exception as ex:
+                self.bridge.modelLoaded.emit(None, str(ex) or type(ex).__name__, req)
+
+        import threading
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_model_loaded(self, model, err, req):
+        if req != self.model_req:
+            return                            # another file was opened meanwhile
+        if model is None:
+            self.viewer.set_overlay(f"Could not load the model: {err}")
+            return
+        self.viewer.set_overlay("")
+        self.viewer.frame = None
+        self.viewer.set_model(model)
+        meshcheck.forget()
+        if self.check_bar.isVisible():
+            QtCore.QTimer.singleShot(0, lambda: self.check_bar.run(fresh=False))   # the panels follow the new model
+        if self.uv_panel.isVisible():
+            QtCore.QTimer.singleShot(0, self.uv_panel.run)
+        self.act_zup.blockSignals(True)
+        self.act_zup.setChecked(self.viewer.r3d.z_up)
+        self.act_zup.blockSignals(False)
+        self.cb_map3d.blockSignals(True)
+        self.cb_map3d.clear()
+        names = model.map_names
+        for n in names:
+            if n == "Roughness / Metallic":           # glTF: G = roughness, B = metallic (R often occlusion)
+                self.cb_map3d.addItem("Roughness / Metallic (all channels)", (n, -1))
+                self.cb_map3d.addItem("    Roughness (G channel)", (n, 1))
+                self.cb_map3d.addItem("    Metallic (B channel)", (n, 2))
+                if "Occlusion" not in names:
+                    self.cb_map3d.addItem("    R channel", (n, 0))
+            elif n == "Occlusion" and model.format.startswith("glTF"):
+                self.cb_map3d.addItem("Occlusion (R channel)", (n, 0))
+            else:
+                self.cb_map3d.addItem(n, (n, -1))
+        if any(me.uvs is not None for me in model.meshes):
+            if self.cb_map3d.count():
+                self.cb_map3d.insertSeparator(self.cb_map3d.count())
+            for label, _cells in view3d.CHECKER_SIZES:
+                self.cb_map3d.addItem(label, (label, -1))      # UV test texture instead of the model's maps
+            self.cb_map3d.addItem("UV checker settings…", ("__checker__", -1))
+            self.cb_map3d.setItemData(self.cb_map3d.count() - 1, "Colours, cells, labels, arrows and lines of the "
+                                      "UV checker (also used in the UV map)", QtCore.Qt.ToolTipRole)
+            self.cb_map3d.insertSeparator(self.cb_map3d.count())
+            last = self.settings.value("pic3d", "")
+            if last and os.path.isfile(last):
+                self._add_picture_item(last)
+            self.cb_map3d.addItem("Picture…", ("__picture__", -1))
+            self.cb_map3d.setItemData(self.cb_map3d.count() - 1,
+                                      "Put any picture on the model for a look – a temporary texture,\n"
+                                      "not one of the model's maps", QtCore.Qt.ToolTipRole)
+        self.cb_map3d.setCurrentIndex(0)          # base colour first
+        self._map3d_prev = 0
+        self.cb_map3d.blockSignals(False)
+        self.viewer.r3d.map_name = names[0] if names else "Base colour"
+        if not names and self.cb_map3d.count():
+            self.cb_map3d.setCurrentIndex(-1)     # no maps: nothing chosen until a checker is picked
+        self.viewer.r3d.tex_chan = -1
+        n_sets = meshcheck.uv_set_count(model)
+        self.cb_uvset3d.blockSignals(True)
+        self.cb_uvset3d.clear()
+        for k in range(n_sets):
+            self.cb_uvset3d.addItem(f"UV {k + 1}", k)
+        self.cb_uvset3d.blockSignals(False)
+        self.viewer.r3d.uv_set = 0
+        self.act_uvset3d.setVisible(n_sets > 1)
+        self._map3d_prev = self.cb_map3d.currentIndex()
+        self.sel_meshes, self.sel_name = set(), ""
+        self.obj_pivots, self.model_pivot, self.edit_undo = {}, np.zeros(3), []
+        self.obj_frames = {}
+        self.viewer.r3d.pivot_marks = []
+        self.objects_panel.load(model)
+        self._apply_3d()
+        self._apply_units()
+        self._set_model_mode(True)
+        self.act_map3d.setVisible(self.cb_map3d.count() > 0)
+        folder = os.path.dirname(model.path)
+        self.setWindowTitle(f"{os.path.basename(model.path)}  —  {folder}  —  {APP_NAME} {VERSION}")
+        pend = getattr(self, "_pending_model_session", None)
+        self._pending_model_session = None
+        self.session_path = ""
+        if pend and os.path.normcase(pend[0]) == os.path.normcase(os.path.abspath(model.path)):
+            self._apply_model_session(pend[1], pend[2])
+        if model.warnings:
+            self.statusBar().showMessage(f"{len(model.warnings)} warning(s) – right-click the model for details", 6000)
+
+    def _apply_model_session(self, d, p):
+        import numpy as np
+        r = self.viewer.r3d
+        ds = d.get("display", {})
+        for act, k in ((self.act_tex3d, "textures"), (self.act_grid3d, "grid"), (self.act_axes3d, "axes")):
+            if k in ds:
+                act.setChecked(bool(ds[k]))
+        if "mode" in ds and 0 <= int(ds["mode"]) < self.cb_disp3d.count():
+            self.cb_disp3d.setCurrentIndex(int(ds["mode"]))
+        if ds.get("lines"):
+            self._set_line_colour(ds["lines"], key="line_col3d")
+        if "hidden" in ds:
+            self.objects_panel.set_hidden_names(ds.get("hidden") or [])
+        if ds.get("shaded_wire"):
+            self._set_line_colour(ds["shaded_wire"], key="swire_col3d")
+        pic = ds.get("picture", "")
+        if pic and os.path.isfile(pic) and self._picture_index() >= 0:
+            self.cb_map3d.blockSignals(True)
+            self._add_picture_item(pic)
+            self.cb_map3d.blockSignals(False)
+        i = self.cb_map3d.findText(ds.get("map", ""))
+        if i >= 0:
+            self.cb_map3d.setCurrentIndex(i)
+        i = self.cb_units3d.findText(ds.get("units", ""))
+        if i >= 0:
+            self.cb_units3d.setCurrentIndex(i)
+        cam = d.get("camera", {})
+        if "z_up" in cam and bool(cam["z_up"]) != bool(r.z_up):
+            r.z_up = bool(cam["z_up"])
+            r.fit()
+            self.act_zup.blockSignals(True)
+            self.act_zup.setChecked(r.z_up)
+            self.act_zup.blockSignals(False)
+        try:
+            r.yaw, r.pitch, r.dist = float(cam["yaw"]), float(cam["pitch"]), float(cam["dist"])
+            r.target = np.array(cam["target"], np.float32)
+        except (KeyError, TypeError, ValueError):
+            pass
+        r._grid_dirty = True
+        self._apply_3d()
+        self._apply_units()
+        self.viewer.update()
+        self.session_path = p
+        self._add_recent(p)
+        self.statusBar().showMessage(f"Session opened: {os.path.basename(p)}", 6000)
+
+    def _size_text(self, size):
+        mpu, _ = self._effective_units()
+        if not mpu:
+            return f"{size[0]:.4g} × {size[1]:.4g} × {size[2]:.4g} (units unknown)"
+        unit = model3d.unit_label(mpu)
+        txt = f"{size[0]:.4g} × {size[1]:.4g} × {size[2]:.4g} {unit}"
+        return txt + "   =  " + " × ".join(model3d.format_length(s * mpu) for s in size)
+
+    def show_model_info(self, gpos):
+        m = self.viewer.model
+        lo, hi = m.bmin, m.bmax
+        size = hi - lo
+        try:
+            fsize = os.path.getsize(m.path)
+        except OSError:
+            fsize = 0
+        rows = [("Format", m.format), ("Meshes", f"{len(m.meshes)}"),
+                ("Vertices", f"{m.n_vertices:,}".replace(",", " ")),
+                ("Triangles", f"{m.n_triangles:,}".replace(",", " ")),
+                ("Materials", f"{len(m.materials)}"), ("Textures", f"{m.n_textures}" + (f"  ({', '.join(m.map_names)})" if m.map_names else "")),
+                ("Size (bounding box)", self._size_text(size)),
+                ("Units", self._effective_units()[1].replace("Units: ", "")),
+                ("Up axis", m.up_axis + ("  (shown Z-up)" if self.viewer.r3d.z_up else "")),
+                ("File size", _fmt_size(fsize)), ("Loaded in", f"{m.load_ms:.0f} ms"),
+                ("File", m.path)]
+        mats = [f"{x.name}" + (f"  –  {', '.join(x.maps)}" if x.maps else "  –  no textures") for x in m.materials[:12]]
+        esc = lambda t: (t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+        html = (f"<div style='font-size:14px; font-weight:bold; margin-bottom:6px'>{esc(os.path.basename(m.path))}</div>"
+                "<table cellspacing='0' cellpadding='2'>")
+        for k, v in rows:
+            html += f"<tr><td style='color:#999; padding-right:14px'>{esc(k)}</td><td>{esc(v)}</td></tr>"
+        if mats:
+            html += "<tr><td colspan='2' style='color:#777; padding-top:8px'>Materials</td></tr>"
+            for t in mats:
+                html += f"<tr><td colspan='2' style='color:#bbb'>{esc(t)}</td></tr>"
+        if m.warnings:
+            html += "<tr><td colspan='2' style='color:#d9a441; padding-top:8px'>Warnings</td></tr>"
+            for w in m.warnings[:10]:
+                html += f"<tr><td colspan='2' style='color:#d9a441'>{esc(w)}</td></tr>"
+        html += "</table>"
+        plain = os.path.basename(m.path) + "\n" + "\n".join(f"{k}: {v}" for k, v in rows) + \
+            ("\nWarnings:\n" + "\n".join(m.warnings) if m.warnings else "")
+
+        def show_in_explorer():
+            if sys.platform == "win32":
+                import subprocess
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(m.path)])
+            else:
+                QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(os.path.dirname(m.path)))
+
+        self._info_popup = InfoPopup(html, plain, [
+            ("Copy info", lambda: QtGui.QGuiApplication.clipboard().setText(plain)),
+            ("Copy path", lambda: QtGui.QGuiApplication.clipboard().setText(m.path)),
+            ("Show in Explorer", show_in_explorer)], self)
+        self._info_popup.show_at(gpos)
+
+    # ---------- info popup (right click) ----------
+    def show_info(self, gpos):
+        if self.viewer.model is not None:
+            self.show_model_info(gpos)
+            return
+        if not self.seq:
+            return
+        is_b = self.seq_b is not None and self.viewer.info_b
+        seq, cur, health = self.seq, self.cur, self.health
+        layers = self.layers
+        frozen = False
+        if not is_b and self.freeze_a is not None and self.freeze_a[0] < len(seq):
+            cur, frozen = self.freeze_a[0], True      # the info of the frame that is on screen
+        if is_b:
+            bi = self.freeze_b[0] if self.freeze_b is not None else self.b_idx()
+            frozen = self.freeze_b is not None
+            seq, health, layers = self.seq_b, (self.health_b or self._empty_health()), []
+            if bi < 0:
+                QtWidgets.QToolTip.showText(gpos, f"B: {seq.label}\n{self._b_problem()}", self)
+                return
+            cur = bi
+        path = seq.paths[cur]
+        try:
+            info = core.file_info(path)
+        except Exception as e:
+            info = {"error": str(e)}
+        n = len(seq)
+        first, last = seq.frames[0], seq.frames[-1]
+        missing = (last - first + 1) - n
+        # sequence size on disk (exact for normal sizes, estimated for huge sequences)
+        try:
+            cur_size = os.path.getsize(path)
+        except OSError:
+            cur_size = 0
+        if seq.video is not None:
+            total_txt = _fmt_size(cur_size)
+        elif n <= 3000:
+            total = 0
+            for p in seq.paths:
+                try:
+                    total += os.path.getsize(p)
+                except OSError:
+                    pass
+            total_txt = _fmt_size(total)
+        else:
+            total_txt = "≈ " + _fmt_size(cur_size * n)
+        fps = self.sp_fps.value()
+        dur = n / fps if fps else 0
+        rows = []
+
+        def row(k, v):
+            rows.append((k, str(v)))
+
+        if "error" in info:
+            row("Error", info["error"])
+        else:
+            row("Format", info["format"] + (f"  ({info['parts']} parts)" if info.get("parts", 1) > 1 else ""))
+            row("Resolution", f"{info['width']} × {info['height']}")
+            if "display_window" in info:
+                row("Display window", info["display_window"])
+                row("Data window", info["data_window"])
+            if "pixel_aspect" in info:
+                row("Pixel aspect", info["pixel_aspect"])
+            nch = len(info["channels"])
+            row("Bit depth", info["bit_depth"])
+            row("Channels", f"{nch}{'  (with alpha)' if info['alpha'] else '  (no alpha)'}: "
+                            + ", ".join(info["channels"][:12]) + (" …" if nch > 12 else ""))
+            if len(layers) > 1:
+                row("Layers (AOVs)", f"{len(layers)}: " + ", ".join(l.name for l in layers[:10])
+                    + (" …" if len(layers) > 10 else ""))
+            if info.get("compression"):
+                row("Compression", info["compression"])
+            if info.get("colorspace"):
+                row("Colour space", info["colorspace"])
+        if seq.is_folder:
+            row("Files in folder", f"{n}   (this is file {cur + 1})")
+        else:
+            row("Frames", f"{n}   ({first} – {last})")
+            if missing > 0:
+                row("⚠ Missing frames", f"{missing}: {core.format_ranges(health['missing'], 8)}")
+            bad = sorted(health["errors"] | set(health["empty"]))
+            if bad:
+                row("⚠ Unreadable / empty", f"{len(bad)}")
+        if seq.video is not None:
+            vf = seq.video.fps
+            row("Duration", f"{n / vf:.2f} s at {vf:g} fps (from the file)" if vf else f"{dur:.2f} s at {fps:g} fps")
+            row("Size on disk", total_txt)
+        else:
+            row("Duration", f"{dur:.2f} s at {fps:g} fps")
+            row("Size on disk", f"{total_txt}   (this frame {_fmt_size(cur_size)})")
+        if len(seq) == 1 and is_b:
+            row("Current frame", f"{os.path.basename(path)}   (still image, shown on every frame)")
+        else:
+            row("Frozen frame" if frozen else "Current frame", f"{seq.frames[cur]}   {os.path.basename(path)}")
+        row("Folder", os.path.dirname(path))
+        meta = info.get("metadata", {}) if "error" not in info else {}
+        meta_rows = list(meta.items())[:12]
+
+        esc = lambda t: (t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+        title = (("B  " if is_b else "A  ") if self.seq_b is not None else "") + seq.label
+        html = (f"<div style='font-size:14px; font-weight:bold; margin-bottom:6px'>{esc(title)}</div>"
+                "<table cellspacing='0' cellpadding='2'>")
+        for k, v in rows:
+            html += f"<tr><td style='color:#999; padding-right:14px'>{esc(k)}</td><td>{esc(v)}</td></tr>"
+        if meta_rows:
+            html += "<tr><td colspan='2' style='color:#777; padding-top:8px'>Metadata</td></tr>"
+            for k, v in meta_rows:
+                html += f"<tr><td style='color:#888; padding-right:14px'>{esc(k)}</td><td style='color:#bbb'>{esc(v)}</td></tr>"
+        html += "</table>"
+        plain = title + "\n" + "\n".join(f"{k}: {v}" for k, v in rows + meta_rows)
+
+        def copy_info():
+            QtGui.QGuiApplication.clipboard().setText(plain)
+
+        def copy_path():
+            QtGui.QGuiApplication.clipboard().setText(path)
+
+        def show_in_explorer():
+            if sys.platform == "win32":
+                import subprocess
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            else:
+                QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(os.path.dirname(path)))
+
+        self._info_popup = InfoPopup(html, plain, [("Copy info", copy_info), ("Copy path", copy_path),
+                                                   ("Show in Explorer", show_in_explorer)], self)
+        self._info_popup.show_at(gpos)
+
+    # ---------- sequence health: missing / empty / broken frames ----------
+    @staticmethod
+    def _empty_health():
+        return {"missing": [], "n_missing": 0, "gap_idx": [], "empty": [], "small": [],
+                "errors": set(), "error_text": {}, "verified": False}
+
+    def _check_health(self, seq):
+        if self.verify_job:
+            self.verify_job["cancel"] = True
+            self.verify_job = None
+        self.health = self._compute_health(seq)
+        self._update_banner()
+
+    def _compute_health(self, seq):
+        h = self._empty_health()
+        h["missing"] = core.missing_ranges(seq)
+        h["n_missing"] = sum(b - a + 1 for a, b in h["missing"])
+        if h["missing"]:
+            h["gap_idx"] = [i for i, (a, b) in enumerate(zip(seq.frames, seq.frames[1:])) if b - a > 1]
+        try:
+            h["empty"], h["small"] = core.suspicious_sizes(seq)
+        except Exception:
+            pass
+        return h
+
+    def _health_parts(self):
+        parts = self._health_parts_of(self.health)
+        if self.seq_b is not None and self.health_b is not None:
+            pb = self._health_parts_of(self.health_b)
+            parts = ["A: " + p for p in parts] + ["B: " + p for p in pb]
+        return parts
+
+    def _health_parts_of(self, h):
+        parts = []
+        if h["n_missing"]:
+            parts.append(f"{h['n_missing']} missing frame{'s' if h['n_missing'] > 1 else ''}: "
+                         f"{core.format_ranges(h['missing'], 4)}")
+        bad = sorted(h["errors"] | set(h["empty"]))
+        if bad:
+            parts.append(f"{len(bad)} unreadable / empty file{'s' if len(bad) > 1 else ''}")
+        small = [i for i in h["small"] if i not in h["errors"]]
+        if small:
+            parts.append(f"{len(small)} suspiciously small file{'s' if len(small) > 1 else ''}")
+        return parts
+
+    def _update_banner(self):
+        parts = self._health_parts()
+        job = self.verify_job
+        if job and not job["cancel"]:
+            parts.append(f"checking {job['done']} / {job['total']}…")
+        elif self.health["verified"] and not parts:
+            self.banner.setText("✓ All frames checked: OK")
+            self.banner.setStyleSheet("QPushButton { background:#2f6b3a; color:white; border:none; "
+                                      "border-radius:3px; padding:2px 10px; font-weight:bold; }")
+            self.banner.show()
+            return
+        if not parts:
+            self.banner.hide()
+            return
+        severe = self.health["errors"] or self.health["empty"] or self.health["n_missing"]
+        col = "#b3261e" if severe else "#b86a12"
+        self.banner.setText("⚠ " + "   ·   ".join(parts))
+        self.banner.setStyleSheet(f"QPushButton {{ background:{col}; color:white; border:none; border-radius:3px; "
+                                  f"padding:2px 10px; font-weight:bold; }}")
+        self.banner.show()
+
+    def show_health(self):
+        seq, h = self.seq, self.health
+        if not seq:
+            return
+        lines = []
+        if h["missing"]:
+            lines.append(f"Missing frames ({h['n_missing']}):")
+            lines.append("    " + core.format_ranges(h["missing"], 200))
+        bad = sorted(h["errors"] | set(h["empty"]))
+        if bad:
+            lines.append(f"Unreadable or empty files ({len(bad)}):")
+            for i in bad[:200]:
+                why = "empty file (0 bytes)" if i in h["empty"] else h["error_text"].get(i, "cannot be read")
+                lines.append(f"    {os.path.basename(seq.paths[i])}  –  {why}")
+        small = [i for i in h["small"] if i not in h["errors"]]
+        if small:
+            lines.append(f"Suspiciously small files ({len(small)}) – much smaller than the others, "
+                         f"maybe not fully written:")
+            for i in small[:200]:
+                try:
+                    sz = _fmt_size(os.path.getsize(seq.paths[i]))
+                except OSError:
+                    sz = "?"
+                lines.append(f"    {os.path.basename(seq.paths[i])}  ({sz})")
+        if self.seq_b is not None and self.health_b is not None:
+            hb, sb = self.health_b, self.seq_b
+            blines = []
+            if hb["missing"]:
+                blines.append(f"Missing frames ({hb['n_missing']}):  " + core.format_ranges(hb["missing"], 200))
+            for i in sorted(hb["errors"] | set(hb["empty"]))[:200]:
+                why = "empty file (0 bytes)" if i in hb["empty"] else hb["error_text"].get(i, "cannot be read")
+                blines.append(f"    {os.path.basename(sb.paths[i])}  –  {why}")
+            for i in [i for i in hb["small"] if i not in hb["errors"]][:200]:
+                blines.append(f"    {os.path.basename(sb.paths[i])}  – suspiciously small")
+            if lines:
+                lines.insert(0, f"A  {seq.label}:")
+            lines.append(f"\nB  {sb.label}:")
+            lines += blines or ["    No missing or broken frames found."]
+        if not lines:
+            lines.append("No missing or broken frames found." + ("" if h["verified"] else
+                         "\n(Only files that were already loaded have been read. "
+                         "'Check all frames' reads every file.)"))
+        text = "\n".join(lines)
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("Sequence check")
+        box.setIcon(QtWidgets.QMessageBox.Warning if self._health_parts() else QtWidgets.QMessageBox.Information)
+        box.setText(f"{seq.label}  –  {len(seq)} files")
+        box.setInformativeText(text if len(text) < 1500 else text[:1500] + "\n…")
+        box.setDetailedText(text)
+        copy_btn = box.addButton("Copy list", QtWidgets.QMessageBox.ActionRole)
+        verify_btn = box.addButton("Check all frames", QtWidgets.QMessageBox.ActionRole)
+        verify_btn.setToolTip("Read every file completely in the background, to find frames that are cut off or broken")
+        verify_btn.setEnabled(not (self.verify_job and not self.verify_job["cancel"]))
+        box.addButton(QtWidgets.QMessageBox.Close)
+        box.exec()
+        if box.clickedButton() is copy_btn:
+            QtGui.QGuiApplication.clipboard().setText(f"{seq.label}\n{os.path.dirname(seq.paths[0])}\n{text}")
+        elif box.clickedButton() is verify_btn:
+            self.verify_all()
+
+    def verify_all(self):
+        """Read every frame in the background and mark the ones that cannot be read."""
+        seq = self.seq
+        if not seq:
+            return
+        if seq.video is not None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Check all frames works with image sequences; "
+                                              "a video is one file.")
+            return
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        self.verify_counter = getattr(self, "verify_counter", 0) + 1
+        job = {"done": 0, "total": len(seq), "cancel": False, "id": self.verify_counter}
+        self.verify_job = job
+        self.health["verified"] = False
+        self._update_banner()
+        paths = list(seq.paths)
+
+        def work():
+            def one(i):
+                if job["cancel"]:
+                    return
+                err = core.verify_frame(paths[i])
+                job["done"] += 1
+                self.bridge.verified.emit(i, err or "", job["id"])
+            with ThreadPoolExecutor(max_workers=max(1, min(self.cache.n_workers, 6))) as ex:
+                list(ex.map(one, range(len(paths))))
+            self.bridge.verified.emit(-1, "", job["id"])
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_verified(self, idx, err, job_id):
+        job = self.verify_job
+        if job is None or job["id"] != job_id:
+            return
+        if idx >= 0:
+            if err:
+                self.health["errors"].add(idx)
+                self.health["error_text"][idx] = err
+            if job["done"] % 10 == 0 or err:
+                self._update_banner()
+            return
+        self.verify_job = None
+        self.health["verified"] = not job["cancel"]
+        self._update_banner()
+        self.update_timeline()
+
+    # ---------- layers / AOVs ----------
+    def _setup_layers(self, path):
+        try:
+            self.layers = core.probe_layers(path)
+        except Exception:
+            self.layers = []
+        idx = core.default_layer_index(self.layers, self.layer_name)
+        self.cb_layer.blockSignals(True)
+        self.cb_layer.clear()
+        for l in self.layers:
+            self.cb_layer.addItem(f"{l.name}   ({len(l.channels)} ch)")
+        if idx >= 0:
+            self.cb_layer.setCurrentIndex(idx)
+        self.cb_layer.setEnabled(len(self.layers) > 1)
+        self.cb_layer.blockSignals(False)
+        # single-layer files use the fast default path (no layer filtering)
+        self.cache.set_layer(self.layers[idx] if len(self.layers) > 1 and idx >= 0 else None)
+
+    def on_layer(self, i):
+        if not (0 <= i < len(self.layers)):
+            return
+        layer = self.layers[i]
+        self.layer_name = layer.name
+        self._clear_freeze()
+        self.cache.set_layer(layer)
+        self.shown_index = -1
+        if self.seq:
+            self.goto(self.cur)
+
+    def cycle_layer(self, d):
+        n = self.cb_layer.count()
+        if n > 1:
+            self.cb_layer.setCurrentIndex((self.cb_layer.currentIndex() + d) % n)
+
+    # ---------- colour adjust ----------
+    # ---------- overlays, rulers, guides ----------
+    def overlays_changed(self):
+        self.act_overlays.blockSignals(True)
+        self.act_overlays.setChecked(bool(self.overlays.s["on"]))
+        self.act_overlays.blockSignals(False)
+        if getattr(self, "_overlay_panel", None) is not None and self._overlay_panel.isVisible():
+            self._overlay_panel.load()
+        self.viewer.update()
+
+    def _toggle_overlay(self, key):
+        ov = self.overlays
+        if key in ("center", "grid", "thirds", "golden", "diagonals", "safe", "aspect"):
+            ov.s[key] = not ov.s[key]
+            if ov.s[key]:
+                ov.s["on"] = True               # choosing an overlay shows the overlays
+        else:
+            ov.s[key] = not ov.s[key]
+        ov.save()
+        self.overlays_changed()
+
+    def _fill_overlay_menu(self):
+        m = self.overlay_menu
+        m.clear()
+        ov = self.overlays
+        for key, text in (("center", "Centre cross"), ("grid", f"Grid  ({ov.s['rows']} × {ov.s['cols']})"),
+                          ("thirds", "Rule of thirds"), ("golden", "Golden ratio"), ("diagonals", "Diagonals"),
+                          ("safe", f"Safe areas  ({ov.s['action']:g} % / {ov.s['title']:g} %)")):
+            a = m.addAction(text)
+            a.setCheckable(True)
+            a.setChecked(bool(ov.s[key]))
+            a.triggered.connect(lambda _=False, k=key: self._toggle_overlay(k))
+        am = m.addMenu("Aspect ratio mask")
+        a = am.addAction("Off")
+        a.setCheckable(True)
+        a.setChecked(not ov.s["aspect"])
+        a.triggered.connect(lambda: (ov.set(aspect=False), self.overlays_changed()))
+        am.addSeparator()
+        for n, v in overlays.ASPECTS:
+            a = am.addAction(n)
+            a.setCheckable(True)
+            a.setChecked(bool(ov.s["aspect"]) and abs(float(ov.s["ratio"]) - v) < 1e-3)
+            a.triggered.connect(lambda _=False, v=v: (ov.set(aspect=True, ratio=v, on=True), self.overlays_changed()))
+        m.addSeparator()
+        for key, text in (("rulers", "Rulers\tCtrl+R"), ("guides_on", "Show guides\tCtrl+;"),
+                          ("guides_locked", "Lock guides")):
+            a = m.addAction(text)
+            a.setCheckable(True)
+            a.setChecked(bool(ov.s[key]))
+            a.triggered.connect(lambda _=False, k=key: self._toggle_overlay(k))
+        m.addAction("New guide…").triggered.connect(lambda: self.viewer.new_guide_dialog())
+        a = m.addAction(f"Clear guides  ({len(ov.guides)})")
+        a.setEnabled(bool(ov.guides))
+        a.triggered.connect(self.viewer.clear_guides)
+        m.addSeparator()
+        m.addAction("Overlay settings…").triggered.connect(self.show_overlay_panel)
+
+    def show_overlay_panel(self):
+        p = getattr(self, "_overlay_panel", None)
+        if p is None:
+            p = self._overlay_panel = overlays.OverlayPanel(self)
+        p.load()
+        p.show()
+        p.raise_()
+        p.activateWindow()
+
+    def show_grade(self):
+        p = getattr(self, "_grade_panel", None)
+        if p is None:
+            p = self._grade_panel = gradelib.GradePanel(self)
+        p.load()
+        p.show()
+        p.raise_()
+        p.activateWindow()
+
+    def toggle_grade(self):
+        self.grade.on = not self.grade.on
+        if getattr(self, "_grade_panel", None):
+            self._grade_panel.load()
+        self.grade_changed()
+        self.statusBar().showMessage("Colour adjust " + ("on" if self.grade.on else "off (before)"), 2000)
+
+    def grade_changed(self, save=True):
+        g = self.grade
+        v = self.viewer
+        raw_maps = getattr(self, "packing", None) is not None
+        v.grade_vals = g.shader_values() if (g.active() and not raw_maps) else None
+        v.look_vals = g.look_values() if v.grade_vals is not None else None
+        v.cube_data = g.cube_in["data"] if (v.grade_vals is not None and g.cube_in is not None) else None
+        v.grade_b = g.apply_b
+        if save:
+            self.settings.setValue("grade", g.to_json())
+            self._look_changed()
+        if getattr(self, "seq_b", None) is not None:
+            self._sync_b_toolbar()
+        if hasattr(self, "act_grade"):
+            if g.is_identity():
+                self.act_grade.setText("Grade")
+            else:
+                self.act_grade.setText("Grade ●" if g.on else "Grade ○")
+            self.act_grade.setToolTip(("Colour adjust: " + g.summary() + ("" if g.on else "  (switched off)")
+                                       + "\nCtrl+G switches it on / off") if not g.is_identity() else
+                                      "Colour adjust: temperature, tint, contrast, saturation, lift / gamma / gain\n"
+                                      "(view, export, print; LUT and CDL)  ·  Ctrl+G switches it on / off")
+        v.update()
+
+    def default_fps(self):
+        try:
+            return float(self.settings.value("default_fps", 30.0))
+        except (TypeError, ValueError):
+            return 30.0
+
+    BG3D = [("Dark grey (default)", "#33343a"), ("Mid grey", "#5a5c62"), ("Light grey", "#a8aab0"),
+            ("Black", "#000000"), ("White", "#ffffff")]
+    TEX_SIZES = [2048, 4096, 8192, 16384]
+    CHECK_CACHE_MB = [256, 512, 1024, 2048, 5120, 10240]
+
+    def _apply_3d_settings(self):
+        """Background, largest texture size and saved-check limit from the settings."""
+        s = self.settings
+        c = QtGui.QColor(s.value("bg3d", "#33343a"))
+        self.viewer.bg3d = (c.redF(), c.greenF(), c.blueF())
+        model3d.MAX_TEXTURE = int(s.value("max_texture", 4096))
+        meshcheck.CACHE_LIMIT = int(s.value("check_cache_mb", 1024)) * 1024 ** 2
+        self.viewer.update()
+
+    def show_settings(self):
+        if self.viewer.model is not None:               # 3D has its own settings
+            self.show_settings_3d()
+            return
+        dlg = getattr(self, "_settings_dlg", None)
+        if dlg is None:
+            dlg = QtWidgets.QDialog(self)
+            dlg.setWindowTitle("Settings")
+            lay = QtWidgets.QVBoxLayout(dlg)
+            form = QtWidgets.QFormLayout()
+            form.addRow("RAM cache", self.sp_ram)
+            form.addRow("", QtWidgets.QLabel(f"<span style='color:#999'>How much memory cached frames may use. "
+                                             f"This computer has {self.total_ram_gb:.0f} GB.<br>"
+                                             f"With A|B compare it is shared half and half.</span>"))
+            self.sp_def_fps = QtWidgets.QDoubleSpinBox()
+            self.sp_def_fps.setRange(1, 240)
+            self.sp_def_fps.setDecimals(3)
+            self.sp_def_fps.setValue(self.default_fps())
+            self.sp_def_fps.valueChanged.connect(lambda v: self.settings.setValue("default_fps", v))
+            form.addRow("Frame rate", self.sp_def_fps)
+            form.addRow("", QtWidgets.QLabel("<span style='color:#999'>Used for every image sequence you open. "
+                                             "Videos play at their own rate.<br>The FPS field below the image "
+                                             "changes it for the sequence you are looking at.</span>"))
+            form.addRow("Threads", self.sp_workers)
+            form.addRow("", QtWidgets.QLabel("<span style='color:#999'>How many frames are read at the same time. "
+                                             "More is faster if the disk keeps up<br>(fast SSD: 8–16, network or "
+                                             "hard disk: 2–4).</span>"))
+            lay.addLayout(form)
+            bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+            bb.rejected.connect(dlg.close)
+            lay.addWidget(bb)
+            self._settings_dlg = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def show_settings_3d(self):
+        s = self.settings
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("3D settings")
+        lay = QtWidgets.QVBoxLayout(dlg)
+        form = QtWidgets.QFormLayout()
+        note = lambda txt: QtWidgets.QLabel(f"<span style='color:#999'>{txt}</span>")
+        # background
+        cb_bg = QtWidgets.QComboBox()
+        for label, col in self.BG3D:
+            cb_bg.addItem(label, col)
+        cb_bg.addItem("Other colour…", "")
+        cur = s.value("bg3d", "#33343a")
+        k = cb_bg.findData(cur)
+        if k < 0:
+            cb_bg.insertItem(cb_bg.count() - 1, f"Custom {cur}", cur)
+            k = cb_bg.count() - 2
+        cb_bg.setCurrentIndex(k)
+
+        def bg_chosen(i):
+            col = cb_bg.itemData(i)
+            if not col:
+                c = QtWidgets.QColorDialog.getColor(QtGui.QColor(s.value("bg3d", "#33343a")), dlg, "3D background")
+                if not c.isValid():
+                    cb_bg.setCurrentIndex(max(0, cb_bg.findData(s.value("bg3d", "#33343a"))))
+                    return
+                col = c.name()
+                cb_bg.blockSignals(True)
+                cb_bg.insertItem(cb_bg.count() - 1, f"Custom {col}", col)
+                cb_bg.setCurrentIndex(cb_bg.count() - 2)
+                cb_bg.blockSignals(False)
+            s.setValue("bg3d", col)
+            self._apply_3d_settings()
+        cb_bg.activated.connect(bg_chosen)
+        form.addRow("Background", cb_bg)
+        form.addRow("", note("Behind the model in the 3D view and in Save view (unless transparent)."))
+        # largest texture
+        cb_tex = QtWidgets.QComboBox()
+        for v in self.TEX_SIZES:
+            cb_tex.addItem(f"{v} px" + ("  (default)" if v == 4096 else ""), v)
+        cb_tex.setCurrentIndex(max(0, cb_tex.findData(int(s.value("max_texture", 4096)))))
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(cb_tex, 1)
+        b_reload = QtWidgets.QPushButton("Open the model again")
+        b_reload.setToolTip("Load the model again so the new size is used (pivot / gizmo changes are lost)")
+        row.addWidget(b_reload)
+
+        def tex_chosen(_i):
+            s.setValue("max_texture", cb_tex.currentData())
+            self._apply_3d_settings()
+        cb_tex.activated.connect(tex_chosen)
+
+        def reload_model():
+            m = self.viewer.model
+            if m is None:
+                return
+            if getattr(m, "edited", False) and QtWidgets.QMessageBox.question(
+                    dlg, "3D settings", "Your pivot / move changes will be lost. Open the model again?") \
+                    != QtWidgets.QMessageBox.Yes:
+                return
+            self.open_path(m.path)
+        b_reload.clicked.connect(reload_model)
+        form.addRow("Largest texture", row)
+        form.addRow("", note("Bigger textures are made smaller when a model is opened (saves video memory).<br>"
+                             "8192 or 16384 keeps 8K / 16K maps sharp – also when they are exported from GLB."))
+        # saved checks
+        cb_cc = QtWidgets.QComboBox()
+        for v in self.CHECK_CACHE_MB:
+            cb_cc.addItem((f"{v // 1024} GB" if v >= 1024 else f"{v} MB") + ("  (default)" if v == 1024 else ""), v)
+        cb_cc.setCurrentIndex(max(0, cb_cc.findData(int(s.value("check_cache_mb", 1024)))))
+        cb_cc.activated.connect(lambda _i: (s.setValue("check_cache_mb", cb_cc.currentData()),
+                                            self._apply_3d_settings()))
+        row2 = QtWidgets.QHBoxLayout()
+        row2.addWidget(cb_cc, 1)
+        b_clear = QtWidgets.QPushButton("Clear saved checks")
+        row2.addWidget(b_clear)
+        form.addRow("Saved checks", row2)
+        lb_use = note("")
+        form.addRow("", lb_use)
+
+        def usage():
+            folder = meshcheck.cache_dir()
+            n, size = 0, 0
+            if os.path.isdir(folder):
+                for f in os.listdir(folder):
+                    if f.endswith(".chk"):
+                        n += 1
+                        size += os.path.getsize(os.path.join(folder, f))
+            lb_use.setText(f"<span style='color:#999'>Check model results kept so unchanged models open their check "
+                           f"at once.<br>Now: {n} model(s), {size / 1024 ** 2:.0f} MB in {folder}</span>")
+        usage()
+
+        def clear():
+            n = meshcheck.clear_disk_cache()
+            usage()
+            self.statusBar().showMessage(f"Removed {n} saved check(s)", 4000)
+        b_clear.clicked.connect(clear)
+        lay.addLayout(form)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        bb.rejected.connect(dlg.close)
+        lay.addWidget(bb)
+        dlg.resize(560, 10)
+        dlg.exec()
+
+    def show_about(self):
+        import OpenImageIO as oiio
+        import PySide6
+        ocio_v = getattr(color.OCIO, "__version__", "not installed") if color.OCIO else "not installed"
+        html = f"""
+        <h2 style="margin-bottom:0">{APP_NAME} {VERSION}</h2>
+        <p><b>Fast viewer for render sequences, images and 3D models.</b><br>
+        EXR sequences with AOVs, OCIO and a 360° view · smooth playback from RAM ·
+        missing / broken frame check · folder browsing · export to PNG, JPEG, TIFF, EXR and more ·
+        print and PDF · session files and per-sequence looks · sound for videos and sequences · video: open MP4 / MOV, export MP4 (H.264 / H.265, NVENC, 360°) and ProRes ·
+        colour adjust with .cube / .cdl · A|B compare (wipe, side by side, difference) · channel-packed maps (ORM, Unity Mask Map): view, extract, pack ·
+        quick 3D preview of OBJ, FBX, glTF and USD.</p>
+        <p>Python {sys.version.split()[0]}<br>
+        OpenImageIO {oiio.VERSION_STRING}<br>
+        OpenColorIO {ocio_v}<br>
+        Qt / PySide6 {PySide6.__version__}<br>
+        NumPy {np.__version__}<br>
+        OpenCV {core.cv2.__version__ if core.cv2 is not None else "not installed (slower proxy)"}<br>
+        assimp-py {_pkg_version("assimp-py")} · usd-core {_pkg_version("usd-core")} (3D models)</p>
+        <p><b>Shortcuts:</b> Space play/pause · Shift+Space play backwards · ←/→ or , / . step ·
+        Home/End · F fit · 1/2 zoom 100%/200% · +/−/0 exposure · R G B A L channels ·
+        T checker · P 360 view · Q flip A/B · Shift+Q compare mode · Ctrl+G grade · M sound · Ctrl+S save session · F2 rename · Shift+F freeze · I / O in / out · Ctrl+M marker · Alt+←/→ markers · Ctrl+' overlays · Ctrl+R rulers · Ctrl+; guides · PgUp/PgDn layer · Ctrl+O open · Ctrl+E export · Ctrl+P print<br>
+        <b>Mouse:</b> left-drag scrub · middle-drag or Alt+left-drag pan · wheel zoom ·
+        double-click fit · right-click sequence info<br>
+        <b>360 view:</b> middle-drag or Alt+left-drag look around · wheel field of view ·
+        double-click or F reset · left-drag scrubs frames<br>
+        <b>3D models:</b> left-drag orbit · middle / Alt / Shift + drag pan · wheel zoom ·
+        F fit · W display mode · T textures · G grid · X axes · U Z-up</p>
+        <p>Authors: cancelius and Claude (Anthropic)<br>License: MIT</p>
+        """
+        QtWidgets.QMessageBox.about(self, f"About {APP_NAME}", html)
+
+    def _fix_focus(self):
+        # Buttons/combos/sliders never keep keyboard focus, so Space/arrows always
+        # control playback. Number fields hand focus back to the viewer when done.
+        for cls in (QtWidgets.QComboBox, QtWidgets.QSlider, QtWidgets.QAbstractButton):
+            for w in self.findChildren(cls):
+                w.setFocusPolicy(QtCore.Qt.NoFocus)
+        for w in self.findChildren(QtWidgets.QAbstractSpinBox):
+            w.editingFinished.connect(self.viewer.setFocus)
+
+    def _chan_key(self, i):
+        if self.viewer.chan == i:
+            i = 0
+        for a in self.chan_group.actions():
+            a.setChecked(a.data() == i)
+        self.set_channel(i)
+
+    # ---------- OCIO ----------
+    def _fill_ocio(self):
+        ok = self.ocio.available
+        for w in (self.cb_in, self.cb_disp, self.cb_view):
+            w.blockSignals(True)
+            w.clear()
+        if ok:
+            self.cb_in.addItems(self.ocio.colorspaces())
+            self.cb_disp.addItems(self.ocio.displays())
+            want_in = self.settings.value("ocio_in", self.ocio.default_input())
+            i = self.cb_in.findText(want_in)
+            self.cb_in.setCurrentIndex(i if i >= 0 else max(0, self.cb_in.findText(self.ocio.default_input())))
+            want_d = self.settings.value("ocio_disp", "")
+            i = self.cb_disp.findText(want_d)
+            self.cb_disp.setCurrentIndex(max(0, i))
+            self._fill_views()
+            want_v = self.settings.value("ocio_view", "")
+            i = self.cb_view.findText(want_v)
+            if i >= 0:
+                self.cb_view.setCurrentIndex(i)
+        for w in (self.cb_in, self.cb_disp, self.cb_view):
+            w.blockSignals(False)
+
+    def _fill_views(self):
+        self.cb_view.blockSignals(True)
+        self.cb_view.clear()
+        self.cb_view.addItems(self.ocio.views(self.cb_disp.currentText()))
+        self.cb_view.blockSignals(False)
+
+    def _disp_changed(self):
+        self._fill_views()
+        self.rebuild_lut()
+
+    def choose_ocio_config(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "OCIO config", "", "OCIO config (*.ocio);;All (*)")
+        if not path:
+            return
+        if not self.ocio.load_config(path):
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"Could not load the config:\n{self.ocio.error}")
+            self.ocio.load_config("")
+        self._fill_ocio()
+        self.rebuild_lut()
+
+    def rebuild_lut(self):
+        if self.cb_mode.currentIndex() != 4 or not self.ocio.available:
+            return
+        try:
+            lut = self.ocio.bake_lut(self.cb_in.currentText(), self.cb_disp.currentText(),
+                                     self.cb_view.currentText())
+            self.viewer.set_lut(lut)
+            self.statusBar().showMessage("OCIO: " + self.cb_view.currentText(), 2500)
+            if getattr(self, "seq_b", None) is not None and str(self.settings.value("b_colour", "same")).startswith("ocio:"):
+                self._apply_b_colour()
+        except Exception as e:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"OCIO error:\n{e}")
+
+    # ---------- view settings ----------
+    def apply_view_settings(self):
+        mode = self.cb_mode.currentIndex()
+        ocio_vis = mode == 4
+        for a in (self.act_in_lbl, self.act_in, self.act_out_lbl, self.act_disp, self.act_view, self.act_cfg):
+            a.setVisible(ocio_vis)
+        if ocio_vis and not self.ocio.available and getattr(self, "_last_mode", None) != mode:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"OCIO is not available: {self.ocio.error}")
+        self._last_mode = mode
+        ev = self.sl_exp.value() / 10.0
+        self.lbl_exp.setText(f"{ev:+.1f}")
+        v = self.viewer
+        old_eye = v.eye
+        packed = getattr(self, "packing", None) is not None
+        self.cb_mode.setEnabled(not packed)
+        self.cb_mode.setToolTip("Channel layout is on (Maps): the maps are shown as raw values"
+                                if packed else "How linear EXR data is shown on screen")
+        if packed:
+            mode = 0
+            for a in (self.act_in_lbl, self.act_in, self.act_out_lbl, self.act_disp, self.act_view, self.act_cfg):
+                a.setVisible(False)
+            ocio_vis = False
+        v.mode = mode
+        v.gain = 2.0 ** ev
+        v.gamma = self.sp_gamma.value()
+        v.eye = EYES[self.cb_eye.currentIndex()][1]
+        if old_eye != v.eye and not v.pano:
+            v.fit()
+        if ocio_vis:
+            self.rebuild_lut()
+        if getattr(self, "seq_b", None) is not None:
+            self._apply_b_colour()
+            self._sync_b_toolbar()
+        v.update()
+        self._look_changed()
+
+    def set_pano(self, on):
+        self.settings.setValue("pano", bool(on))
+        if on and self.viewer.pano_error:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, "The 360 view needs OpenGL 3.0 shaders, which this "
+                                          f"GPU/driver did not accept:\n\n{self.viewer.pano_error}")
+        self.viewer.set_pano(on)
+
+    def CHANNEL_NAME(self):
+        return CHANNELS[self.viewer.chan]
+
+    CHECKER_STYLES = [
+        ("Checker – soft", (0.33, 0.33, 0.33), (0.39, 0.39, 0.39)),
+        ("Checker – medium", (0.30, 0.30, 0.30), (0.45, 0.45, 0.45)),
+        ("Checker – strong", (0.18, 0.18, 0.18), (0.62, 0.62, 0.62)),
+        ("Checker – light", (0.78, 0.78, 0.78), (0.90, 0.90, 0.90)),
+        ("Solid dark grey", (0.20, 0.20, 0.20), (0.20, 0.20, 0.20)),
+        ("Solid black", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        ("Solid white", (1.0, 1.0, 1.0), (1.0, 1.0, 1.0)),
+    ]
+    CHECKER_SIZES = [("Small squares", 6), ("Medium squares", 12), ("Large squares", 24)]
+
+    def _fill_checker_menu(self):
+        m = self.checker_menu
+        m.clear()
+        cur = self.settings.value("checker_style", "Checker – soft")
+        g1 = QtGui.QActionGroup(m)
+        for name, a, b in self.CHECKER_STYLES:
+            act = m.addAction(name)
+            act.setCheckable(True)
+            act.setChecked(cur == name)
+            act.triggered.connect(lambda _=False, n=name: self._set_checker_style(n))
+            g1.addAction(act)
+        act = m.addAction("Solid colour…")
+        act.setCheckable(True)
+        act.setChecked(cur == "custom")
+        act.triggered.connect(self._pick_checker_colour)
+        g1.addAction(act)
+        m.addSeparator()
+        size = int(self.settings.value("checker_size", 12))
+        g2 = QtGui.QActionGroup(m)
+        for name, s in self.CHECKER_SIZES:
+            act = m.addAction(name)
+            act.setCheckable(True)
+            act.setChecked(size == s)
+            act.triggered.connect(lambda _=False, s=s: (self.settings.setValue("checker_size", s), self._apply_checker_style()))
+            g2.addAction(act)
+
+    def _set_checker_style(self, name):
+        self.settings.setValue("checker_style", name)
+        self._apply_checker_style()
+        if not self.act_checker.isChecked():
+            self.act_checker.setChecked(True)
+
+    def _pick_checker_colour(self):
+        old = QtGui.QColor(self.settings.value("checker_colour", "#333333"))
+        c = QtWidgets.QColorDialog.getColor(old, self, "Background colour behind transparency")
+        if c.isValid():
+            self.settings.setValue("checker_colour", c.name())
+            self._set_checker_style("custom")
+        else:
+            self._apply_checker_style()
+
+    def _apply_checker_style(self):
+        v = self.viewer
+        name = self.settings.value("checker_style", "Checker – soft")
+        if name == "custom":
+            c = QtGui.QColor(self.settings.value("checker_colour", "#333333"))
+            v.check_a = v.check_b = (c.redF(), c.greenF(), c.blueF())
+        else:
+            style = next((s for s in self.CHECKER_STYLES if s[0] == name), self.CHECKER_STYLES[0])
+            v.check_a, v.check_b = style[1], style[2]
+        v.check_size = int(self.settings.value("checker_size", 12))
+        v.update()
+
+    def set_checker(self, on):
+        self.settings.setValue("checker", bool(on))
+        self.viewer.checker = bool(on)
+        self.viewer.update()
+
+    # ---------- recent ----------
+    def _recent_list(self):
+        r = self.settings.value("recent", [])
+        if isinstance(r, str):
+            r = [r]
+        return [p for p in (r or []) if p]
+
+    @staticmethod
+    def _recent_key(path):
+        """Same key for every frame of one sequence (shot.0001.exr and shot.0050.exr)."""
+        folder, name = os.path.split(os.path.normcase(os.path.abspath(path)))
+        stem, ext = os.path.splitext(name)
+        mm = None if (core.is_video(name) or name.lower().endswith(".exrv")) else core._SEQ_RE.match(stem)
+        if mm:
+            name = f"{mm.group(1)}{'#' * len(mm.group(2))}{mm.group(3)}{ext}"
+        return os.path.join(folder, name)
+
+    def _add_recent(self, path):
+        key = self._recent_key(path)
+        r = [p for p in self._recent_list() if self._recent_key(p) != key]
+        r.insert(0, path)
+        self.settings.setValue("recent", r[:15])
+
+    def _fill_recent(self):
+        m = self.recent_menu
+        m.clear()
+        items, seen = [], set()
+        for p in self._recent_list():          # older lists may hold one sequence twice
+            k = self._recent_key(p)
+            if k not in seen:
+                seen.add(k)
+                items.append(p)
+        if not items:
+            a = m.addAction("(list is empty)")
+            a.setEnabled(False)
+            return
+        for p in items:
+            folder, name = os.path.split(p)
+            stem, ext = os.path.splitext(name)
+            mm = None if (core.is_video(name) or name.lower().endswith(".exrv")) else core._SEQ_RE.match(stem)
+            label = f"{mm.group(1)}{'#' * len(mm.group(2))}{mm.group(3)}{ext}" if mm else name
+            a = m.addAction(f"{label}      {folder}")
+            a.setToolTip(p)
+            a.setEnabled(os.path.exists(p))
+            a.triggered.connect(lambda checked=False, path=p: self.open_path(path))
+        m.addSeparator()
+        m.addAction("Clear list").triggered.connect(lambda: self.settings.setValue("recent", []))
+        m.addSeparator()
+        a = m.addAction("Open session…")
+        a.setToolTip("Open a saved review: sequences, compare, grade, sound, view settings")
+        a.triggered.connect(self.open_session_dialog)
+        a = m.addAction("Save session…\tCtrl+S")
+        a.setToolTip("Save everything as it is now into one small .exrv file")
+        a.setEnabled(self.seq is not None or self.viewer.model is not None)
+        a.triggered.connect(self.save_session)
+        ss = m.addMenu("Sessions of this sequence")
+        ss.setEnabled(self.seq is not None and not self.seq.is_folder and self.viewer.model is None)
+        ss.aboutToShow.connect(lambda ss=ss: self._fill_sessions_menu(ss))
+        m.addSeparator()
+        a = m.addAction("Replace A with…\tCtrl+Alt+O")
+        a.setToolTip("Open other files (a new render, video or image) in place of A and keep\n"
+                     "the look, overlays, guides, In / Out, markers, sound and B")
+        a.setEnabled(self.seq is not None and self.viewer.model is None)
+        a.triggered.connect(self.replace_a_dialog)
+        a = m.addAction("Save look…")
+        a.setToolTip("Save everything except the files (colour, overlays, guides, In / Out, markers, sound, B)\n"
+                     f"as a small {self.LOOK_EXT} file, to apply to other sequences later")
+        a.setEnabled(self.seq is not None and self.viewer.model is None)
+        a.triggered.connect(self.save_look)
+        a = m.addAction("Apply look…")
+        a.setToolTip(f"Apply a saved {self.LOOK_EXT} (or the look of a session file) to what is open")
+        a.setEnabled(self.seq is not None and self.viewer.model is None)
+        a.triggered.connect(self.apply_look_dialog)
+        m.addSeparator()
+        a = m.addAction("Rename files…\tF2")
+        a.setToolTip("Rename the frames of this sequence (or this file): new name, find / replace,\n"
+                     "separator, case and frame numbers – with a preview and Undo")
+        a.setEnabled(self.seq is not None and self.viewer.model is None)
+        a.triggered.connect(lambda: rename.run_rename(self))
+        last = self._last_rename()
+        a = m.addAction("Undo rename" + (f"  ({len(last['pairs'])} file(s))" if last else ""))
+        a.setEnabled(bool(last))
+        if last:
+            a.setToolTip(f"{os.path.basename(last['pairs'][0][0])} → {os.path.basename(last['pairs'][0][1])} …")
+        a.triggered.connect(self.undo_rename)
+
+    # ---------- renaming files ----------
+    def _last_rename(self):
+        import json
+        try:
+            d = json.loads(self.settings.value("last_rename", "") or "null")
+        except Exception:
+            return None
+        return d if isinstance(d, dict) and d.get("pairs") else None
+
+    def apply_rename(self, pairs, frame_map, links=True, undo=False):
+        """Rename [(old, new)] in place and keep EXR View's links. frame_map: old frame -> new frame."""
+        import json
+        norm = lambda p: os.path.normcase(os.path.abspath(p))
+        mapping = {norm(a): b for a, b in pairs}
+        seq = self.seq
+        affects = seq is not None and any(norm(p) in mapping for p in seq.paths)
+        whole = affects and (seq.video is not None or (not seq.is_folder and
+                                                         all(norm(p) in mapping for p in seq.paths)))
+        if affects and seq.is_folder and len(pairs) == 1:
+            whole = False
+        cur_path = seq.paths[self.cur] if seq is not None else None
+        old_key, new_key = self._recent_key(pairs[0][0]), self._recent_key(pairs[0][1])
+        delta = 0
+        if whole and seq.video is None and seq.frames[0] in frame_map:
+            delta = frame_map[seq.frames[0]] - seq.frames[0]
+        if affects:
+            # let go of the files: stop playback and loading, close a video
+            self.stop()
+            self._look_save()
+            self.cache.set_sequence(None)
+            if seq.video is not None:
+                seq.video.close()
+            self.seq = None
+            QtWidgets.QApplication.processEvents()
+        prog = None
+        if len(pairs) > 200:
+            prog = QtWidgets.QProgressDialog("Renaming…", None, 0, 2 * len(pairs), self)
+            prog.setWindowModality(QtCore.Qt.WindowModal)
+            prog.setMinimumDuration(300)
+        error = None
+        try:
+            rename.rename_files(pairs, (lambda k, n: prog.setValue(k)) if prog else None)
+        except Exception as ex:
+            error = ex
+        if prog:
+            prog.close()
+        if error is not None:
+            if affects and cur_path:
+                keep = list(self.markers)
+                self.open_path(cur_path)
+                self.markers = keep
+                self._markers_to_timeline()
+            QtWidgets.QMessageBox.warning(self, "Rename files",
+                                          f"Nothing was renamed:\n{error}\n\n"
+                                          "Is one of the files open in another program?")
+            return False
+        notes = []
+        if links:
+            if whole and old_key != new_key:
+                for setting in ("look_map", "audio_map"):
+                    try:
+                        mm = json.loads(self.settings.value(setting, "{}") or "{}")
+                    except Exception:
+                        mm = {}
+                    if old_key in mm:
+                        v = mm.pop(old_key)
+                        if setting == "audio_map" and isinstance(v, dict) and delta:
+                            v["frame0"] = int(v.get("frame0", 0)) + delta
+                        mm[new_key] = v
+                        self.settings.setValue(setting, json.dumps(mm))
+            r = []
+            for p in self._recent_list():
+                if norm(p) in mapping:
+                    r.append(mapping[norm(p)])
+                elif whole and self._recent_key(p) == old_key:
+                    r.append(pairs[0][1])
+                else:
+                    r.append(p)
+            self.settings.setValue("recent", r)
+            folders = set()
+            for a, _ in pairs[:1]:
+                d = os.path.dirname(os.path.abspath(a))
+                for _k in range(3):
+                    folders.add(d)
+                    d = os.path.dirname(d)
+            extra = [p for p in r if p.lower().endswith(self.SESSION_EXT)] + [self.session_path]
+            changed = rename.update_sessions(folders, extra, mapping, frame_map)
+            if changed:
+                notes.append(f"{len(changed)} session file(s) updated")
+        if not undo:
+            back = {str(v): k for k, v in frame_map.items()}
+            self.settings.setValue("last_rename", json.dumps(
+                {"pairs": [[b, a] for a, b in pairs], "frames": back, "links": bool(links)}))
+        else:
+            self.settings.setValue("last_rename", "")
+        if affects and cur_path:
+            keep = [dict(mk, frame=frame_map.get(mk["frame"], mk["frame"] + delta)) for mk in self.markers] \
+                if whole else list(self.markers)
+            self.open_path(mapping.get(norm(cur_path), cur_path))
+            if keep and self.seq is not None:
+                self.markers = keep            # markers follow the renamed / renumbered frames
+                self._markers_to_timeline()
+        what = "Undone – names restored" if undo else f"Renamed {len(pairs)} file(s)"
+        tail = "" if undo else "   (Open ▾ → Undo rename puts them back)"
+        self.statusBar().showMessage(what + (" · " + ", ".join(notes) if notes else "") + tail, 10000)
+        return True
+
+    def undo_rename(self):
+        last = self._last_rename()
+        if not last:
+            return
+        pairs = [(a, b) for a, b in last["pairs"]]
+        missing = [a for a, _ in pairs if not os.path.exists(a)]
+        if missing:
+            QtWidgets.QMessageBox.warning(self, "Undo rename", f"{len(missing)} renamed file(s) are no longer there "
+                                          f"(e.g. {os.path.basename(missing[0])}), so the rename cannot be undone.")
+            self.settings.setValue("last_rename", "")
+            return
+        clash = [b for _, b in pairs if os.path.exists(b) and
+                 os.path.normcase(os.path.abspath(b)) not in {os.path.normcase(os.path.abspath(a)) for a, _ in pairs}]
+        if clash:
+            QtWidgets.QMessageBox.warning(self, "Undo rename", f"{os.path.basename(clash[0])} exists again, "
+                                          "so the old names cannot be given back.")
+            return
+        if QtWidgets.QMessageBox.question(
+                self, "Undo rename", f"Give {len(pairs)} file(s) their old names back?\n\n"
+                f"{os.path.basename(pairs[0][0])}  →  {os.path.basename(pairs[0][1])}"
+                + ("\n…" if len(pairs) > 1 else "")) != QtWidgets.QMessageBox.Yes:
+            return
+        frames = {int(k): v for k, v in (last.get("frames") or {}).items()}
+        self.apply_rename(pairs, frames, last.get("links", True), undo=True)
+
+    # ---------- scrubbing on the image ----------
+    def on_view_scrub_start(self):
+        self.stop()
+        lo, hi = self.play_range_full() if self.seq else (0, 0)
+        self.scrub_origin = min(max(self.cur, lo), hi)     # with In / Out: scrub inside the range
+
+    def on_view_scrub_move(self, frac):
+        if not self.seq:
+            return
+        lo, hi = self.play_range_full()            # the whole sequence when In / Out are not set
+        n = hi - lo + 1                            # one view width = the whole range
+        i = self.scrub_origin + int(round(frac * n))
+        # at the start/end shift the origin, so dragging back responds immediately
+        if i > hi:
+            self.scrub_origin -= i - hi
+            i = hi
+        elif i < lo:
+            self.scrub_origin += lo - i
+            i = lo
+        if i != self.cur:
+            self.goto(i)
+
+    def on_loop_mode(self, i):
+        self.audio.stop()
+        self.settings.setValue("loop_mode", i)
+        self.cache.set_loop(i == 0)
+
+    # ---------- channel-packed maps ----------
+    def _fill_maps_menu(self):
+        m = self.maps_menu
+        m.clear()
+        model = self.viewer.model
+        sub = m.addMenu("Show channels as")
+        if model is not None:
+            sub.setEnabled(False)
+            sub.setToolTip("In 3D choose the texture map and channel in the 3D toolbar")
+        grp = QtGui.QActionGroup(sub)
+        act = sub.addAction("Off (R, G, B, A)")
+        act.setCheckable(True)
+        act.setChecked(self.packing is None)
+        act.triggered.connect(lambda: self.set_packing(None))
+        grp.addAction(act)
+        sub.addSeparator()
+        for l in packing.all_layouts():
+            txt = l["name"] + "   (" + ", ".join(f"{n}={t}" for n, t in zip(packing.SLOT_NAMES, l["slots"]) if t) + ")"
+            act = sub.addAction(txt)
+            act.setCheckable(True)
+            act.setChecked(self.packing is not None and self.packing["name"] == l["name"])
+            act.triggered.connect(lambda _=False, l=l: self.set_packing(l))
+            grp.addAction(act)
+        sub.addSeparator()
+        sub.addAction("Edit custom layouts…").triggered.connect(self.edit_layouts)
+        m.addSeparator()
+        a = m.addAction("Extract channels…")
+        a.setToolTip("Save each channel of the current packed texture as a greyscale PNG")
+        a.setEnabled(self._current_image_path() is not None or model is not None)
+        a.triggered.connect(self.extract_channels)
+        m.addAction("Pack channels…").triggered.connect(self.pack_channels)
+        m.addAction("Pack folder…").triggered.connect(self.pack_folder)
+        if model is not None:
+            m.addSeparator()
+            n = len(packing.model_texture_files(model, ""))
+            a = m.addAction(f"Save model textures…  ({n})")
+            a.setToolTip("Save every texture of this model as a PNG – also the ones packed inside a GLB / FBX.\n"
+                         "glTF metallic-roughness maps are saved as _ORM (R = AO, G = Roughness, B = Metallic)")
+            a.setEnabled(n > 0)
+            a.triggered.connect(lambda: packing.save_model_textures(self, self.viewer.model))
+
+    def _model_dir(self):
+        m = self.viewer.model
+        return os.path.dirname(m.path) if m is not None else None
+
+    def _current_image_path(self):
+        if self.seq and 0 <= self.cur < len(self.seq):
+            return self.seq.paths[self.cur]
+        return None
+
+    def set_packing(self, layout, auto=False):
+        self.packing = layout
+        self.packing_auto = auto and layout is not None
+        for act in self.chan_group.actions():
+            name = CHANNELS[act.data()]
+            k = "RGBA".find(name) if name in ("R", "G", "B", "A") else -1
+            t = layout["slots"][k] if (layout and k >= 0) else None
+            act.setText(f"{name} {packing.SHORT[t]}" if t else name)
+            act.setToolTip(f"{name} channel = {t}" if t else
+                           {"L": "Luminance", "A": "Alpha channel", "RGB": "All colour channels"}.get(name, f"Channel {name}"))
+        self.apply_view_settings()
+        self._update_maps_button()
+        self.grade_changed(save=False)
+
+    def _update_maps_button(self):
+        if self.packing:
+            self.btn_maps.setText(f"Maps: {self.packing['suffix'] or self.packing['name']}")
+        else:
+            self.btn_maps.setText("Maps")
+
+    def _auto_packing(self, path):
+        l = packing.layout_for_file(path) if path else None
+        if l is not None and (self.packing is None or self.packing_auto):
+            if self.packing is None or self.packing["name"] != l["name"]:
+                self.set_packing(l, auto=True)
+        elif l is None and self.packing_auto:
+            self.set_packing(None)
+
+    def edit_layouts(self):
+        if packing.LayoutsDialog(self).exec() == QtWidgets.QDialog.Accepted and self.packing and self.packing.get("custom"):
+            match = [l for l in packing.all_layouts() if l["name"] == self.packing["name"]]
+            self.set_packing(match[0] if match else None)
+
+    def extract_channels(self):
+        p = self._current_image_path()
+        if not p and self.viewer.model is not None:
+            p, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self, "Extract channels – choose a packed texture", self._model_dir() or "",
+                f"Images ({IMG_PATTERNS});;All (*)")
+        if not p:
+            return
+        layout = self.packing or packing.layout_for_file(p) or packing.BUILTIN[0]
+        dlg = packing.ExtractDialog(self, p, layout)
+        if dlg.exec() == QtWidgets.QDialog.Accepted:
+            dlg.run()
+
+    def pack_channels(self):
+        p = self._current_image_path()
+        layout = self.packing or packing.BUILTIN[0]
+        start = p if p and packing.split_map_name(p)[1] else None
+        if start is None and self.viewer.model is not None:
+            d = self._model_dir()          # 3D: look for maps next to the model
+            maps = [os.path.join(d, f) for f in sorted(os.listdir(d))] if d and os.path.isdir(d) else []
+            start = next((f for f in maps if os.path.isfile(f) and packing.split_map_name(f)[1]), None)
+        dlg = packing.PackDialog(self, start, layout)
+        if dlg.exec() == QtWidgets.QDialog.Accepted and dlg.ck_open.isChecked():
+            self.open_path(dlg.result_path)
+
+    def pack_folder(self):
+        p = self._current_image_path()
+        folder = os.path.dirname(p) if p else (self._model_dir() or self.settings.value("last_dir", ""))
+        packing.PackFolderDialog(self, folder, self.packing or packing.BUILTIN[0]).exec()
+
+    def set_channel(self, i):
+        self.viewer.chan = i
+        self.viewer.update()
+
+    def on_zoom(self, z):
+        if self.viewer.pano:
+            self.lbl_zoom.setText(f"  FOV {self.viewer.fov:.0f}°")
+        else:
+            self.lbl_zoom.setText(f"  {z * 100:.0f}%")
+
+    # ---------- open ----------
+    # ---------- A|B compare ----------
+    CMP_MODES = [("off", "A / B (flip with Q)"), ("wipe", "Wipe"), ("side", "Side by side"), ("diff", "Difference")]
+
+    def _fill_compare_menu(self):
+        m = self.cmp_menu
+        m.clear()
+        m.addAction("Open B…\tCtrl+Shift+O").triggered.connect(lambda: self.open_b_dialog())
+        a = m.addAction("Open one image as B…")
+        a.setToolTip("Only the chosen file, even when it is numbered like a sequence (photo_01.jpg)")
+        a.triggered.connect(lambda: self.open_b_dialog(still=True))
+        rec = m.addMenu("Open recent as B")
+        items, seen = [], set()
+        for p in self._recent_list():
+            k = self._recent_key(p)
+            if k not in seen and os.path.exists(p):
+                seen.add(k)
+                items.append(p)
+        for p in items[:15]:
+            folder, name = os.path.split(p)
+            rec.addAction(f"{name}      {folder}").triggered.connect(lambda _=False, p=p: self.open_b(p))
+        rec.setEnabled(bool(items) and self.seq is not None)
+        m.actions()[0].setEnabled(self.seq is not None)
+        m.actions()[1].setEnabled(self.seq is not None)
+        has_b = self.seq_b is not None
+        m.addSeparator()
+        g = QtGui.QActionGroup(m)
+        for key, text in self.CMP_MODES:
+            if key == "off":
+                for show_b, t in ((False, "Show A\tQ"), (True, "Show B\tQ")):
+                    a = m.addAction(t)
+                    a.setCheckable(True)
+                    a.setChecked(self.viewer.cmp_mode == "off" and self.viewer.show_b == show_b)
+                    a.setEnabled(has_b)
+                    a.triggered.connect(lambda _=False, s=show_b: self.set_compare("off", s))
+                    g.addAction(a)
+                continue
+            a = m.addAction(text + ("\tShift+Q" if key == "wipe" else ""))
+            a.setCheckable(True)
+            a.setChecked(self.viewer.cmp_mode == key)
+            a.setEnabled(has_b)
+            a.triggered.connect(lambda _=False, k=key: self.set_compare(k))
+            g.addAction(a)
+        csub = m.addMenu("B colour")
+        csub.setEnabled(has_b)
+        cur = self.settings.value("b_colour", "same")
+        g3 = QtGui.QActionGroup(csub)
+
+        def opt(menu, text, val, tip=""):
+            a = menu.addAction(text)
+            a.setCheckable(True)
+            a.setChecked(cur == val)
+            if tip:
+                a.setToolTip(tip)
+            a.triggered.connect(lambda _=False, v=val: self.set_b_colour(v))
+            g3.addAction(a)
+        opt(csub, "Same as A", "same")
+        csub.addSeparator()
+        hints = {0: "  – for B that is already display-ready (PNG / JPG)", 1: "", 2: "", 3: ""}
+        for k in range(4):
+            opt(csub, VIEW_MODES[k] + hints[k], str(k))
+        if self.ocio.available and self.cb_mode.currentIndex() == 4:
+            osub = csub.addMenu("OCIO input space for B")
+            for i in range(self.cb_in.count()):
+                name = self.cb_in.itemText(i)
+                opt(osub, name, "ocio:" + name)
+        else:
+            t = csub.addAction("(OCIO input for B: switch View to OCIO first)")
+            t.setEnabled(False)
+        csub.setToolTipsVisible(True)
+        wsub = m.addMenu("Wipe line")
+        wsub.setEnabled(has_b)
+        import math
+        for text, ang in (("Vertical", 0.0), ("Horizontal", math.pi / 2), ("Diagonal", math.pi / 4)):
+            wsub.addAction(text).triggered.connect(lambda _=False, a=ang: (self.set_compare("wipe"), self.viewer.reset_wipe(a)))
+        wsub.addSeparator()
+        t = wsub.addAction("Drag the dot to move the line, the ring to turn it (Shift: 15° steps)")
+        t.setEnabled(False)
+        sub = m.addMenu("Difference strength")
+        sub.setEnabled(has_b)
+        g2 = QtGui.QActionGroup(sub)
+        for k in (1, 4, 16, 64):
+            a = sub.addAction(f"×{k}")
+            a.setCheckable(True)
+            a.setChecked(self.viewer.diff_gain == k)
+            a.triggered.connect(lambda _=False, k=k: self._set_diff_gain(k))
+            g2.addAction(a)
+        a = m.addAction("Show A / B names\tShift+N")
+        a.setCheckable(True)
+        a.setChecked(self.viewer.show_labels)
+        a.triggered.connect(self.toggle_cmp_labels)
+        m.addSeparator()
+        a = m.addAction("Swap A ↔ B (sides)")
+        a.setEnabled(has_b)
+        a.triggered.connect(self.swap_sides)
+        a = m.addAction("Make B the main sequence (timeline)")
+        a.setToolTip("B becomes A: its frame numbers, length and checks drive the timeline")
+        a.setEnabled(has_b and len(self.seq_b) > 1)
+        a.triggered.connect(self.swap_ab)
+        a = m.addAction("Close B")
+        a.setEnabled(has_b)
+        a.triggered.connect(self.close_b)
+
+    def open_b_dialog(self, still=False):
+        if self.seq is None:
+            return
+        start = os.path.dirname(self.seq.paths[0])
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open one image as B" if still else "Open B (to compare with A)", start,
+            f"Images and videos ({IMG_PATTERNS} {VIDEO_PATTERNS});;All (*)")
+        if p:
+            self.open_b(p, still=still)
+
+    def open_b(self, path, still=False):
+        if self.seq is None or not path or not os.path.exists(path):
+            return
+        if os.path.isfile(path) and model3d.is_model(path):
+            QtWidgets.QMessageBox.information(self, APP_NAME, "A|B compare works with images and sequences.")
+            return
+        # B is a sequence or one still image – never "all images of the folder"
+        try:
+            if still and os.path.isfile(path):
+                seq = core.find_sequence(path)
+                if seq is not None and seq.video is None:
+                    seq = core.Sequence([path], [0], os.path.basename(path))
+            else:
+                seq = core.find_sequence(path)
+        except Exception as ex:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"Cannot open B:\n{ex}")
+            return
+        if not seq or len(seq) == 0:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "No images found for B.")
+            return
+        # could B be shown as one still image instead? (the picked file belongs to a sequence)
+        self.b_pick = os.path.abspath(path) if os.path.isfile(path) else None
+        self.b_still = bool(still) and len(seq) == 1
+        self.b_can_still = self.b_pick is not None and (self.b_still or (len(seq) > 1 and seq.video is None))
+        swapped = False
+        a_still = self.seq.is_folder or len(self.seq) == 1
+        if a_still and len(seq) > 1:
+            # A is a still image and B a sequence: the sequence drives the timeline, so it becomes A
+            still = self.seq.paths[self.cur]
+            self.open_path(path, browse=False)
+            seq = core.Sequence([still], [0], os.path.basename(still))
+            path = still
+            swapped = True
+
+        self._clear_freeze(a=False, b=True)
+        if self.cache_b is None:
+            self.cache_b = core.FrameCache(self.bridge.loadedB.emit, workers=max(2, self.sp_workers.value() // 2),
+                                           budget_bytes=1, proxy=self.cache.proxy)
+        self.seq_b = seq
+        self.b_index = {f: i for i, f in enumerate(seq.frames)}
+        # follow by frame number when the numbers overlap, else by position in the sequence
+        self.b_by_number = len(seq) > 1 and seq.frames[0] <= self.seq.frames[-1] and self.seq.frames[0] <= seq.frames[-1]
+        self.health_b = self._compute_health(seq) if len(seq) > 1 else self._empty_health()
+        self._bad_b_cache = None
+        self.cache_b.set_proxy(self.cache.proxy)
+        self.cache_b.set_sequence(seq)
+        self._split_ram()
+        self.shown_b = -1
+        self.viewer.label_b = self._seq_label(seq)
+        self.viewer.label_a = self._seq_label(self.seq)
+        if self.viewer.cmp_mode == "off" and not self.viewer.show_b:
+            self.viewer.cmp_mode = self.settings.value("cmp_mode", "wipe")
+        self._add_recent(os.path.abspath(path))
+        self._sync_b(self.playing or 1)
+        self._apply_b_colour()
+        self._update_cmp_button()
+        self._update_banner()
+        self.update_timeline()
+        self.viewer.update()
+        if swapped:
+            self.b_can_still = False
+            self.statusBar().showMessage("The sequence became A (it drives the timeline); "
+                                         "the still image is B and stays on every frame.", 8000)
+        elif self.b_still:
+            self.statusBar().showMessage(f"B: only {os.path.basename(path)} – a still image on every frame", 6000)
+        elif self.b_can_still and not self.b_still:
+            self.statusBar().showMessage(
+                f"B was opened as a sequence of {len(seq)} files ({seq.label}). To keep one of them on screen, "
+                f"go to it and press Freeze B (Ctrl+Shift+F).", 10000)
+        self._sync_b_toolbar()
+
+    def _seq_label(self, seq):
+        if seq is None:
+            return ""
+        return os.path.basename(seq.paths[self.cur]) if seq.is_folder and 0 <= self.cur < len(seq) else seq.label
+
+    def _split_ram(self):
+        total = self.sp_ram.value() * 1024 ** 3
+        if self.seq_b is not None:
+            self.cache.set_budget(total // 2)
+            self.cache_b.set_budget(total // 2)
+        else:
+            self.cache.set_budget(total)
+
+    def b_idx(self, i=None):
+        """Index in B for A's index i: the same frame number, otherwise the same position."""
+        if self.seq_b is None or self.seq is None:
+            return -1
+        i = self.cur if i is None else i
+        if len(self.seq_b) == 1:
+            return 0                                 # a still image: the same on every frame
+        f = self.seq.frames[i] if 0 <= i < len(self.seq) else None
+        if f in self.b_index:
+            return self.b_index[f]
+        if self.b_by_number:
+            return -1                                # B has no such frame: missing
+        return max(0, min(len(self.seq_b) - 1, i))
+
+    def _b_problem(self, i=None):
+        """Text when B's frame for A's index i is missing or broken, else ''."""
+        if self.seq_b is None:
+            return ""
+        i = self.cur if i is None else i
+        bi = self.b_idx(i)
+        f = self.seq.frames[i] if 0 <= i < len(self.seq) else "?"
+        if bi < 0:
+            return f"B: frame {f} missing"
+        hb = self.health_b or {}
+        if bi in hb.get("errors", ()) or bi in hb.get("empty", ()):
+            return f"B: frame {self.seq_b.frames[bi]} unreadable"
+        return ""
+
+    def _b_bad_indices(self):
+        """A indices whose B frame is missing or broken (for the timeline marks)."""
+        if self.seq_b is None or len(self.seq_b) == 1:
+            return set()
+        hb = self.health_b or {}
+        badb = set(hb.get("errors", ())) | set(hb.get("empty", ()))
+        out = set()
+        for i in range(len(self.seq)):
+            bi = self.b_idx(i)
+            if bi < 0 or bi in badb:
+                out.add(i)
+        return out
+
+    # ---------- timeline markers ----------
+    def _markers_key(self):
+        return self._recent_key(self.seq.paths[0]) if self.seq else ""
+
+    def _markers_load(self):
+        """A newly opened sequence starts without markers (they live in session files)."""
+        self.markers = []
+        self._markers_to_timeline()
+
+    def _markers_save(self):
+        self._markers_to_timeline()
+
+    def _markers_to_timeline(self):
+        tl = []
+        if self.seq is not None:
+            fr = self.seq.frames
+            for m in self.markers:
+                i = min(len(fr) - 1, bisect.bisect_left(fr, m["frame"]))
+                tl.append((i, m["frame"], m["name"], m["colour"]))
+        self.timeline.markers = tl
+        self.timeline.update()
+
+    def _marker_index(self, frame):
+        return next((k for k, m in enumerate(self.markers) if m["frame"] == frame), None)
+
+    def edit_marker_at(self, i):
+        """Add a marker at index i, or edit the one that is there."""
+        if self.seq is None or not (0 <= i < len(self.seq)):
+            return
+        frame = self.seq.frames[i]
+        k = self._marker_index(frame)
+        last = self.settings.value("marker_colour", "#ff9f40")
+        cur = self.markers[k] if k is not None else {"name": "", "colour": last}
+        dlg = MarkerDialog(self, frame, cur["name"], cur["colour"], self.seq.frames, existing=k is not None)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        if dlg.deleted and k is not None:
+            del self.markers[k]
+        else:
+            v = dlg.value()
+            if k is not None:
+                del self.markers[k]
+            j = self._marker_index(v["frame"])
+            if j is not None:
+                del self.markers[j]                 # one marker per frame
+            self.markers.append(v)
+            self.markers.sort(key=lambda m: m["frame"])
+            self.settings.setValue("marker_colour", v["colour"])
+        self._markers_save()
+
+    def delete_marker_at(self, i):
+        k = self._marker_index(self.seq.frames[i]) if self.seq else None
+        if k is not None:
+            del self.markers[k]
+            self._markers_save()
+
+    def jump_marker(self, d):
+        """Alt+Left / Alt+Right: previous / next marker."""
+        if not self.seq or not self.markers:
+            return
+        cf = self.seq.frames[self.cur]
+        frames = sorted(m["frame"] for m in self.markers)
+        cand = [f for f in frames if (f > cf if d > 0 else f < cf)]
+        if not cand:
+            return
+        f = cand[0] if d > 0 else cand[-1]
+        self.goto(min(len(self.seq) - 1, bisect.bisect_left(self.seq.frames, f)))
+
+    def timeline_menu(self, i, gpos):
+        if self.seq is None:
+            return
+        frame = self.seq.frames[i]
+        k = self._marker_index(frame)
+        m = QtWidgets.QMenu(self)
+        if k is None:
+            m.addAction(f"Add marker at frame {frame}…\tCtrl+M").triggered.connect(lambda: self.edit_marker_at(i))
+        else:
+            mk = self.markers[k]
+            m.addAction(f"Edit marker  {frame}" + (f" – {mk['name']}" if mk["name"] else "") + "…").triggered.connect(
+                lambda: self.edit_marker_at(i))
+            m.addAction("Delete marker").triggered.connect(lambda: self.delete_marker_at(i))
+            m.addAction("Go to this marker").triggered.connect(lambda: self.goto(i))
+        m.addSeparator()
+        a = m.addAction("Previous marker\tAlt+←")
+        a.setEnabled(bool(self.markers))
+        a.triggered.connect(lambda: self.jump_marker(-1))
+        a = m.addAction("Next marker\tAlt+→")
+        a.setEnabled(bool(self.markers))
+        a.triggered.connect(lambda: self.jump_marker(1))
+        m.addSeparator()
+        show = self.timeline.marker_show
+        for key, text in (("frame", "Show frame numbers"), ("colour", "Show colours"), ("name", "Show names")):
+            a = m.addAction(text)
+            a.setCheckable(True)
+            a.setChecked(bool(show[key]))
+            a.triggered.connect(lambda on, key=key: self._marker_show(key, on))
+        m.addSeparator()
+        a = m.addAction(f"Delete all markers  ({len(self.markers)})")
+        a.setEnabled(bool(self.markers))
+        a.triggered.connect(self._delete_all_markers)
+        m.exec(gpos)
+
+    def _marker_show(self, key, on):
+        self.timeline.marker_show[key] = bool(on)
+        self.settings.setValue("marker_show", json.dumps(self.timeline.marker_show))
+        self.timeline.update()
+
+    def _delete_all_markers(self):
+        if QtWidgets.QMessageBox.question(self, "Markers", f"Delete all {len(self.markers)} markers of this sequence?") \
+                == QtWidgets.QMessageBox.Yes:
+            self.markers = []
+            self._markers_save()
+
+    # ---------- In / Out ----------
+    def play_range(self):
+        """(first, last) index of the In / Out range, or None when the whole sequence plays."""
+        if self.seq is None or (self.in_idx is None and self.out_idx is None):
+            return None
+        return self.play_range_full()
+
+    def play_range_full(self):
+        n = len(self.seq) if self.seq else 1
+        lo = self.in_idx if self.in_idx is not None else 0
+        hi = self.out_idx if self.out_idx is not None else n - 1
+        return max(0, min(lo, n - 1)), max(0, min(hi, n - 1))
+
+    def go_start(self):
+        """Home: to In when it is set (and not there yet), otherwise to the first frame."""
+        if not self.seq:
+            return
+        lo = self.play_range_full()[0]
+        self.goto(lo if self.in_idx is not None and self.cur != lo else 0)
+
+    def go_end(self):
+        """End: to Out when it is set (and not there yet), otherwise to the last frame."""
+        if not self.seq:
+            return
+        hi = self.play_range_full()[1]
+        self.goto(hi if self.out_idx is not None and self.cur != hi else len(self.seq) - 1)
+
+    def set_in(self):
+        if not self.seq or len(self.seq) < 2:
+            return
+        self.in_idx = self.cur
+        if self.out_idx is not None and self.out_idx < self.cur:
+            self.out_idx = None                 # In after Out: Out goes back to the end
+        self._apply_range()
+
+    def set_out(self):
+        if not self.seq or len(self.seq) < 2:
+            return
+        self.out_idx = self.cur
+        if self.in_idx is not None and self.in_idx > self.cur:
+            self.in_idx = None
+        self._apply_range()
+
+    def clear_in_out(self, in_=True, out=True):
+        """Clear In and / or Out (right-click on the In or Out button clears just that one)."""
+        if in_:
+            self.in_idx = None
+        if out:
+            self.out_idx = None
+        if self.seq is not None:
+            self._apply_range()
+
+    def _apply_range(self):
+        rg = self.play_range()
+        if rg and rg == (0, len(self.seq) - 1):
+            self.in_idx = self.out_idx = None
+            rg = None
+        self.cache.set_range(rg)
+        self.timeline.rng = rg
+        on = rg is not None
+        self.btn_inout_clear.setVisible(on)
+        st = "QToolButton { color:#ffd66b; font-weight:bold; }"
+        self.btn_in.setStyleSheet(st if self.in_idx is not None else "")
+        self.btn_out.setStyleSheet(st if self.out_idx is not None else "")
+        if on:
+            f = self.seq.frames
+            self.btn_in.setText(f"In {f[rg[0]]}" if self.in_idx is not None else "In")
+            self.btn_out.setText(f"Out {f[rg[1]]}" if self.out_idx is not None else "Out")
+            self.statusBar().showMessage(f"Playing frames {f[rg[0]]}–{f[rg[1]]} ({rg[1] - rg[0] + 1} frames). "
+                                         "Alt+X or ✕ plays the whole sequence again.", 6000)
+        else:
+            self.btn_in.setText("In")
+            self.btn_out.setText("Out")
+        if self.audio.playing():
+            self.audio.stop()                   # the sound loop follows the new range
+        self.update_timeline()
+
+    # ---------- freeze ----------
+    def set_freeze(self, side, on):
+        """Hold the picture of A (or B) on its current frame; the timeline, playback and sound go on."""
+        on = bool(on)
+        if side == "a":
+            if on and self.freeze_a is None and self.seq is not None:
+                fd = self.cache.get(self.cur)
+                if fd is None or fd.error:
+                    self.statusBar().showMessage("Wait until this frame is loaded, then freeze.", 4000)
+                    on = False
+                else:
+                    self.freeze_a = (self.cur, fd)
+            elif not on:
+                self.freeze_a = None
+        else:
+            if on and self.freeze_b is None and self.seq_b is not None:
+                bi = self.b_idx()
+                fd = self.cache_b.get(bi) if bi >= 0 else None
+                if fd is None or fd.error:
+                    self.statusBar().showMessage("B has no loaded frame here to freeze.", 4000)
+                    on = False
+                else:
+                    self.freeze_b = (bi, fd)
+            elif not on:
+                self.freeze_b = None
+        self._sync_freeze_ui()
+        self.shown_index = -1
+        self.shown_b = -1
+        if self.seq is not None:
+            self.show_current()
+            self._sync_b()
+
+    def _restore_freeze(self, fz):
+        """Freeze from a session file: load the frozen frame(s) directly and hold them."""
+        for side in ("a", "b"):
+            num = fz.get(side)
+            seq = self.seq if side == "a" else self.seq_b
+            cache = self.cache if side == "a" else self.cache_b
+            if num is None or seq is None or cache is None or num not in seq.frames:
+                continue
+            i = seq.frames.index(num)
+            try:
+                fd = core.load_index(seq, i, cache.proxy, cache.layer)
+            except Exception:
+                continue
+            if fd is None or fd.error:
+                continue
+            if side == "a":
+                self.freeze_a = (i, fd)
+            else:
+                self.freeze_b = (i, fd)
+        if fz:
+            self._sync_freeze_ui()
+            self.shown_index = self.shown_b = -1
+            self.show_current()
+            self._sync_b()
+
+    def _clear_freeze(self, a=True, b=True):
+        if a:
+            self.freeze_a = None
+        if b:
+            self.freeze_b = None
+        self._sync_freeze_ui()
+
+    def _sync_freeze_ui(self):
+        fa, fb = self.freeze_a, self.freeze_b
+        for btn, val in ((getattr(self, "btn_freeze", None), fa), (getattr(self, "btn_freeze_a", None), fa),
+                         (getattr(self, "btn_freeze_b", None), fb)):
+            if btn is not None:
+                btn.blockSignals(True)
+                btn.setChecked(val is not None)
+                btn.blockSignals(False)
+        style = "QToolButton:checked { background:#1f4f7a; color:#e6f4ff; }"
+        for btn in (getattr(self, "btn_freeze", None), getattr(self, "btn_freeze_a", None),
+                    getattr(self, "btn_freeze_b", None)):
+            if btn is not None:
+                btn.setStyleSheet(style)
+        v = self.viewer
+        v.freeze_a = self.seq.frames[fa[0]] if fa is not None and self.seq is not None and fa[0] < len(self.seq) else None
+        v.freeze_b = (self.seq_b.frames[fb[0]] if fb is not None and self.seq_b is not None and fb[0] < len(self.seq_b)
+                      else None)
+        if v.freeze_a is None and v.freeze_b is None:
+            v.set_freeze_badge("")
+        v.update()
+
+    def _sync_b(self, direction=None):
+        if self.seq_b is None:
+            return
+        if self.freeze_b is not None:
+            bi, fd = self.freeze_b
+            if self.viewer.frame_b is not fd:
+                self.viewer.set_frame_b(fd)
+                self.shown_b = bi
+            self.viewer.b_missing = ""
+            self.viewer.update()
+            return
+        bi = self.b_idx()
+        prob = self._b_problem()
+        if bi < 0:
+            self.viewer.b_missing = prob
+            self.viewer.update()
+            return
+        self.cache_b.set_playhead(bi, direction)
+        fd = self.cache_b.get(bi)
+        if fd is not None and fd.error:
+            prob = prob or f"B: frame {self.seq_b.frames[bi]} unreadable"
+        self.viewer.b_missing = prob
+        if fd is not None and fd.error is None and (self.shown_b != bi or self.viewer.frame_b is not fd):
+            self.viewer.set_frame_b(fd)
+            self.shown_b = bi
+        self.viewer.update()
+        if self.seq_b.is_folder:
+            self.viewer.label_b = self._seq_label(self.seq_b)
+
+    def on_loaded_b(self, idx):
+        if self.seq_b is None or self.cache_b is None:
+            return
+        fd = self.cache_b.get(idx)
+        hb = self.health_b
+        if fd is not None and fd.error and hb is not None and idx not in hb["errors"]:
+            hb["errors"].add(idx)
+            hb["error_text"][idx] = fd.error
+            self._update_banner()
+            self.update_timeline()
+        if idx == self.b_idx():
+            self._sync_b()
+
+    def set_compare(self, mode, show_b=None):
+        v = self.viewer
+        v.cmp_mode = mode
+        if show_b is not None:
+            v.show_b = show_b
+        if mode != "off":
+            self.settings.setValue("cmp_mode", mode)
+        if v.fit_mode and not v.pano:
+            v.fit()                        # side by side needs twice the width
+        self._update_cmp_button()
+        v.update()
+
+    def set_b_colour(self, val):
+        self.settings.setValue("b_colour", val)
+        self._apply_b_colour()
+        self._sync_b_toolbar()
+
+    def _apply_b_colour(self):
+        """B's own view transform / OCIO input space (A|B compare)."""
+        v = self.viewer
+        val = str(self.settings.value("b_colour", "same"))
+        v.mode_b, v.b_colour_tag = None, ""
+        if self.seq_b is None or val == "same" or getattr(self, "packing", None) is not None:
+            v.set_lut_b(None)
+            v.update()
+            return
+        if val.startswith("ocio:"):
+            name = val[5:]
+            if self.ocio.available and self.cb_mode.currentIndex() == 4:
+                try:
+                    lut = self.ocio.bake_lut(name, self.cb_disp.currentText(), self.cb_view.currentText())
+                    v.set_lut_b(lut)
+                    v.mode_b, v.b_colour_tag = 4, name
+                except Exception as ex:
+                    self.statusBar().showMessage(f"OCIO error for B: {ex}", 6000)
+                    v.set_lut_b(None)
+            else:
+                v.set_lut_b(None)          # A is not in OCIO: B follows A until OCIO is chosen again
+        else:
+            k = int(val)
+            v.set_lut_b(None)
+            v.mode_b, v.b_colour_tag = k, VIEW_MODES[k]
+        v.update()
+
+    def toggle_cmp_labels(self):
+        v = self.viewer
+        v.show_labels = not v.show_labels
+        self.settings.setValue("cmp_labels", v.show_labels)
+        v.update()
+        self._sync_b_toolbar()
+
+    def toggle_ab(self):
+        if self.seq_b is None:
+            return
+        v = self.viewer
+        self.set_compare("off", not v.show_b if v.cmp_mode == "off" else True)
+
+    def cycle_compare(self):
+        if self.seq_b is None:
+            return
+        order = ["wipe", "side", "diff"]
+        cur = self.viewer.cmp_mode
+        self.set_compare(order[(order.index(cur) + 1) % 3] if cur in order else "wipe")
+
+    def _set_diff_gain(self, k):
+        self.viewer.diff_gain = k
+        self.viewer.update()
+        self._sync_b_toolbar()
+
+    def swap_sides(self):
+        """Swap where A and B are shown (the timeline stays with A)."""
+        import math
+        v = self.viewer
+        if self.seq_b is None:
+            return
+        if v.cmp_mode == "wipe":
+            a = v.wipe_ang + math.pi
+            v.wipe_ang = math.atan2(math.sin(a), math.cos(a))
+        elif v.cmp_mode == "side":
+            v.side_swap = not v.side_swap
+        elif v.cmp_mode == "off":
+            v.show_b = not v.show_b
+        else:
+            self.statusBar().showMessage("Difference |A − B| looks the same both ways.", 3000)
+        self._update_cmp_button()
+        v.update()
+
+    def swap_ab(self):
+        if self.seq_b is None:
+            return
+        a_path = self.seq.paths[self.cur]
+        b_path = self.seq_b.paths[self.b_idx()]
+        mode, show_b = self.viewer.cmp_mode, self.viewer.show_b
+        self.close_b()
+        self.open_path(b_path, browse=False)
+        self.open_b(a_path)                 # a still image swapped into A goes straight back to B
+        self.set_compare(mode, not show_b if mode == "off" else show_b)
+
+    def close_b(self):
+        self._clear_freeze(a=False, b=True)
+        if self.cache_b is not None:
+            self.cache_b.shutdown()
+            self.cache_b = None
+        self.seq_b = None
+        self.b_index = {}
+        self.health_b = None
+        self.shown_b = -1
+        self._update_banner()
+        v = self.viewer
+        v.b_missing = ""
+        v.set_frame_b(None)
+        v.label_b = ""
+        v.mode_b, v.b_colour_tag = None, ""
+        v.set_lut_b(None)
+        v.show_b = False
+        v.cmp_mode = "off"
+        self._split_ram()
+        if v.fit_mode and not v.pano:
+            v.fit()
+        self._update_cmp_button()
+
+    def _update_cmp_button(self):
+        self._sync_b_toolbar()
+        if self.seq_b is None:
+            self.btn_cmp.setText("Compare")
+            return
+        v = self.viewer
+        txt = {"wipe": "Wipe", "side": "Side by side", "diff": "Difference"}.get(
+            v.cmp_mode, "showing B" if v.show_b else "showing A")
+        self.btn_cmp.setText(f"Compare: {txt}")
+
+    def open_dialog(self):
+        start = self.settings.value("last_dir", "")
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open sequence", start,
+            f"Images, videos, 3D models and sessions ({IMG_PATTERNS} {VIDEO_PATTERNS} {MODEL_PATTERNS} *.exrv);;Images ({IMG_PATTERNS});;"
+            f"Videos ({VIDEO_PATTERNS});;EXR View sessions (*.exrv);;"
+            f"3D models ({MODEL_PATTERNS});;All (*)")
+        if path:
+            self.open_path(path)
+
+    def open_path(self, path, browse=True):
+        if not path or not os.path.exists(path):
+            return
+        if os.path.isfile(path) and path.lower().endswith(self.SESSION_EXT):
+            self.open_session(path)
+            return
+        if os.path.isfile(path) and path.lower().endswith(self.LOOK_EXT):
+            self.apply_look_file(path)
+            return
+        if os.path.isfile(path) and model3d.is_model(path):
+            self.open_model(path)
+            return
+        seq = None
+        if os.path.isfile(path) and core.is_video(path):
+            try:
+                seq = core.find_sequence(path)
+            except Exception as ex:
+                QtWidgets.QMessageBox.warning(self, APP_NAME, f"Cannot open the video:\n{path}\n\n{ex}")
+                return
+        elif self.btn_folder.isChecked() and browse:
+            seq = core.folder_images(path)
+            # a folder that holds just one numbered sequence is that sequence: keep its frame
+            # numbers, so missing frames are still found
+            sseq = core.find_sequence(path) if seq else None
+            if sseq and len(sseq) > 1 and seq and set(sseq.paths) == set(seq.paths):
+                seq = sseq
+        else:
+            seq = core.find_sequence(path)
+            # a lone image (no numbered siblings): browse its folder, like Windows Photos
+            if seq and len(seq) == 1 and browse:
+                fseq = core.folder_images(path)
+                if fseq and len(fseq) > 1:
+                    seq = fseq
+        if not seq or len(seq) == 0:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "No images found.")
+            return
+        self.stop()
+        if self.seq is not None:
+            self._look_save()                      # keep the look of the sequence we leave
+        if self.viewer.model is not None:          # leaving the 3D viewer
+            self.model_req += 1
+            self.viewer.set_model(None)
+            self._set_model_mode(False)
+        self.settings.setValue("last_dir", os.path.dirname(seq.paths[0]))
+        self._add_recent(os.path.abspath(path))
+        self._clear_freeze(a=True, b=False)
+        self.in_idx = self.out_idx = None
+        self.cache.set_range(None)
+        self.timeline.rng = None
+        if hasattr(self, "btn_inout_clear"):
+            self.btn_inout_clear.setVisible(False)
+            self.btn_in.setText("In")
+            self.btn_out.setText("Out")
+            self.btn_in.setStyleSheet("")
+            self.btn_out.setStyleSheet("")
+        self.seq = seq
+        start = 0
+        if os.path.isfile(path):
+            try:
+                start = seq.paths.index(os.path.abspath(path))
+            except ValueError:
+                start = 0
+        self.shown_index = -1
+        self.viewer.frame = None
+        self.viewer.fit_mode = True
+        if seq.is_folder:
+            self.layers = []                          # files may differ: no layer list in folder mode
+            self.cb_layer.blockSignals(True)
+            self.cb_layer.clear()
+            self.cb_layer.setEnabled(False)
+            self.cb_layer.blockSignals(False)
+            self.cache.set_layer(None)
+        else:
+            self._setup_layers(seq.paths[start])
+        self.opened_path = os.path.abspath(path)
+        self._setup_audio(seq)
+        self.session_path = ""
+        if seq.video is not None and seq.video.fps > 0:
+            self.sp_fps.setValue(round(seq.video.fps, 3))      # play a video at its own speed
+        elif self.sp_fps.value() != self.default_fps():
+            self.sp_fps.setValue(self.default_fps())          # image sequences: the default frame rate
+        self._check_health(seq)
+        self.cache.set_sequence(seq)
+        self.sp_frame.blockSignals(True)
+        self.sp_frame.setRange(seq.frames[0], seq.frames[-1])
+        self.sp_frame.blockSignals(False)
+        self.cur = start
+        self.viewer.label_a = self._seq_label(seq)
+        self._update_title()
+        self._look_open(seq)
+        self._markers_load()
+        self.goto(start)
+        self._update_sessions_button()
+        n = len(self._seq_sessions)
+        if n:
+            self.statusBar().showMessage(
+                f"This sequence has {n} saved session{'s' if n > 1 else ''} – open one with 'Sessions ({n})' "
+                "at the bottom right (or Open… ▾ → Sessions of this sequence).", 10000)
+
+    # ---------- navigation ----------
+    def goto(self, i, direction=None):
+        if not self.seq:
+            return
+        n = len(self.seq)
+        i = max(0, min(n - 1, i))
+        if self.audio.playing():
+            self.audio.stop()                 # a jump while playing: the sound restarts from here
+        self._audio_done = False
+        self.cur = i
+        self.cache.set_playhead(i, direction or (self.playing or 1))
+        self._sync_b(direction or (self.playing or 1))
+        self.show_current()
+
+    def step(self, d):
+        if not self.seq:
+            return
+        self.stop()
+        n = len(self.seq)
+        i = self.cur + d
+        if self.cb_loop.currentIndex() == 0:
+            i %= n
+        self.goto(i, d)
+
+    def on_scrub(self, i):
+        self.goto(i)
+
+    def on_frame_spin(self, frame):
+        if not self.seq:
+            return
+        i = bisect.bisect_left(self.seq.frames, frame)
+        i = min(i, len(self.seq) - 1)
+        if i != self.cur:
+            self.goto(i)
+
+    def show_current(self):
+        if self.seq is None:
+            return
+        if self.freeze_a is not None:
+            fi, ffd = self.freeze_a
+            if self.viewer.frame is not ffd:
+                self.viewer.set_frame(ffd)
+                self.shown_index = fi
+            self.viewer.set_overlay("")
+            self.sp_frame.blockSignals(True)
+            self.sp_frame.setValue(self.seq.frames[self.cur])
+            self.sp_frame.blockSignals(False)
+            self.update_timeline()
+            return
+        fd = self.cache.get(self.cur)
+        if fd is not None and fd.error is None:
+            if self.shown_index != self.cur or self.viewer.frame is not fd:
+                self.viewer.set_frame(fd)
+                self.shown_index = self.cur
+            self.viewer.set_overlay("")
+        elif fd is not None and fd.error:
+            self.viewer.set_overlay(f"Error in frame {self.seq.frames[self.cur]}: {fd.error}")
+        else:
+            self.viewer.set_overlay(f"Loading frame {self.seq.frames[self.cur]}…")
+        self.sp_frame.blockSignals(True)
+        self.sp_frame.setValue(self.seq.frames[self.cur])
+        self.sp_frame.blockSignals(False)
+        if self.seq.is_folder:
+            self._update_title()
+        self.update_timeline()
+
+    def _update_title(self):
+        seq = self.seq
+        if not seq:
+            return
+        if 0 <= self.cur < len(seq):
+            self._auto_packing(seq.paths[self.cur])
+        folder = os.path.dirname(seq.paths[0])
+        if seq.is_folder:
+            name = os.path.basename(seq.paths[self.cur]) if 0 <= self.cur < len(seq) else ""
+            self.setWindowTitle(f"{name}  [{self.cur + 1} / {len(seq)}]  —  {folder}  —  {APP_NAME} {VERSION}")
+        else:
+            self.setWindowTitle(f"{seq.label}  [{len(seq)} frames]  —  {folder}  —  {APP_NAME} {VERSION}")
+
+    def on_folder_mode(self, on):
+        self.settings.setValue("folder_mode", bool(on))
+        if self.seq and 0 <= self.cur < len(self.seq):
+            self.open_path(self.seq.paths[self.cur])     # reopen the current file in the other mode
+
+    def on_loaded(self, idx):
+        if self.seq is None:
+            return                         # a frame arrived after switching to a 3D model
+        fd = self.cache.get(idx)
+        if fd is not None and fd.error and idx not in self.health["errors"]:
+            self.health["errors"].add(idx)
+            self.health["error_text"][idx] = fd.error
+            self._update_banner()
+        if idx == self.cur:
+            self.show_current()
+
+    # ---------- playback ----------
+    def _update_timer(self):
+        self.settings.setValue("fps", self.sp_fps.value())
+        self._look_changed()
+        self.audio.stop()
+        self._update_sound_button()
+        if self.playing:
+            self.play_timer.start(max(1, int(round(1000.0 / self.sp_fps.value()))))
+
+    # ---------- per-sequence look (remembered automatically) ----------
+    LOOK_MAX = 300
+
+    def _look_key(self, seq=None):
+        seq = seq or self.seq
+        if seq is None or seq.is_folder:
+            return ""
+        return self._recent_key(seq.paths[0])
+
+    def _look_capture(self):
+        d = {"grade": self.grade.to_json(), "exp": self.sl_exp.value(), "gamma": self.sp_gamma.value(),
+             "mode": self.cb_mode.currentIndex(), "fps": self.sp_fps.value()}
+        if self.ocio.available and self.cb_mode.currentIndex() == 4:
+            d.update(ocio_in=self.cb_in.currentText(), ocio_disp=self.cb_disp.currentText(),
+                     ocio_view=self.cb_view.currentText())
+        return d
+
+    def _look_apply(self, d):
+        self._look_restoring = True
+        try:
+            if "mode" in d and 0 <= int(d["mode"]) < self.cb_mode.count():
+                if int(d["mode"]) != 4 or self.ocio.available:
+                    self.cb_mode.setCurrentIndex(int(d["mode"]))
+            if d.get("ocio_in") and self.ocio.available:
+                for cb, k in ((self.cb_in, "ocio_in"), (self.cb_disp, "ocio_disp"), (self.cb_view, "ocio_view")):
+                    i = cb.findText(d.get(k, ""))
+                    if i >= 0:
+                        cb.setCurrentIndex(i)
+            self.sl_exp.setValue(int(d.get("exp", 0)))
+            self.sp_gamma.setValue(float(d.get("gamma", 1.0)))
+            if "fps" in d and self.seq is not None and self.seq.video is None:
+                self.sp_fps.setValue(float(d["fps"]))
+            self.grade.from_json(d.get("grade", ""))
+            if getattr(self, "_grade_panel", None):
+                self._grade_panel.load()
+            self.grade_changed()
+            self.apply_view_settings()
+        finally:
+            self._look_restoring = False
+
+    def _look_neutral(self):
+        """A sequence seen for the first time: no grade, exposure 0, gamma 1 (view kept)."""
+        self._look_restoring = True
+        try:
+            self.sl_exp.setValue(0)
+            self.sp_gamma.setValue(1.0)
+            apply_b = self.grade.apply_b
+            self.grade.reset()
+            self.grade.on = True
+            self.grade.apply_b = apply_b
+            if getattr(self, "_grade_panel", None):
+                self._grade_panel.load()
+            self.grade_changed()
+        finally:
+            self._look_restoring = False
+
+    def _look_map(self):
+        import json
+        try:
+            return json.loads(self.settings.value("look_map", "{}") or "{}")
+        except Exception:
+            return {}
+
+    def _look_save(self):
+        """Store the current look for the current sequence (only once it differs from how it opened)."""
+        key = self._look_key()
+        if not key or getattr(self, "_look_restoring", False):
+            return
+        cur = self._look_capture()
+        m = self._look_map()
+        if key not in m and cur == getattr(self, "_look_base", None):
+            return
+        m.pop(key, None)
+        m[key] = cur                              # newest last
+        if len(m) > self.LOOK_MAX:
+            for k in list(m)[:len(m) - self.LOOK_MAX]:
+                m.pop(k, None)
+        import json
+        self.settings.setValue("look_map", json.dumps(m))
+
+    def _look_changed(self):
+        if getattr(self, "_look_restoring", False) or not hasattr(self, "_look_timer"):
+            return
+        self._look_timer.start(800)
+
+    def _look_open(self, seq):
+        """After a sequence opened: bring back its look, or start neutral."""
+        d = self._look_map().get(self._look_key(seq)) if not seq.is_folder else None
+        if d:
+            self._look_apply(d)
+        else:
+            self._look_neutral()
+        self._look_base = self._look_capture()
+
+    # ---------- session files (.exrv) ----------
+    SESSION_EXT = ".exrv"
+    LOOK_EXT = ".exrlook"
+
+    def save_session(self):
+        model = self.viewer.model
+        if not self.seq and model is None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Open a sequence or a 3D model first.")
+            return
+        if model is not None:
+            start = getattr(self, "session_path", "") or os.path.splitext(model.path)[0] + self.SESSION_EXT
+        else:
+            start = getattr(self, "session_path", "") or os.path.join(
+                os.path.dirname(self.seq.paths[0]),
+                os.path.splitext(self.seq.label.replace("#", "").rstrip("._- "))[0] + self.SESSION_EXT)
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save session", start, f"EXR View session (*{self.SESSION_EXT})")
+        if not p:
+            return
+        if not p.lower().endswith(self.SESSION_EXT):
+            p += self.SESSION_EXT
+        import json
+        v = self.viewer
+        base = os.path.dirname(os.path.abspath(p))
+
+        def ref(path):
+            path = os.path.abspath(path)
+            try:
+                rel = os.path.relpath(path, base)
+            except ValueError:                    # another drive
+                rel = None
+            return {"path": path, "rel": rel}
+        if model is not None:
+            r = v.r3d
+            d = {"app": APP_NAME, "version": VERSION, "kind": "model",
+                 "model": ref(model.path),
+                 "camera": {"yaw": float(r.yaw), "pitch": float(r.pitch), "dist": float(r.dist),
+                            "target": [float(x) for x in r.target], "z_up": bool(r.z_up)},
+                 "display": {"mode": self.cb_disp3d.currentIndex(), "map": self.cb_map3d.currentText(),
+                             "picture": (self.viewer.r3d.map_name[len(view3d.PICTURE_PREFIX):]
+                                         if self.viewer.r3d.map_name.startswith(view3d.PICTURE_PREFIX) else ""),
+                             "textures": self.act_tex3d.isChecked(), "grid": self.act_grid3d.isChecked(),
+                             "axes": self.act_axes3d.isChecked(), "units": self.cb_units3d.currentText(),
+                             "lines": self.settings.value("line_col3d", "#d9dee8"),
+                             "shaded_wire": self.settings.value("swire_col3d", "#141417"),
+                             "hidden": self.objects_panel.hidden_names()}}
+            return self._write_session(p, d)
+        d = self._session_state(ref)
+        d["a"] = dict(ref(self.seq.paths[self.cur]), frame=self.seq.frames[self.cur],
+                      folder=bool(self.seq.is_folder), layer=(self.cache.layer.name if self.cache.layer else None))
+        self._write_session(p, d)
+
+    def _source_size(self, seq, i=None):
+        """Full width and height of the image(s) of a sequence (from the file header)."""
+        if seq is None:
+            return (0, 0)
+        if seq.video is not None:
+            return (seq.video.width, seq.video.height)
+        if self.viewer.frame is not None and seq is self.seq and i is None:
+            return (self.viewer.frame.full_width, self.viewer.frame.full_height)
+        try:
+            info = core.file_info(seq.paths[self.cur if i is None and seq is self.seq else (i or 0)])
+            return (int(info.get("width", 0)), int(info.get("height", 0)))
+        except Exception:
+            return (0, 0)
+
+    def _session_state(self, ref):
+        """Everything about the current view except the A files: look, view, In / Out, markers, sound,
+        overlays, guides, freeze and B. Used by session files, look files and Replace A."""
+        v = self.viewer
+        d = {"app": APP_NAME, "version": VERSION, "kind": "session",
+             "layer": (self.cache.layer.name if self.cache.layer else None),
+             "frame": self.seq.frames[self.cur],
+             "frames": [self.seq.frames[0], self.seq.frames[-1]],
+             "size": list(self._source_size(self.seq)),
+             "look": self._look_capture(),
+             "view": {"chan": v.chan, "checker": self.act_checker.isChecked(), "eye": self.cb_eye.currentIndex(),
+                      "pano": self.act_pano.isChecked(), "proxy": self.cb_proxy.currentIndex(),
+                      "loop": self.cb_loop.currentIndex(),
+                      "in_out": ([self.seq.frames[self.play_range()[0]], self.seq.frames[self.play_range()[1]]]
+                                 if self.play_range() else None)}}
+        if self.track is not None and not self.track.from_video:
+            d["sound"] = dict(ref(self.track.path), frame0=self.track.frame0)
+        d["sound_on"] = self.sound_on
+        d["markers"] = [dict(m) for m in self.markers]
+        d["marker_show"] = dict(self.timeline.marker_show)
+        d["overlays"] = dict(self.overlays.s)
+        d["guides"] = [list(g) for g in self.overlays.guides]
+        fz = {}
+        if self.freeze_a is not None and self.freeze_a[0] < len(self.seq):
+            fz["a"] = self.seq.frames[self.freeze_a[0]]
+        if self.freeze_b is not None and self.seq_b is not None and self.freeze_b[0] < len(self.seq_b):
+            fz["b"] = self.seq_b.frames[self.freeze_b[0]]
+        if fz:
+            d["freeze"] = fz
+        if self.seq_b is not None:
+            if getattr(self, "b_still", False) and getattr(self, "b_pick", None):
+                d["b"] = dict(ref(self.b_pick), still=True)
+            else:
+                d["b"] = dict(ref(self.seq_b.paths[0]))
+            d["compare"] = {"mode": v.cmp_mode, "show_b": v.show_b, "wipe": v.wipe, "wipe_y": v.wipe_y,
+                            "wipe_ang": v.wipe_ang, "side_swap": v.side_swap, "diff_gain": v.diff_gain,
+                            "labels": v.show_labels, "b_colour": str(self.settings.value("b_colour", "same"))}
+        return d
+
+    def _write_session(self, p, d):
+        import json
+        try:
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(d, f, indent=2)
+        except OSError as ex:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"Could not save the session:\n{ex}")
+            return
+        self.session_path = p
+        self._add_recent(p)
+        if self.seq is not None:
+            self._update_sessions_button()
+        self.statusBar().showMessage(f"Session saved: {os.path.basename(p)}", 5000)
+
+    def open_session_dialog(self):
+        start = self.settings.value("last_dir", "")
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open session", start, f"EXR View session (*{self.SESSION_EXT})")
+        if p:
+            self.open_session(p)
+
+    def open_session(self, p):
+        import json
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception as ex:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"Could not read the session:\n{ex}")
+            return
+        base = os.path.dirname(os.path.abspath(p))
+        missing = []
+
+        def find(r):
+            if not r:
+                return None
+            if r.get("path") and os.path.exists(r["path"]):
+                return r["path"]
+            if r.get("rel"):
+                q = os.path.normpath(os.path.join(base, r["rel"]))
+                if os.path.exists(q):
+                    return q
+            missing.append(r.get("path") or r.get("rel"))
+            return None
+        if d.get("kind") == "model" or "model" in d:
+            mp = find(d.get("model"))
+            if not mp:
+                QtWidgets.QMessageBox.warning(self, APP_NAME, "The 3D model of this session was not found:\n"
+                                              + "\n".join(str(m) for m in missing))
+                return
+            self._pending_model_session = (os.path.abspath(mp), d, p)
+            self.open_model(mp)
+            return
+        a = find(d.get("a"))
+        if not a:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, "The sequence of this session was not found:\n"
+                                          + "\n".join(str(m) for m in missing))
+            return
+        self.close_b()
+        folder = bool(d["a"].get("folder"))
+        self.btn_folder.blockSignals(True)
+        self.btn_folder.setChecked(folder)
+        self.btn_folder.blockSignals(False)
+        self.open_path(a, browse=folder)
+        if not self.seq:
+            return
+        self._apply_state(d, find)
+        self.session_path = p
+        self._add_recent(p)
+        self._update_sessions_button()
+        msg = f"Session opened: {os.path.basename(p)}"
+        if missing:
+            msg += "   ·   not found: " + ", ".join(os.path.basename(str(m)) for m in missing)
+        self.statusBar().showMessage(msg, 8000)
+
+    # ---------- sessions saved for the open sequence ----------
+    def sessions_for(self, seq):
+        """[(session path, modified time)] of .exrv files next to the sequence (and one folder up)
+        whose A is a file of this sequence – newest first."""
+        if seq is None or seq.video is None and not seq.paths:
+            return []
+        norm = lambda q: os.path.normcase(os.path.abspath(q))
+        own = {norm(q) for q in seq.paths}
+        folder = os.path.dirname(os.path.abspath(seq.paths[0]))
+        found = []
+        for d in (folder, os.path.dirname(folder)):
+            try:
+                names = [n for n in os.listdir(d) if n.lower().endswith(self.SESSION_EXT)]
+            except OSError:
+                continue
+            for n in names:
+                sp = os.path.join(d, n)
+                try:
+                    if os.path.getsize(sp) > 2_000_000:
+                        continue
+                    with open(sp, "r", encoding="utf-8") as f:
+                        s = json.load(f)
+                    a = s.get("a") or {}
+                    cands = [a.get("path")]
+                    if a.get("rel"):
+                        cands.append(os.path.join(d, a["rel"]))
+                    if any(c and norm(c) in own for c in cands):
+                        found.append((sp, os.path.getmtime(sp)))
+                except Exception:
+                    continue
+        found.sort(key=lambda x: -x[1])
+        return found
+
+    def _update_sessions_button(self):
+        self._seq_sessions = self.sessions_for(self.seq) if self.seq is not None and not self.seq.is_folder else []
+        n = len(self._seq_sessions)
+        if n:
+            self.btn_sessions.setText(f"Sessions ({n}) ▾")
+            self.btn_sessions.show()
+        else:
+            self.btn_sessions.hide()
+
+    def _fill_sessions_menu(self, m):
+        m.clear()
+        items = self.sessions_for(self.seq) if self.seq is not None and not self.seq.is_folder else []
+        if not items:
+            a = m.addAction("No session files for this sequence")
+            a.setEnabled(False)
+            return
+        cur = os.path.normcase(os.path.abspath(self.session_path)) if self.session_path else ""
+        for sp, mt in items:
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(mt))
+            a = m.addAction(f"{os.path.basename(sp)}    {when}")
+            a.setToolTip(sp)
+            if os.path.normcase(os.path.abspath(sp)) == cur:
+                a.setCheckable(True)
+                a.setChecked(True)
+            a.triggered.connect(lambda _=False, sp=sp: self.open_session(sp))
+
+    # ---------- carrying the look to other files ----------
+    def _abs_ref(self, path):
+        return {"path": os.path.abspath(path), "rel": None}
+
+    def _state_finder(self, base, missing):
+        def find(r):
+            if not r:
+                return None
+            if r.get("path") and os.path.exists(r["path"]):
+                return r["path"]
+            if r.get("rel") and base:
+                q = os.path.normpath(os.path.join(base, r["rel"]))
+                if os.path.exists(q):
+                    return q
+            missing.append(r.get("path") or r.get("rel"))
+            return None
+        return find
+
+    def _report_carry(self, what, notes, missing):
+        msg = what
+        if notes:
+            msg += "   ·   " + "; ".join(notes)
+        if missing:
+            msg += "   ·   not found: " + ", ".join(os.path.basename(str(m)) for m in missing)
+        self.statusBar().showMessage(msg, 12000)
+
+    def replace_a_dialog(self):
+        if self.seq is None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Open a sequence first – Replace A keeps its look "
+                                              "and puts other files in its place.")
+            return
+        start = os.path.dirname(self.seq.paths[0])
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Replace A with (keeps the look, overlays, guides, In / Out, markers …)", start,
+            f"Images and videos ({IMG_PATTERNS} {VIDEO_PATTERNS});;All (*)")
+        if p:
+            self.replace_a(p)
+
+    def replace_a(self, path):
+        """Put other files in place of A and keep everything else as it is."""
+        if self.seq is None:
+            self.open_path(path)
+            return
+        state = self._session_state(self._abs_ref)
+        old_label = self.seq.label
+        self.open_path(path)
+        if self.seq is None:
+            return
+        missing = []
+        notes = self._apply_state(state, self._state_finder("", missing), adapt="replace")
+        self._report_carry(f"Replaced {old_label} with {self.seq.label} – the look was kept", notes, missing)
+
+    def save_look(self):
+        if self.seq is None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Open a sequence first.")
+            return
+        start = os.path.join(self.settings.value("look_dir", "") or os.path.dirname(self.seq.paths[0]),
+                             os.path.splitext(self.seq.label.replace("#", "").rstrip("._- "))[0] + self.LOOK_EXT)
+        p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save look (everything except the files)", start,
+                                                     f"EXR View look (*{self.LOOK_EXT})")
+        if not p:
+            return
+        if not p.lower().endswith(self.LOOK_EXT):
+            p += self.LOOK_EXT
+        base = os.path.dirname(os.path.abspath(p))
+
+        def ref(path):
+            path = os.path.abspath(path)
+            try:
+                rel = os.path.relpath(path, base)
+            except ValueError:
+                rel = None
+            return {"path": path, "rel": rel}
+        d = self._session_state(ref)
+        d["kind"] = "look"
+        d["source"] = self.seq.label
+        try:
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(d, f, indent=2)
+        except OSError as ex:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"Could not save the look:\n{ex}")
+            return
+        self.settings.setValue("look_dir", base)
+        self.statusBar().showMessage(f"Look saved: {os.path.basename(p)}", 6000)
+
+    def apply_look_dialog(self):
+        if self.seq is None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Open a sequence, video or image first, "
+                                              "then apply the look to it.")
+            return
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Apply look", self.settings.value("look_dir", ""),
+                                                     f"EXR View look (*{self.LOOK_EXT});;All (*)")
+        if p:
+            self.apply_look_file(p)
+
+    def apply_look_file(self, p):
+        if self.seq is None:
+            QtWidgets.QMessageBox.information(self, APP_NAME, "Open a sequence, video or image first, "
+                                              "then apply the look to it.")
+            return
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception as ex:
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"Could not read the look:\n{ex}")
+            return
+        d.pop("a", None)                           # a look (or a session used as a look) never changes A
+        missing = []
+        self.settings.setValue("look_dir", os.path.dirname(os.path.abspath(p)))
+        notes = self._apply_state(d, self._state_finder(os.path.dirname(os.path.abspath(p)), missing), adapt="look")
+        self._report_carry(f"Look applied: {os.path.basename(p)}", notes, missing)
+
+    def _apply_state(self, d, find, adapt=None, notes=None):
+        """Apply a session / look state to the open sequence. adapt: None (session), "replace" or "look":
+        frame numbers, In / Out, markers and guides are fitted to the new files; notes collect what changed."""
+        notes = [] if notes is None else notes
+        shift = 0
+        if adapt:
+            self._clear_freeze()
+            # numbered differently (old 1–40, new 101–130, no overlap): move frame-based things along
+            of, fr = d.get("frames"), self.seq.frames
+            if of and len(fr) > 1 and (of[1] < fr[0] or of[0] > fr[-1]):
+                shift = fr[0] - int(of[0])
+                notes.append(f"frame numbers moved by {shift:+d} (frames {of[0]}–{of[1]} → {fr[0]}–{fr[-1]})")
+                d = json.loads(json.dumps(d))
+                vw0 = d.get("view") or {}
+                if vw0.get("in_out"):
+                    vw0["in_out"] = [int(x) + shift for x in vw0["in_out"]]
+                for mk in d.get("markers") or []:
+                    mk["frame"] = int(mk["frame"]) + shift
+                if (d.get("freeze") or {}).get("a") is not None:
+                    d["freeze"]["a"] = int(d["freeze"]["a"]) + shift
+                if d.get("frame") is not None:
+                    d["frame"] = int(d["frame"]) + shift
+                if isinstance(d.get("sound"), dict) and "frame0" in d["sound"]:
+                    d["sound"]["frame0"] = int(d["sound"]["frame0"]) + shift
+        vw = d.get("view", {})
+        if "loop" in vw:
+            self.cb_loop.setCurrentIndex(int(vw["loop"]))
+        io = vw.get("in_out")
+        if adapt:
+            self.in_idx = self.out_idx = None
+            self._apply_range()
+        if io and self.seq is not None and len(io) == 2:
+            fr = self.seq.frames
+            if len(fr) < 2:
+                notes.append("In / Out left out (a single image)")
+            elif int(io[1]) < fr[0] or int(io[0]) > fr[-1]:
+                notes.append(f"In / Out {io[0]}–{io[1]} left out (outside frames {fr[0]}–{fr[-1]})")
+            else:
+                self.in_idx = min(len(fr) - 1, bisect.bisect_left(fr, int(io[0])))
+                self.out_idx = min(len(fr) - 1, max(0, bisect.bisect_right(fr, int(io[1])) - 1))
+                if fr[self.in_idx] != int(io[0]) or fr[self.out_idx] != int(io[1]):
+                    notes.append(f"In / Out moved to {fr[self.in_idx]}–{fr[self.out_idx]}")
+                self._apply_range()
+        if "proxy" in vw:
+            self.cb_proxy.setCurrentIndex(int(vw["proxy"]))
+        if "eye" in vw:
+            self.cb_eye.setCurrentIndex(int(vw["eye"]))
+        lname = (d.get("a") or {}).get("layer", d.get("layer"))
+        if lname and self.cb_layer.isEnabled():
+            i = self.cb_layer.findText(lname)
+            if i < 0:
+                i = next((k for k in range(self.cb_layer.count()) if self.cb_layer.itemText(k).startswith(lname)), -1)
+            if i >= 0:
+                self.cb_layer.setCurrentIndex(i)
+        if "look" in d:
+            self._look_apply(d["look"])
+            self._look_base = None                # a session's look counts as chosen: remember it
+            self._look_save()
+            self._look_base = self._look_capture()
+        if "chan" in vw:
+            self.set_channel(int(vw["chan"]))
+            for act in self.chan_group.actions():
+                act.setChecked(act.data() == int(vw["chan"]))
+        if "checker" in vw:
+            self.act_checker.setChecked(bool(vw["checker"]))
+        if "pano" in vw:
+            self.act_pano.setChecked(bool(vw["pano"]))
+        snd = find(d.get("sound")) if d.get("sound") else None
+        if snd:
+            m = self._audio_map()
+            m[self._audio_key()] = {"path": snd, "frame0": int(d["sound"].get("frame0", self.seq.frames[0]))}
+            self.settings.setValue("audio_map", json.dumps(m))
+            self._setup_audio(self.seq)
+        if "sound_on" in d and bool(d["sound_on"]) != self.sound_on:
+            self.toggle_sound()
+        b = find(d.get("b")) if d.get("b") else None
+        if b and adapt == "replace" and self.seq_b is not None:
+            b = None                              # Replace A keeps the open B as it is
+        if b:
+            c = d.get("compare", {})
+            self.settings.setValue("b_colour", c.get("b_colour", "same"))
+            self.open_b(b, still=bool(d["b"].get("still")))
+            v = self.viewer
+            v.wipe, v.wipe_y = float(c.get("wipe", 0.5)), float(c.get("wipe_y", 0.5))
+            v.wipe_ang = float(c.get("wipe_ang", 0.0))
+            v.side_swap = bool(c.get("side_swap", False))
+            v.diff_gain = c.get("diff_gain", 1)
+            v.show_labels = bool(c.get("labels", True))
+            self.set_compare(c.get("mode", "wipe"), bool(c.get("show_b", False)))
+            self._apply_b_colour()
+        fr = (d.get("a") or {}).get("frame", d.get("frame") if adapt == "replace" else None)
+        if fr in self.seq.frames:
+            self.goto(self.seq.frames.index(fr))
+        fz = d.get("freeze") or {}
+        if adapt and fz.get("a") is not None and fz["a"] not in self.seq.frames:
+            notes.append(f"freeze at frame {fz['a']} left out (no such frame)")
+        self._restore_freeze(fz)
+        if isinstance(d.get("markers"), list):
+            mk = [dict(frame=int(m["frame"]), name=str(m.get("name", "")),
+                       colour=str(m.get("colour", "#ff9f40"))) for m in d["markers"] if "frame" in m]
+            if adapt:
+                fr = self.seq.frames
+                keep = [m for m in mk if len(fr) > 1 and fr[0] <= m["frame"] <= fr[-1]]
+                if len(keep) < len(mk):
+                    notes.append(f"{len(mk) - len(keep)} marker(s) left out (outside the frames)")
+                mk = keep
+            self.markers = mk
+            self._markers_save()
+        if isinstance(d.get("marker_show"), dict):
+            self.timeline.marker_show.update(d["marker_show"])
+            self.timeline.update()
+        if isinstance(d.get("overlays"), dict):
+            self.overlays.s.update(d["overlays"])
+        if isinstance(d.get("guides"), list):
+            gl = [(g[0], float(g[1])) for g in d["guides"] if len(g) == 2 and g[0] in ("v", "h")]
+            old, new = d.get("size") or [0, 0], self._source_size(self.seq)
+            if adapt and gl and old[0] and old[1] and new[0] and new[1] and tuple(old) != tuple(new):
+                sx, sy = new[0] / old[0], new[1] / old[1]
+                gl = [(o, round(v * (sx if o == "v" else sy), 1)) for o, v in gl]
+                notes.append(f"guides scaled from {old[0]}×{old[1]} to {new[0]}×{new[1]}")
+            self.overlays.guides = gl
+        if "overlays" in d or "guides" in d:
+            self.overlays.save()
+            self.overlays_changed()
+        return notes
+
+    # ---------- sound ----------
+    def _audio_key(self, seq=None):
+        seq = seq or self.seq
+        return self._recent_key(seq.paths[0]) if seq else ""
+
+    def _audio_map(self):
+        import json
+        try:
+            return json.loads(self.settings.value("audio_map", "{}") or "{}")
+        except Exception:
+            return {}
+
+    def _setup_audio(self, seq):
+        """After opening: the video's own sound, or the file attached to this sequence."""
+        self.audio.stop()
+        self.track = None
+        att = self._audio_map().get(self._audio_key(seq))
+        if att and os.path.exists(att.get("path", "")):
+            self.track = audio.Track(att["path"], int(att.get("frame0", seq.frames[0])))
+        elif seq.video is not None:
+            self.track = audio.Track(seq.paths[0], 0, from_video=True)
+        if self.track is not None:
+            audio.load_async(self.track, self.bridge.audioReady.emit)
+        self._update_sound_button()
+
+    def _on_audio_ready(self, track):
+        if track is not self.track:
+            return
+        if track.error:
+            self.statusBar().showMessage(f"Sound: {track.error}", 6000)
+        if track.pcm is None and track.from_video:
+            self.track = None                  # a video without sound
+        self._update_sound_button()
+
+    def _sound_usable(self):
+        t = self.track
+        if not (self.sound_on and t is not None and t.ready and t.pcm is not None and self.audio.available):
+            return False
+        if t.from_video and self.seq is not None and self.seq.video is not None and self.seq.video.fps > 0:
+            # the sound has its own speed: at another frame rate the picture could not follow it
+            return abs(self.sp_fps.value() - self.seq.video.fps) < 0.02 * self.seq.video.fps
+        return True
+
+    def _update_sound_button(self):
+        if not hasattr(self, "btn_sound"):
+            return
+        t = self.track
+        b = self.btn_sound
+        if t is None:
+            b.setText("♪")
+            b.setStyleSheet("color:#666;")
+            b.setToolTip("Sound: none. Click to attach a sound file (WAV, MP3 …) to this sequence.")
+        elif not t.ready:
+            b.setText("♪ …")
+            b.setStyleSheet("")
+            b.setToolTip(f"Sound: reading {t.name} …")
+        elif not t.from_video:
+            # an attached sound is remembered for the sequence: always show that it is there
+            nm = t.name if len(t.name) <= 28 else t.name[:25] + "…"
+            b.setText(("♪ off · " if not self.sound_on else "♪ ") + nm)
+            b.setStyleSheet("QToolButton { color:#ffd66b; background:#4a3d18; border:1px solid #8a6d22;"
+                            " border-radius:3px; padding:1px 6px; }" if self.sound_on else
+                            "QToolButton { color:#bba060; background:#3a3220; border:1px solid #6a5522;"
+                            " border-radius:3px; padding:1px 6px; }")
+            over = "\nIt replaces the video's own sound." if (self.seq is not None and self.seq.video is not None) else ""
+            b.setToolTip(f"Attached sound: {t.path}\nStarts at frame {t.frame0}"
+                         + (f"   ({t.seconds:.1f} s)" if t.ready and t.pcm is not None else "")
+                         + over + "\nRemembered for this sequence – ♪ → Remove attached sound to take it off."
+                         + ("\nSound is off (M)." if not self.sound_on else "  ·  M mutes"))
+        elif not self.sound_on:
+            b.setText("♪ off")
+            b.setStyleSheet("color:#888;")
+            b.setToolTip(f"Sound off (M): {t.name}")
+        else:
+            b.setText("♪")
+            b.setStyleSheet("color:#ffd66b;")
+            tip = f"Sound: {t.name}  ({t.seconds / 60:.0f}:{t.seconds % 60:04.1f})  –  M mutes"
+            if t.from_video and not self._sound_usable() and self.audio.available:
+                tip += "\nSilent at this frame rate – set FPS to the video's own rate to hear it."
+            if not self.audio.available:
+                tip += "\nNo sound device was found."
+            b.setToolTip(tip)
+
+    def _fill_sound_menu(self):
+        m = self.sound_menu
+        m.clear()
+        t = self.track
+        a = m.addAction("Sound on\tM")
+        a.setCheckable(True)
+        a.setChecked(self.sound_on)
+        a.setEnabled(t is not None)
+        a.triggered.connect(self.toggle_sound)
+        wa = QtWidgets.QWidgetAction(m)
+        box = QtWidgets.QWidget()
+        hl = QtWidgets.QHBoxLayout(box)
+        hl.setContentsMargins(24, 2, 12, 2)
+        hl.addWidget(QtWidgets.QLabel("Volume"))
+        sl = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        sl.setRange(0, 100)
+        sl.setValue(int(round(self.audio.volume * 100)))
+        sl.setMinimumWidth(140)
+        sl.valueChanged.connect(lambda v: (self.audio.set_volume(v / 100.0), self.settings.setValue("volume", v / 100.0)))
+        hl.addWidget(sl)
+        wa.setDefaultWidget(box)
+        m.addAction(wa)
+        m.addSeparator()
+        if t is not None:
+            info = m.addAction(("From the video: " if t.from_video else "Attached: ") + t.name
+                               + ("" if not t.ready else f"   ({t.seconds:.1f} s)" if t.pcm is not None else "   (no sound)"))
+            info.setEnabled(False)
+        a = m.addAction("Attach sound file…")
+        a.setToolTip("Play a WAV, MP3, AAC, FLAC … file with this sequence (also used for MP4 export)")
+        a.setEnabled(self.seq is not None)
+        a.triggered.connect(self.attach_sound)
+        a = m.addAction("Sound starts at frame…")
+        a.setEnabled(t is not None and not t.from_video)
+        a.triggered.connect(self.set_sound_offset)
+        a = m.addAction("Remove attached sound")
+        a.setEnabled(t is not None and not t.from_video)
+        a.triggered.connect(self.remove_sound)
+        if not self.audio.available:
+            m.addSeparator()
+            x = m.addAction("(no sound device found)")
+            x.setEnabled(False)
+
+    def toggle_sound(self):
+        self.sound_on = not self.sound_on
+        self.settings.setValue("sound_on", self.sound_on)
+        if not self.sound_on:
+            self.audio.stop()
+        self._update_sound_button()
+
+    def attach_sound(self):
+        if not self.seq:
+            return
+        pats = " ".join("*" + x for x in sorted(audio.AUDIO_EXTS | core.VIDEO_EXTS))
+        start = os.path.dirname(self.seq.paths[0])
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Sound for this sequence", start,
+                                                     f"Sound or video ({pats});;All (*)")
+        if not p:
+            return
+        m = self._audio_map()
+        frame0 = self.seq.frames[0] if self.seq.video is None else 0
+        m[self._audio_key()] = {"path": p, "frame0": frame0}
+        import json
+        self.settings.setValue("audio_map", json.dumps(m))
+        self._setup_audio(self.seq)
+        self.statusBar().showMessage(f"Sound attached: {os.path.basename(p)} – it starts at frame {frame0} "
+                                     "(♪ → Sound starts at frame… to move it)", 7000)
+
+    def set_sound_offset(self):
+        t = self.track
+        if t is None or t.from_video:
+            return
+        v, ok = QtWidgets.QInputDialog.getInt(self, "Sound start",
+                                              "The sound starts at frame:", t.frame0, -10 ** 7, 10 ** 7)
+        if ok:
+            m = self._audio_map()
+            m[self._audio_key()] = {"path": t.path, "frame0": v}
+            import json
+            self.settings.setValue("audio_map", json.dumps(m))
+            t.frame0 = v
+            self.audio.stop()
+            self._update_sound_button()
+
+    def remove_sound(self):
+        m = self._audio_map()
+        m.pop(self._audio_key(), None)
+        import json
+        self.settings.setValue("audio_map", json.dumps(m))
+        self._setup_audio(self.seq)
+
+    def _audio_time(self, i):
+        return (self.seq.frames[i] - self.track.frame0) / max(0.001, self.sp_fps.value())
+
+    def _audio_tick(self):
+        """Forward playback with sound: the picture follows the sound clock. False = normal stepping."""
+        if self.playing != 1 or self._audio_done or not self._sound_usable():
+            if self.audio.playing() and self.playing != 1:
+                self.audio.stop()
+            return False
+        seq, n, fps = self.seq, len(self.seq), self.sp_fps.value()
+        lo, hi = self.play_range_full()
+        if not (lo <= self.cur <= hi):
+            return False                       # outside In / Out: on_tick steps back into the range
+        looping = self.cb_loop.currentIndex() == 0 and hi > lo
+        if not self.audio.playing():
+            t = self._audio_time(self.cur)
+            # Loop: the sound goes round with the sequence (or In / Out) without stopping the device
+            loop = (self._audio_time(lo), self._audio_time(hi) + 1.0 / fps) if looping else None
+            if (t >= self.track.seconds and not loop) or not self.audio.play(self.track, t, loop):
+                self._audio_done = True        # past the end of the sound: carry on without it
+                return False
+            return True
+        pos = self.audio.position()
+        if pos is None:
+            return False
+        if pos >= self.track.seconds and not looping:
+            self.audio.stop()
+            self._audio_done = True
+            return False
+        import bisect
+        fnum = self.track.frame0 + pos * fps + 1e-6
+        if not looping and fnum >= seq.frames[hi] + 1:
+            # the last frame has had its time: the sequence ends here, not the sound
+            self.audio.stop()
+            self._audio_done = True            # silent until the sequence starts again (loop)
+            if self.cur < hi and self.cache.get(hi) is not None:
+                self.cur = hi
+                self.cache.set_playhead(self.cur, 1)
+                self._sync_b(1)
+                self.show_current()
+            return False
+        target = max(0, bisect.bisect_right(seq.frames, fnum) - 1)
+        if target == self.cur or (target < self.cur and not looping):
+            return True                        # not yet time for the next frame
+        if not looping and target >= hi and self.cur >= hi:
+            self.audio.stop()                  # end of the range: ping-pong / once as usual
+            return False
+        target = max(lo, min(target, hi))
+
+        def ready(i):
+            if self.freeze_a is None and self.cache.get(i) is None:
+                return False
+            nb = self.b_idx(i) if self.seq_b is not None and self.freeze_b is None else -1
+            return not (nb >= 0 and self.cache_b.get(nb) is None and nb not in (self.health_b or {}).get("empty", ()))
+        if not ready(target):
+            # the frame the sound wants is not loaded yet: show the newest loaded one before it and
+            # keep the sound going (frames are skipped, as in a video player); wait only if none is loaded
+            for i in range(target - 1, self.cur, -1):
+                if ready(i):
+                    target = i
+                    break
+        fd = self.cache.get(target) if self.freeze_a is None else True
+        nb = self.b_idx(target) if self.seq_b is not None else -1
+        b_wait = self.seq_b is not None and fd is not None and not ready(target)
+        if fd is None or b_wait:
+            self.audio.suspend()               # wait for the frame, then go on in sync
+            self.cache.set_playhead(target, 1)
+            if b_wait:
+                self.cache_b.set_playhead(nb, 1)
+            self.viewer.set_overlay(f"Buffering… {seq.frames[target]}")
+            return True
+        if self.audio.suspended():
+            self.audio.resume()
+        self.play_times.append(time.perf_counter())
+        self.cur = target
+        self.cache.set_playhead(target, 1)
+        self._sync_b(1)
+        self.show_current()
+        return True
+
+    def toggle_play(self, d):
+        if not self.seq:
+            return
+        if self.playing == d:
+            self.stop()
+            return
+        lo, hi = self.play_range_full()
+        if not (lo <= self.cur <= hi) or (self.play_range() and self.cb_loop.currentIndex() == 2 and
+                                          self.cur == (hi if d > 0 else lo)):
+            self.goto(lo if d > 0 else hi)     # start inside In / Out
+        self.playing = d
+        self._audio_done = False
+        self.cache.set_playhead(self.cur, d)
+        self.play_times.clear()
+        self.btn_play.setText("⏸" if d == 1 else "▶")
+        self.btn_rev.setText("⏸" if d == -1 else "◀")
+        self._update_timer()
+
+    def stop(self):
+        self.playing = 0
+        self.play_timer.stop()
+        self.audio.stop()
+        self.btn_play.setText("▶")
+        self.btn_rev.setText("◀")
+
+    def on_tick(self):
+        if not self.seq or not self.playing:
+            return
+        if self._audio_tick():
+            return
+        lo, hi = self.play_range_full()        # In / Out (the whole sequence when not set)
+        nxt = self.cur + self.playing
+        if not (lo <= self.cur <= hi):
+            nxt = lo if self.playing > 0 else hi   # scrubbed outside In / Out: back into the range
+        elif nxt < lo or nxt > hi:
+            mode = self.cb_loop.currentIndex()
+            self._audio_done = False           # a new pass: the sound starts again with it
+            if mode == 0:
+                nxt = lo if self.playing > 0 else hi
+            elif mode == 1 and hi > lo:
+                self.playing = -self.playing
+                self.btn_play.setText("⏸" if self.playing == 1 else "▶")
+                self.btn_rev.setText("⏸" if self.playing == -1 else "◀")
+                nxt = self.cur + self.playing
+            else:
+                self.stop()
+                return
+        fd = self.cache.get(nxt) if self.freeze_a is None else True     # a frozen side never waits
+        nb = self.b_idx(nxt) if self.seq_b is not None else -1
+        fdb_missing = nb >= 0 and self.freeze_b is None and self.cache_b.get(nb) is None
+        if fdb_missing and nb in (self.health_b or {}).get("empty", ()):
+            fdb_missing = False
+        if fd is None or fdb_missing:
+            # not loaded yet: wait (keeps every frame, like a flipbook); with A|B both must be ready
+            if fdb_missing:
+                self.cache_b.set_playhead(self.b_idx(nxt), self.playing)
+            self.viewer.set_overlay(f"Buffering… {self.seq.frames[nxt]}" + (" (B)" if fd is not None else ""))
+            return
+        self.play_times.append(time.perf_counter())
+        self.cur = nxt
+        self.cache.set_playhead(nxt, self.playing)
+        self._sync_b(self.playing)
+        self.show_current()
+
+    # ---------- settings ----------
+    def on_proxy(self, i):
+        p = [1, 2, 4, 8][i]
+        self._clear_freeze()
+        self.settings.setValue("proxy", p)
+        self.cache.set_proxy(p)
+        if self.cache_b is not None:
+            self.cache_b.set_proxy(p)
+            self.shown_b = -1
+        self.shown_index = -1
+        if self.seq:
+            self.goto(self.cur)
+
+    def on_ram(self, v):
+        self.settings.setValue("ram_gb", v)
+        self._split_ram()
+
+    def on_workers(self, v):
+        self.settings.setValue("workers", v)
+        self.cache.set_workers(v)
+
+    # ---------- status ----------
+    def update_timeline(self):
+        if not self.seq:
+            return
+        cached, loading = self.cache.cached_indices()
+        h = self.health
+        self.timeline.bad = h["errors"] | set(h["empty"])
+        if self.seq_b is not None:
+            self.timeline.bad = self.timeline.bad | self._b_bad_indices()
+        self.timeline.small = set(h["small"]) - self.timeline.bad
+        self.timeline.gaps = h["gap_idx"]
+        self.timeline.set_state(len(self.seq), self.cur, self.seq.frames, cached, loading)
+
+    def refresh_ui(self):
+        m = self.viewer.model
+        if m is not None:
+            txt = (f"{m.format}   {len(m.meshes)} meshes   {m.n_vertices:,} vertices   "
+                   f"{m.n_triangles:,} triangles   {m.n_textures} textures").replace(",", " ")
+            self.status_info.setText(txt)
+            self.status_info.setToolTip(txt)
+            # a white model is often just switched-off textures: say so
+            self.status_px.setText("<span style='color:#e6aa3c'>Textures are off – press T to show them</span>"
+                                   if (m.n_textures and not self.act_tex3d.isChecked()) else
+                                   "<span style='color:#e6aa3c'>Temporary picture – not one of the model's maps</span>"
+                                   if self.viewer.r3d.showing_picture() else "")
+            return
+        self.update_timeline()
+        used, budget, count, load_ms = self.cache.stats()
+        # (priority, text): lower priority parts are dropped first when the window is narrow
+        parts = [(0, f"Cache: {used / 1024 ** 3:.1f} / {budget / 1024 ** 3:.0f} GB ({count} frames)")]
+        if load_ms:
+            parts.append((2, f"Read: {load_ms:.0f} ms/frame"))
+        if self.playing and len(self.play_times) > 2:
+            dt = self.play_times[-1] - self.play_times[0]
+            if dt > 0:
+                parts.append((1, f"Playing: {(len(self.play_times) - 1) / dt:.1f} fps"))
+        fd = self.viewer.frame
+        if fd:
+            parts.append((1, f"{fd.full_width}×{fd.full_height}"))
+            if fd.width != fd.full_width:
+                parts.append((4, f"(proxy {fd.width}×{fd.height})"))
+            if len(self.layers) > 1 and self.cache.layer is not None:
+                parts.append((3, f"[{self.cache.layer.name}]"))
+            if fd.compression:
+                parts.append((5, fd.compression))
+        full = "   ".join(t for _, t in parts)
+        fm = self.status_info.fontMetrics()
+        # the info label may use the whole line when there is no pixel readout
+        avail = self.status_box.width() - 40
+        if self.status_px.text():
+            avail = self.status_info.width() - 8
+        avail = max(60, avail)
+        shown = list(parts)
+        while len(shown) > 1 and fm.horizontalAdvance("   ".join(t for _, t in shown)) > avail:
+            worst = max(range(len(shown)), key=lambda k: shown[k][0])
+            shown.pop(worst)
+        txt = "   ".join(t for _, t in shown)
+        if fm.horizontalAdvance(txt) > avail:
+            txt = fm.elidedText(txt, QtCore.Qt.ElideRight, avail)
+        self.status_info.setText(txt)
+        self.status_info.setToolTip(full)
+
+    def on_hover(self, ix, iy):
+        from_b = self.viewer.hover_b and self.viewer.frame_b is not None
+        fd = self.viewer.frame_b if from_b else self.viewer.frame
+        if ix < 0 or not fd or fd.pixels is None:
+            self.status_px.setText("")
+            return
+        sx = fd.width / fd.full_width
+        sy = fd.height / fd.full_height
+        px = min(fd.width - 1, int(ix * sx))
+        py = min(fd.height - 1, int(iy * sy))
+        v = fd.pixels[py, px].astype(np.float32)
+        names = fd.channel_names or ["R", "G", "B", "A"][: fd.nch]
+        names = [n.split('.')[-1] for n in names]
+        if self.packing:
+            names = [(self.packing["slots"]["RGBA".index(n)] or n) if n in ("R", "G", "B", "A") else n for n in names]
+        vals = "  ".join(f"{n}: {x:.4f}" for n, x in zip(names, v))
+        self.status_px.setText(("B  " if from_b else ("A  " if self.seq_b is not None else ""))
+                               + f"x {int(ix)}  y {int(iy)}    {vals}")
+
+    # ---------- window ----------
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        urls = e.mimeData().urls()
+        if urls:
+            self._on_drop(urls[0].toLocalFile())
+
+    def _on_drop(self, path):
+        mods = QtWidgets.QApplication.keyboardModifiers()
+        if mods & QtCore.Qt.ControlModifier and self.seq is not None:
+            self.open_b(path)
+        elif mods & QtCore.Qt.AltModifier and self.seq is not None and not path.lower().endswith(
+                (self.SESSION_EXT, self.LOOK_EXT)) and not model3d.is_model(path):
+            self.replace_a(path)                   # Alt + drop: replace A, keep the look
+        else:
+            self.open_path(path)
+
+    def closeEvent(self, e):
+        if self.seq is not None:
+            self._look_save()
+        s = self.settings
+        s.setValue("geometry", self.saveGeometry())
+        s.setValue("mode", self.cb_mode.currentIndex())
+        s.setValue("eye", self.cb_eye.currentIndex())
+        if self.ocio.available:
+            s.setValue("ocio_in", self.cb_in.currentText())
+            s.setValue("ocio_disp", self.cb_disp.currentText())
+            s.setValue("ocio_view", self.cb_view.currentText())
+        self.stop()
+        self.cache.shutdown()
+        if self.cache_b is not None:
+            self.cache_b.shutdown()
+        super().closeEvent(e)
+
+
+def dark_palette(app):
+    app.setStyle("Fusion")
+    p = QtGui.QPalette()
+    c = QtGui.QColor
+    p.setColor(QtGui.QPalette.Window, c(45, 45, 48))
+    p.setColor(QtGui.QPalette.WindowText, c(220, 220, 220))
+    p.setColor(QtGui.QPalette.Base, c(30, 30, 32))
+    p.setColor(QtGui.QPalette.AlternateBase, c(45, 45, 48))
+    p.setColor(QtGui.QPalette.ToolTipBase, c(30, 30, 32))
+    p.setColor(QtGui.QPalette.ToolTipText, c(230, 230, 230))
+    p.setColor(QtGui.QPalette.Text, c(220, 220, 220))
+    p.setColor(QtGui.QPalette.Button, c(55, 55, 58))
+    p.setColor(QtGui.QPalette.ButtonText, c(220, 220, 220))
+    p.setColor(QtGui.QPalette.Highlight, c(60, 120, 200))
+    p.setColor(QtGui.QPalette.HighlightedText, c(255, 255, 255))
+    p.setColor(QtGui.QPalette.Disabled, QtGui.QPalette.Text, c(120, 120, 120))
+    p.setColor(QtGui.QPalette.Disabled, QtGui.QPalette.ButtonText, c(120, 120, 120))
+    app.setPalette(p)
+
+
+def _pkg_version(name):
+    try:
+        from importlib.metadata import version
+        return version(name)
+    except Exception:
+        return "not installed"
+
+
+def _install_error_handler():
+    log = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exrview_error.log")
+
+    def hook(etype, value, tb):
+        import traceback
+        text = "".join(traceback.format_exception(etype, value, tb))
+        try:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S\n") + text + "\n")
+        except Exception:
+            pass
+        sys.__excepthook__(etype, value, tb)
+        if QtWidgets.QApplication.instance():
+            QtWidgets.QMessageBox.critical(None, APP_NAME, f"Error (written to {log}):\n\n{value}")
+
+    sys.excepthook = hook
+
+
+def _disable_windows_power_throttling():
+    """Ask Windows not to slow this process down when its window is in the background
+    (Power Throttling / EcoQoS), so frames keep loading at full speed in another app."""
+    if sys.platform != "win32":
+        return
+    try:
+        class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+            _fields_ = [("Version", ctypes.c_ulong), ("ControlMask", ctypes.c_ulong),
+                        ("StateMask", ctypes.c_ulong)]
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION = 0x4
+        ProcessPowerThrottling = 4
+        mask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+        st = PROCESS_POWER_THROTTLING_STATE(PROCESS_POWER_THROTTLING_CURRENT_VERSION, mask, 0)
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.SetProcessInformation(ctypes.c_void_p(k32.GetCurrentProcess()), ProcessPowerThrottling,
+                                  ctypes.byref(st), ctypes.sizeof(st))
+    except Exception:
+        pass   # older Windows: nothing to do
+
+
+def main():
+    _install_error_handler()
+    _disable_windows_power_throttling()
+    import OpenImageIO as oiio
+    oiio.attribute("threads", os.cpu_count() or 4)
+    fmt = QtGui.QSurfaceFormat()
+    fmt.setRenderableType(QtGui.QSurfaceFormat.OpenGL)
+    fmt.setProfile(QtGui.QSurfaceFormat.CompatibilityProfile)
+    fmt.setVersion(2, 1)
+    fmt.setSwapInterval(1)
+    fmt.setDepthBufferSize(24)
+    fmt.setSamples(4)
+    QtGui.QSurfaceFormat.setDefaultFormat(fmt)
+    QtCore.QCoreApplication.setAttribute(QtCore.Qt.AA_ShareOpenGLContexts)
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("EXRView.Viewer")
+        except Exception:
+            pass
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.ico")
+    if os.path.exists(ico):
+        app.setWindowIcon(QtGui.QIcon(ico))
+    dark_palette(app)
+    w = MainWindow()
+    w.show()
+    if len(sys.argv) > 1:
+        QtCore.QTimer.singleShot(0, lambda: w.open_path(sys.argv[1]))
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

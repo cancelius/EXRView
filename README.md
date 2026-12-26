@@ -1,0 +1,666 @@
+# EXR View
+
+A fast, free viewer for **render sequences, images and 3D models** on Windows. It was built
+for reviewing OpenEXR renders from Unreal Engine, V-Ray, Arnold, Blender and similar tools,
+including very large 360° / VR stereo frames, and has grown into a small everyday tool:
+
+- **Sequences and images:** EXR (with AOVs / layers), PNG, JPEG, TIFF, PSD, WebP and more;
+  OCIO and other view transforms; a 360° view; smooth playback from RAM.
+- **Checking renders:** missing, empty and broken frames are flagged clearly.
+- **Browsing:** all images of a folder, like Windows Photos.
+- **Export, print, PDF:** convert frames or whole sequences to other formats, print or save as PDF.
+- **Colour adjust (Grade):** temperature, tint, contrast, saturation, lift / gamma / gain – on screen, in exports, and as a LUT or CDL.
+- **A|B compare:** two renders side by side, with a wipe, as a difference, or flipping between them.
+- **Channel-packed maps:** view, extract and pack ORM / ARM / RMA / MRA / Unity Mask Map textures.
+- **Video and sound:** open MP4 / MOV and other videos, attach a sound to a sequence, export to MP4 or ProRes.
+- **Sessions:** each sequence remembers its look; a whole review can be saved as an `.exrv` file.
+- **Rename files:** rename or renumber a whole sequence, with a preview and Undo.
+- **3D models:** a quick look at OBJ, FBX, glTF / GLB and USD files.
+
+![EXR View with the sequence info popup (right-click)](docs/screenshots/view_02.jpg)
+
+The main goal is fast, smooth review:
+
+- **The window never freezes.** Frames load in the background on several threads.
+- **Frames load from where you are first.** Loading starts at the playhead and works
+  forward from there. When you jump somewhere else on the timeline, loading moves there
+  straight away.
+- **Smooth playback from RAM.** You set the size of the RAM cache (Settings), and frames are shown
+  on the GPU as 16-bit half-float images.
+
+![Playing and scrubbing an EXR sequence](docs/screenshots/EXRView2.gif)
+
+## Features
+
+- Opens a whole sequence from any one of its frames, or from a folder. Supported names
+  include `shot.0001.exr`, `shot_0001.exr` and `render_0001_beauty.exr`.
+- EXR (any compression), plus PNG, JPG, TIFF, TGA, DPX, HDR, BMP, WebP, PSD (merged image),
+  GIF, JPEG 2000, JPEG XL, DDS, PPM / PGM, Cineon and SGI.
+- **Folder browsing, like Windows Photos:** a single image that is not part of a numbered
+  sequence opens together with all images in its folder (arrow keys go to the next / previous
+  file). The **Folder** button next to the playback controls shows all images of the folder
+  even when you open a sequence frame.
+- **Video files** (MP4, MOV, MKV, AVI, WebM, MXF …) play and scrub like a sequence, at their
+  own frame rate and with their sound; image sequences can play with an attached sound file; export any frame range of a sequence **to MP4 (H.264 / H.265) or MOV (ProRes)**,
+  with 360° metadata if you like.
+- **Multilayer EXR / AOVs:** choose the layer from the **Layer** list, or press
+  PageUp / PageDown. Both kinds of multilayer EXR are supported: layers stored as
+  channel-name prefixes in one part (`Diffuse.R`, `Depth.Z`) and layers stored as
+  separate parts (multi-part EXR). RGB(A), XYZ (normals), single-channel (depth) and
+  2-channel (UV / motion vectors) layers are shown.
+- Timeline with cache status: green frames are in RAM, yellow frames are loading.
+- **Left-drag on the image scrubs** the sequence. Scrubbing is endless: the cursor wraps
+  around at the window edge.
+- Playback forward and backward, with **Loop / Ping-Pong / Once** modes and adjustable FPS.
+- Mouse-wheel zoom around the cursor, middle-drag (or Alt + left-drag) to pan, and
+  double-click to fit.
+- View transforms: **Linear (raw), sRGB, Rec.709, Gamma 2.2 and full OCIO**. OCIO uses
+  the built-in ACES studio config, or your own `.ocio` file, or the `OCIO` environment
+  variable. Display/view transforms are baked into a 3D LUT and applied on the GPU.
+- Exposure (in stops) and extra gamma.
+- Channel isolation: R, G, B, A and Luminance.
+- **Checker mode:** alpha is shown as real transparency over a checkerboard (assumes
+  premultiplied alpha).
+  The arrow on the **Checker** button sets how strong the checkerboard is (soft, medium,
+  strong, light), the square size, or a solid background colour instead.
+- **360 stereo:** show the full frame or only the top, bottom, left or right eye.
+- **360° view (P):** look around inside an equirectangular frame, as if standing in the
+  middle of the sphere. Check seams, zenith / nadir and the horizon without a VR headset.
+  Works while playing and scrubbing, with exposure, OCIO, proxy and stereo eye selection.
+  Also great for HDRI panoramas (.exr / .hdr) used to light a scene or as a rendered
+  panoramic background – look around them and use exposure to see the bright sun and
+  the dark parts.
+- **Proxy 1/2, 1/4 and 1/8:** keeps downscaled frames in RAM, so long 8K sequences fit
+  (1/8 of an 8K frame is about 1K – 64× less RAM).
+- **Simple 3D model viewer:** OBJ, FBX, GLB / glTF, USD / USDA / USDC / USDZ, STL, PLY, DAE
+  and 3DS. Shaded with base colour textures, wireframe, normals, X-Ray, ground grid and model
+  info (vertices, triangles, materials, size). Open a model the same way as an image.
+  Animation, skinning and full PBR materials are not shown: this is a quick look, not a renderer.
+- Pixel values under the cursor (true linear values).
+- **Export (Ctrl+E):** save the current frame, a frame range, the whole sequence or all
+  images of the folder as PNG, JPEG, TIFF, OpenEXR, TGA, DPX or BMP. Colours either as seen
+  on screen (view transform / OCIO, exposure, gamma, channel) or as raw values; optional
+  alpha, 1/2, 1/4 or 1/8 size (optionally marked in the name: `shot_half.0001.png` or
+  `shot_1024x1024.0001.png`), one stereo eye. For multilayer EXRs export the current layer
+  or every layer into its own file (e.g. `shot.1001_Depth.exr`). Runs in the background
+  with a progress window, and never overwrites the source images. A **Will be written as**
+  box at the bottom lists exactly what you get: file names, folder, format and bit depth,
+  channels (RGB / RGBA and the kind of alpha), pixel size, compression and colour handling –
+  for videos also codec, encoder (GPU / CPU), length, quality, 360° metadata and sound.
+- **Print and PDF (Ctrl+P):** print the current frame (as seen on screen) or the 3D view on an
+  A4 page, or save it as a PDF. The page orientation follows the image; file name, frame and
+  date are printed below it.
+- **Missing and broken frames are flagged:** when a sequence opens, a red / orange bar at the
+  bottom lists missing frame numbers, empty (0-byte) files, files much smaller than the rest
+  (e.g. a render that stopped while writing) and frames that cannot be read. They are also
+  marked on the timeline. Click the bar for the full list (Copy list) or **Check all frames**
+  to read every file in the background and find frames that are cut off.
+- **Right-click for sequence info:** format, resolution, bit depth, channels (with or
+  without alpha), compression, number of frames and missing frames, duration, size on
+  disk and metadata. Buttons copy the info or the file path, or show the file in Explorer.
+- **Overlays (Ctrl+'):** centre cross, grid (rows × columns), rule of thirds, golden ratio,
+  diagonals, safe areas (action / title %), aspect-ratio masks (2.39, 1.85, 16:9, 9:16 …).
+  **Rulers** (Ctrl+R) in image pixels and **guides** dragged out of them, with exact positions.
+  See [Overlays, rulers and guides](#overlays-rulers-and-guides).
+- **In / Out (I / O):** play only a part of a long sequence, e.g. frames 25–63; the rest stays
+  loaded and can be reached on the timeline. Loop, Ping-Pong, Once, scrubbing on the image,
+  sound and Export follow the range;
+  Right-click **In** or **Out** clears just that one; **Alt+X** or **✕** plays the whole sequence again.
+- **Timeline markers:** right-click the timeline (or Ctrl+M) to put a marker on a frame, with a
+  name and colour; frame numbers, colours and names can each be shown or hidden. Alt+← / → jump
+  between markers; double-click a marker to edit it. Saved in session files; a newly opened
+  sequence starts without markers.
+- **Freeze (Shift+F):** the picture stays on the current frame while the timeline, playback
+  and sound go on – also for videos. In A|B compare, **Freeze A** / **Freeze B** hold one side
+  while the other keeps playing; a blue note in the corner shows what is frozen.
+- **Rename files (F2):** rename all frames of a sequence or one file – new name, find / replace,
+  text before / after, separator, case, and frame numbers (keep, shift to e.g. 1001, or renumber
+  with a step; number of digits). Preview of every new name, clash check, renamed copies to
+  another folder, Undo; the attached sound, remembered look, Open Recent and session files follow.
+  See [Renaming files](#renaming-files).
+- Open Recent menu, drag & drop, and command-line / "Open with" support.
+
+## Requirements
+
+- Windows 10 or 11, 64-bit
+- Python 3.10 – 3.14, **3.14 recommended** ([python.org](https://www.python.org/downloads/)).
+  Python 3.15 also works, but without the OCIO view and the 3D model viewer, because
+  OpenColorIO, assimp-py and usd-core do not yet have Python 3.15 versions. `install.bat` picks the best installed Python automatically.
+- A GPU with OpenGL 3.0 or newer (any modern NVIDIA, AMD or Intel GPU)
+
+## Installation
+
+1. **Install Python** if you don't have it. Download **Python 3.14** for Windows (64-bit)
+   from [python.org](https://www.python.org/downloads/) (look for 3.14 in the list of
+   releases; the newest 3.15 works too, but without OCIO). In the **first** installer screen,
+   tick **"Add python.exe to PATH"**, then click "Install Now".
+2. **Download EXR View.** Use the ZIP from the
+   [Releases](../../releases) page, or *Code → Download ZIP*. Unzip it to a permanent
+   folder, for example `D:\Tools\EXRView`.
+3. **Double-click `install.bat`.** It:
+   - creates a private Python environment (`venv`) inside the folder,
+   - downloads the libraries (about 250 MB),
+   - creates an **"EXR View"** shortcut on the desktop,
+   - registers EXR View with Windows for `.exr` files (current user only, no admin
+     rights needed).
+
+   If Windows shows *"Windows protected your PC"*, click **More info → Run anyway**.
+   This message appears because the small launcher `EXRView.exe` is not code-signed.
+   Its source code is in `launcher/`.
+4. **Optional: open .exr files with a double-click.** Right-click any `.exr` file and
+   choose **Open with → Choose another app → EXR View → Always**.
+
+If you move the folder later, run `install.bat` again.
+
+## Usage
+
+- Start EXR View from the desktop shortcut or `EXRView.exe`.
+- Drag an EXR file or folder into the window or onto the shortcut, or press **Ctrl+O**.
+- Opening any frame finds the whole sequence automatically. The last number in the
+  file name is used as the frame number.
+
+### Controls
+
+| Input | Action |
+|---|---|
+| Left-drag on image | Scrub through frames |
+| Middle-drag / Alt + left-drag | Pan |
+| Mouse wheel | Zoom around the cursor |
+| Double-click / F | Fit to window |
+| 1 / 2 | 100% / 200% |
+| Space | Play / pause |
+| Shift + Space | Play backwards |
+| ← / → or , / . | Previous / next frame |
+| Home / End | First / last frame – to In / Out when set (press again for the first / last frame) |
+| + / − / 0 | Exposure +0.5 / −0.5 / reset |
+| R G B A L | Show one channel (press again, or C, to go back to RGB) |
+| T | Checker (alpha as transparency) |
+| PageUp / PageDown | Previous / next layer (AOV) |
+| P | 360° view on / off |
+| Q | A\|B compare: flip between A and B |
+| Shift+Q | A\|B compare: next mode (wipe → side by side → difference) |
+| Ctrl+Shift+O | Open B (second sequence to compare) |
+| Shift+N | A\|B compare: show / hide the A and B names |
+| Ctrl+G | Colour adjust (Grade) on / off |
+| M | Sound on / off |
+| Ctrl+S | Save session (.exrv) |
+| Right-click on image | Sequence info |
+| F1 | About (version) |
+| Ctrl + O | Open |
+| Ctrl + E | Export images |
+| F2 | Rename files (sequence or current file) |
+| Shift + F | Freeze the picture (A) on the current frame |
+| I / O | Set In / Out – play only part of the sequence |
+| Ctrl + Alt + O | Replace A – other files, same look |
+| Ctrl + M | Add / edit a marker at the current frame |
+| Alt + ← / Alt + → | Previous / next marker |
+| Ctrl + ' | Overlays on / off |
+| Ctrl + R | Rulers |
+| Ctrl + ; | Show / hide guides |
+| Shift + I / Shift + O | Go to In / Out |
+| Alt + X | Clear In / Out |
+| Ctrl + Shift + F | Freeze B (in A/B compare) |
+| Ctrl + P | Print (the PDF… button saves a PDF) |
+
+### 360° view
+
+Turn it on with the **360°** button or **P**. Left-drag still scrubs frames, as in the normal
+view.
+
+| Input | Action |
+|---|---|
+| Middle-drag / Alt + left-drag | Look around |
+| Mouse wheel | Field of view (FOV) |
+| Double-click / F | Reset the view (straight ahead, FOV 90°) |
+| 1 | FOV where one image pixel = one screen pixel in the middle of the view |
+
+For top/bottom or side-by-side stereo renders, choose one eye in **Stereo** first.
+
+![Looking around a 360° equirectangular render](docs/screenshots/EXRView5.gif)
+
+### 3D models
+
+Open or drag in a model file. The timeline and image tools are hidden while a model is shown;
+opening an image sequence switches back.
+
+![Quick look at a 3D model](docs/screenshots/EXRView7.gif)
+
+| Input | Action |
+|---|---|
+| Left-drag | Orbit |
+| Middle-drag / Alt + left-drag / Shift + left-drag | Pan |
+| Mouse wheel | Zoom |
+| Double-click / F | Frame the model |
+| Q / W / E / R | Select / Move / Rotate / Scale (gizmo in the view) |
+| D | Display mode: Shaded, Shaded + Wire, Wireframe, Normals, X-Ray (see-through faces with the model's edges), Bounding box, Shaded + Bounding box (with the size along X / Y / Z in the units in use) |
+| T / G | Textures / ground grid on or off |
+| Texture list (next to Textures) | Show the model with another of its maps: Base colour, Normal, Roughness / Metallic, Occlusion, Emissive ... The glTF Roughness / Metallic map can also be shown one channel at a time: Roughness (G), Metallic (B) |
+| X | Coloured X / Y / Z axes at the model's origin on or off (the small axes in the bottom-left corner are always shown) |
+| U | Z-up: stand up models that use Z as up (e.g. from 3ds Max) |
+| Click / Ctrl + click | Select an object / add or remove one (click an empty place to clear) |
+| Ctrl + Z | Undo a pivot or move change |
+| Ctrl + B | Drop to origin: pivot to the bottom, move to 0, 0, 0, reset transforms (selected objects, or the whole model) |
+| Ctrl + Shift + E | Export the model (FBX, OBJ, GLB / glTF, USD / USDZ) |
+| H / Shift + H / Alt + H | Hide the selected objects / hide all but the selected / show all objects |
+| Right-click | Model info and warnings (e.g. textures that were not found) |
+| Ctrl + E | Save view: PNG / JPEG up to 4× the window size, optionally with a transparent background, with or without grid and axes |
+| Ctrl + P | Print the 3D view (PDF… button: save as PDF) |
+
+FBX and OBJ files that also contain lines or splines (e.g. from 3ds Max) are loaded too:
+the lines are skipped, and binary FBX files that the main library cannot read are opened
+with a built-in FBX reader, which also reads textures embedded in the FBX.
+
+**Units and grid:** FBX, USD, DAE and glTF files store their units, and EXR View reads them.
+OBJ, STL, PLY and 3DS files contain only numbers, so choose what one unit means in the
+**Units** list (e.g. cm for a 3ds Max export). The grid then uses round real sizes
+(1 mm, 1 cm, 10 cm, 1 m, ...), its cell size is shown in the bottom-left corner, and the
+model info shows the size in real units.
+
+Textures are looked for next to the model and in `textures` / `maps` subfolders. If the
+file does not link any textures at all (typical for Quixel Megascans FBX), images named like
+the model are used: `Rock_Low.fbx` → `Rock_Low_4K_BaseColor.jpg`, `_Normal`, `_Roughness`,
+`_AO`, `_Metallic`, `_Opacity`, `_Displacement`. USD
+files use their own up axis automatically. MaterialX materials are not read (the model is
+shown in grey).
+
+**Check model** (in the 3D toolbar) opens a narrow panel on the right of the 3D view and lists,
+with ✓ / ⚠ and numbers: open edges, non-manifold edges, flipped neighbours (normals),
+degenerate and duplicate faces, separate and tiny loose parts, meshes without UVs, overlapping /
+mirrored / zero-area UVs, UVs outside 0–1, UV seams, n-gons and loose vertices (read from OBJ,
+binary FBX and USD files; glTF keeps only triangles). Tick a line to see the problem in the 3D
+view in its own colour (faintly also through the model); **Show all in 3D** at the top ticks
+or unticks them all. **Copy report** puts it all on the clipboard. **Save report…** writes it to a text file next to the model
+(e.g. `model_check.txt`). The results are saved (in `%LOCALAPPDATA%\EXRView\check`, up to 1 GB, oldest
+removed first): opening the same, unchanged file again shows the check at once – a note says so, and
+**Check again** works it out anew. A changed file is always checked again. Mirrored or overlapping UVs and open edges can be on purpose (symmetric models,
+planes, leaves) – they are shown, not judged.
+
+**UV map** (in the 3D toolbar) splits the view: the model on the left, its UV map on the right –
+drag the bar between them to change the sizes (double-click or right-click it for the default
+sizes). **Background** puts the UV checker, one of the model's texture maps (base colour, normal,
+roughness …) or any picture behind the UVs; the list next to it shows one channel as grey (e.g. Roughness = G
+and Metallic = B of a glTF metallic-roughness map, or the channels of an ORM picture). The slider next to it fades the background so the UVs stand out. **Alpha** shows what is transparent (empty areas and the background picture's own alpha) over a
+checkerboard. Buttons switch **Wire**, **Solid** (every island in
+its own colour), **Overlaps** (tinted red) and the **0–1 frame**; the colour square sets the wire colour. Wheel zooms, dragging pans, double-click
+fits. Below: Islands, Seams, Space used, Overlap, Mirrored faces, Outside 0–1 and UV sets.
+With several materials a list picks which UVs are shown.
+**Save…** writes the UV map as an image – PNG, TGA, TIFF or EXR with a transparent background
+(alpha), or JPEG – at 512 to 8192 px, for the 0–1 tile (to paint textures over) or all tiles,
+with the wire (colour and width), solid islands, overlaps, background and frame as you choose.
+
+**Lines** (next to Display) sets the line colour: one for Shaded + Wire, one shared by Wireframe
+and X-Ray – e.g. black outlines when the model is light or textures are off.
+
+**UV checker:** *UV checker* in the texture list puts a test texture on the model to see stretching,
+seams, texel density, rotation and mirrored UVs. *UV checker settings…* (or **Settings…** next to the
+UV map background) opens a window with a preview: **Checker** (two colours), **Color grid** or **Grid lines**;
+2×2 – 256×256 cells; cell labels (A1 …), direction arrows (+V up) and subdivision lines on / off; the colours;
+the size (512 – 8192 px); **Save PNG…** to use it as a texture in 3ds Max, Blender or Unreal. The same
+checker is used on the model and in the UV map.
+
+**Picture…** in the same list puts any picture of yours (PNG, JPG, TGA, TIFF, EXR …) on the model
+as a temporary texture – an orange note in the viewport and the status bar says it is not one of
+the model's maps. The last picture stays in the list for the next models.
+
+**Objects** (in the 3D toolbar) lists the separate objects of the model, with the names from the 3D
+program, each with a tick to show or hide it: filter by name, All / None / Invert, Fit to the objects
+shown, and double-click an object to show only that one.
+
+**Texel density** (in the UV map): pixels per metre for the texture size of the material's base colour
+map or one you pick, shown as the average with the low and high end – for the model, the selected object
+or one UDIM tile. **Heatmap in 3D** colours the model against its average or a target (e.g. 1024 px/m):
+blue = too few pixels, green = about right, red = too many, magenta = no UV area.
+
+**Settings** in 3D: the background colour, the largest texture size (2048 – 16384 px; bigger maps are made
+smaller when a model opens) and how much room the saved model checks may take (with Clear saved checks).
+
+**Selecting:** click an object in the 3D view (or its name in the Objects list) to select it – it is
+tinted orange; Ctrl+click adds or removes objects, a click on an empty place clears. Check model and
+the UV map then show only that object (its UVs over the faint UVs of the others); **Whole model** goes back.
+A click on a UV island in the UV map selects its object too (click again for the next object sharing
+that UV space). While objects are hidden, a note in the 3D view says how many.
+
+**Model menu** (in the 3D toolbar): **Drop to origin** (Ctrl+B) – pivot to the lowest point, move to 0, 0, 0 and reset the transforms in one step (handy for models made by AI generators, which often have the pivot in the middle and float off the ground: one key and they stand on the ground at 0, 0, 0 with the pivot at the base); **Pivot** – bottom, centre, top, left, right, front, back, the world
+origin or the original one from the file – for the selected objects (each its own) or, with nothing
+selected, for the whole model; **Move to 0, 0, 0** moves them so the pivot is at the origin; **Show pivots**;
+**Undo** (Ctrl+Z) and **Back to the file**. The file itself is never changed.
+
+**Move / Rotate / Scale** (Q / W / E / R, or the buttons in the 3D toolbar): a gizmo on the selected
+objects (or, with nothing selected, the whole model) – arrows and plane squares to move, rings to rotate,
+axis boxes and a centre box (uniform) to scale; rotation and scale turn around each object's pivot. Every
+change goes straight into the vertices; Ctrl+Z undoes. **World / Local** axes; **Snap grid** (ground grid
+steps), **Snap °** (1 – 90°) and **Snap %** (1 – 50 %), each on / off, the arrow picks the step.
+
+**Export…** (in the top bar next to Open, Ctrl+Shift+E) writes **FBX** (7.4 text), **OBJ + MTL**, **GLB**, **glTF**, **USD**, **USDA** or
+**USDZ**: the whole model, only the objects shown, the selected objects, or every object to its own file
+(named after the object). Each object is written at its pivot (OBJ has no pivots: vertices stay where they
+are); optionally every object is put at 0, 0, 0. Textures go along when the model has them – the original
+files are copied next to the export (packed into GLB / USDZ). glTF is converted to Y-up metres; FBX to centimetres with Z up (3ds Max, Unreal) or Y up (Maya,
+Blender, Unity), so objects import with no rotation and 100 % scale.
+
+**UV sets and UDIMs:** a model with several UV sets (for example a lightmap UV) gets a *UV 1 / UV 2*
+list next to the texture list – textures, the checker and pictures use that set. The UV map can
+show one set at a time or all sets overlaid (each in its own colours). Models using UDIM tiles show
+the tile borders and numbers (1001, 1002 …) on the UV map; a list shows all tiles or one tile on its
+own – then islands, seams, mirrored faces, faces, space used and overlap are all for that tile.
+
+### Tips for large (8K / 360 stereo) sequences
+
+- One 8192×8192 RGBA half-float frame uses about **512 MB of RAM**. With a 40 GB cache,
+  about 80 such frames fit.
+- **Proxy 1/2** uses 4× less RAM, **Proxy 1/4** uses 16× less and **Proxy 1/8** uses 64×
+  less (an 8K frame becomes about 1K – 8 MB). This is usually enough for review.
+- Compression affects playback speed. Uncompressed and ZIP (1 scanline) EXRs decode
+  fastest. PIZ and DWAA files are smaller on disk but need more CPU to decode.
+- The status bar shows the average read time per frame. Use it to compare compression
+  settings or disks.
+- **Multilayer EXRs:** in a multi-part EXR, only the selected layer is read, so it loads
+  as fast as a single-layer file. In a single-part multilayer EXR, the whole file has to be
+  decompressed even to show one layer, so it loads more slowly. For the fastest review,
+  write AOVs as separate sequences or as multi-part EXRs.
+- Depth layers usually hold values far above 1. Lower the exposure to see detail.
+- **RAM cache**, **Threads** and the default **Frame rate** (30 fps; every image sequence opens
+  at it, videos use their own) are in **Settings** (right end of the second toolbar).
+  Raising **Threads** helps on fast NVMe drives. On slow HDDs or network drives, fewer
+  threads can be better.
+
+### Remembered looks and session files
+
+**Every sequence remembers its look.** When you change the grade, exposure, gamma, view /
+OCIO or FPS of a sequence, EXR View keeps that for it; the next time you open the sequence
+(from any of its frames) it looks the same again. A sequence you have not changed opens
+neutral: no grade, exposure 0, gamma 1 (the view stays as it is). The attached sound is
+remembered the same way.
+
+**Session files** keep a whole review in one small file: **Open… ▾ → Save session…**
+(Ctrl+S) writes a `.exrv` file with A and B, the frame you are on, compare mode, wipe line,
+B colour, grade, exposure, gamma, view / OCIO, channel, checker, 360° view, stereo eye,
+proxy, loop mode, In / Out, Freeze (A and B), FPS and the attached sound. **Open session…**, a double-click on the file
+(after `register_exr.bat`), dropping it on the window or **Open Recent** brings it all back.
+For a **3D model** the session keeps the model, the camera (angle, distance and centre, so it
+opens from the same view), Z-up, display mode, texture map, textures, grid, axes and units.
+The paths are stored absolute and relative to the session file, so a session next to the
+renders still works when the whole folder is moved or opened from another computer
+(e.g. a shared network drive).
+
+**Sessions of a sequence.** Opening just the sequence brings back its colours (above), not the
+rest of a session (B, In / Out, markers …). When session files for it exist next to it (or one
+folder up), a **Sessions (n)** button appears at the bottom right – and in **Open… ▾ → Sessions of
+this sequence** – listing them newest first; one click opens the whole session. Run
+`register_exr.bat` once more so `.exrlook` files get the EXR View icon too.
+
+**Carrying a look to other files.** Everything you set up – colour (grade, LUT / CDL, exposure,
+gamma, view / OCIO, channel), overlays and guides, In / Out, markers, sound, frame rate, loop
+mode and the B side – can be moved to a new render, a video or an image:
+
+- **Open… ▾ → Replace A with…** (Ctrl+Alt+O, or drag files in with **Alt** held) opens other
+  files in place of A and keeps all of it.
+- **Open… ▾ → Save look…** writes it without the files as a small `.exrlook` file;
+  **Apply look…** (or dropping the `.exrlook` on the window) puts it on whatever is open.
+  A session file can be applied as a look too.
+
+The look is fitted to the new files: guides are scaled when the size differs (the middle stays
+the middle), In / Out and markers keep their frame numbers – or move along when the new files
+are numbered differently (1–40 → 101–130) – and anything that does not fit (e.g. In / Out on a
+single image) is left out. The status bar lists what was changed.
+
+### Sound
+
+The **♪** button next to FPS:
+
+- **Videos** play with their own sound (when the FPS field is the video's own frame rate).
+- **Image sequences:** **Attach sound file…** (WAV, MP3, AAC, FLAC, OGG … or the sound of a
+  video file) plays it with the sequence – e.g. music or dialogue with a render. By default
+  the sound starts at the first frame; **Sound starts at frame…** moves it. The file is
+  remembered for that sequence; **Remove attached sound** forgets it.
+- **M** or **Sound on** mutes / unmutes; the menu also has a volume slider.
+- Sound plays when playing forwards. While playing with sound, the picture follows the sound,
+  so they stay in sync (a frame that is not loaded yet pauses both for a moment).
+  Scrubbing, stepping, playing backwards and the backward half of Ping-Pong are silent.
+- **Export to MP4 / MOV** includes the sound (*Include sound* in the export window),
+  cut to the exported frame range: AAC in MP4, uncompressed PCM in ProRes MOV.
+
+### Video: open and export
+
+**Open:** MP4, MOV, MKV, AVI, WebM, MXF and other common video files open like a sequence
+(frames numbered from 0). The frame rate is taken from the file. Everything else works as
+with images: scrubbing, Ping-Pong, 360° view, A|B compare (e.g. a render against an
+animatic or a client version), Grade, Export. Video is shown as it is
+decoded (8-bit, display-ready), like PNG / JPG.
+
+**Export** (Ctrl+E) → Format **MP4 – H.264**, **MP4 – H.265 (HEVC)** or **MOV – ProRes 422 HQ**:
+
+- One video file from the current frame range, with the colours as seen on screen
+  (view, OCIO, exposure, Grade). The original files are not changed.
+- **Quality:** High / Good / Small file. **Frame rate:** taken from the player.
+- **Use the NVIDIA GPU (NVENC)** – much faster on an NVIDIA card. H.264 on the GPU works up
+  to 4096 px wide; wider videos (6K, 8K) use the CPU, or choose H.265, which the GPU can do
+  up to 8K. Without an NVIDIA GPU the CPU encoders are used automatically.
+- **360° video** adds the equirectangular metadata (mono, stereo top / bottom or left / right),
+  so YouTube and VR players show it as a panorama.
+- ProRes is for editing (After Effects, Premiere, Resolve): 10-bit 4:2:2, large files.
+- The video is written with ffmpeg from the `imageio-ffmpeg` package that `install.bat`
+  installs. If you update from an older version, run `install.bat` once.
+
+Exporting **from** a video to images (PNG, EXR …) works too: one file per frame,
+`clip_00010.png` and so on.
+
+### Colour adjust (Grade)
+
+**Grade** (next to Gamma) opens a small panel for a quick look at a different colour:
+**Temperature**, **Tint**, **Contrast** (around 18 % grey), **Saturation**, **Lift** (darks),
+**Gamma** (mid-tones) and **Gain** (highlights). Click a name to reset it.
+
+- It works on the linear image, after exposure and before the view transform (sRGB, OCIO …).
+- **Ctrl+G** or **Enabled** switches it off and on, to compare before and after. The button
+  shows **Grade ●** while an adjustment is on (**Grade ○** when it is switched off).
+- With A|B compare, **Also on B** decides whether B gets the same adjustment
+  (untick it to compare a graded A with the original B).
+- **Export**, **Print** and **PDF** use it when colours are "as seen". Source files are never changed.
+- **Save .cube…** writes a 3D LUT for sRGB footage (PNG, JPG, video) – in After Effects:
+  *Effect → Utility → Apply Color LUT*.
+- **Save .cdl…** writes an ASC CDL (slope, offset, power, saturation) for scene-linear
+  footage – DaVinci Resolve, Nuke, OCIO. Contrast is folded into the CDL exactly.
+- Both files include the current exposure. The adjustment is remembered between sessions.
+
+**Open .cube…** applies a 3D LUT to what you see – after the view transform, on the display
+values (e.g. a look LUT made for sRGB / Rec.709 footage, or a `.cube` saved from EXR View).
+**Open .cdl…** applies an ASC CDL (`.cdl`, `.cc`, `.ccc`) to the scene-linear image, before the
+sliders and the view transform. The opened files are shown under the buttons (✕ removes them),
+are used by Export, Print and PDF, and are remembered with the look and in session files.
+Save .cube bakes everything (opened CDL, sliders, opened LUT); Save .cdl works with the sliders
+or with an opened CDL, but not both together (save a .cube then).
+
+### A|B compare
+
+Compare two renders, e.g. `shot_v03` and `shot_v04`, frame by frame:
+
+1. Open the first sequence as usual – this is **A**.
+2. **Compare → Open B…** (or drop a file with **Ctrl** held) opens the second one – **B**.
+3. A third toolbar row for B appears (it is hidden again when B is closed). It holds all
+   compare controls: B's name, the modes, the wipe line presets, the difference strength,
+   **B colour**, **Grade on B**, **Names**, **Swap A ↔ B** and **Close B**.
+   The same is in the **Compare** menu. The modes:
+   - **Wipe** – A on one side of a line, B on the other. Drag the dot to move the line,
+     the ring to turn it to any angle (hold **Shift** for 15° steps); double-click a handle
+     to reset. **Wipe line** in the menu sets it vertical, horizontal or diagonal.
+   - **Side by side** – both images next to each other.
+   - **Difference** – only what changed: |A − B|, black where the two are equal.
+     **Difference strength** (×4, ×16, ×64) makes small changes (noise, flicker) visible.
+   - **Show A / Show B** – one image at a time; **Q** flips between them.
+
+B can also be a single still image (e.g. a reference frame or a concept painting): it stays
+on every frame of A. If A is the still image and B the sequence, they are swapped so that
+the sequence drives the timeline.
+
+**Freeze A** / **Freeze B** in the B row hold one side on its current frame while the other
+keeps playing and scrubbing (e.g. compare every frame of a new render with one frame of
+the old one). **Shift+F** freezes A, **Ctrl+Shift+F** freezes B.
+
+A numbered file (`photo_01.jpg` next to `photo_02.jpg` …) opens as a sequence. To compare
+with just one of them, go to it and press **Freeze B**, or use
+**Compare → Open one image as B…** to open only that file.
+
+If B was made differently from A – e.g. A is a linear EXR and B a PNG or JPG that is already
+display-ready, or A is ACEScg and B sRGB – set **Compare → B colour**: *Linear (raw)* for a
+display-ready image, another view transform, or (with View = OCIO) B's own OCIO input space.
+Display and view stay the same for both, so they are shown alike; B's name shows the setting.
+Right-click on A or B shows that image's info.
+
+Both play and scrub together; B follows A by frame number (or by position when the
+numbers differ). Missing or broken frames of B are listed in the warning bar and marked on
+the timeline; where B has no frame, its side stays empty with a red note. With both, playback waits until both frames are loaded, and the RAM cache
+is shared half and half. Exposure, view, channel and stereo settings apply to both.
+Everything works in the 360° view too. The status bar shows which image (A or B) the pixel
+values come from. The A / B names sit in the corners, away from the middle of the frame;
+**Show A / B names** (Shift+N) hides them. **Swap A ↔ B** swaps the sides on screen.
+**Make B the main sequence** (Compare menu) makes B drive the timeline instead: its frame
+numbers, length and checks. **Close B** stops comparing.
+
+### Overlays, rulers and guides
+
+Click **Overlays** (Ctrl+') to show the overlays; the arrow next to it picks which:
+
+- **Centre cross**, **Grid** (rows and columns of your choice), **Rule of thirds**,
+  **Golden ratio**, **Diagonals**.
+- **Safe areas** – action safe (93 %) and title safe (90 %, dashed); both adjustable.
+- **Aspect ratio mask** – darkens what is outside 2.39 : 1, 2.35, 2 : 1, 1.85, 16 : 9, 4 : 3,
+  1 : 1, 4 : 5, 9 : 16 or your own ratio (letterbox / pillarbox), with adjustable darkness.
+- **Overlay settings…** has all of them in one window, plus colour and opacity.
+
+**Rulers** (Ctrl+R) show image pixels along the top and left edge, with the image edges and
+the mouse position marked. **Guides:** drag from the top ruler for a horizontal guide or from
+the left ruler for a vertical one; the position is shown while dragging (hold **Shift** for
+tenths of a pixel). Drag a guide to move it, **double-click** it to type the exact position
+(or press *Centre*), drag it back onto a ruler or **right-click** it to delete. **New guide…**
+adds one by numbers, **Lock guides** keeps them from moving, Ctrl+; hides / shows them.
+In side by side the overlays and vertical guides are shown on both images; in the 360° view
+only the centre cross (of the view) is shown. Overlays, rulers and guides are remembered and
+saved in session files, but never exported or printed.
+
+### Renaming files
+
+**Rename…** in the toolbar (or **Open… ▾ → Rename files…**, F2) renames all frames of the open sequence, or only the current
+file (also a video):
+
+- **Name** – the part before the frame number (`shot.0001.exr` → `forest.0001.exr`).
+- **Find / replace** (optionally *Match case*), **Add before** / **after** (e.g. `_v02`).
+- **Separator** between name and number (`.` `_` `-` or none) and **Case** (lower / UPPER).
+- **Frame numbers:** keep them; **shift** so the first frame gets a new number (e.g. 1001,
+  gaps stay); or **renumber** in order with a step (gaps are closed); **Digits** sets the
+  padding (`0001` / `001` …).
+- The list shows every old and new name before anything happens; clashes with other
+  files or with each other are shown in red and block the rename.
+- **Write renamed copies to** a folder instead, leaving the originals untouched.
+- The attached sound (kept in sync when the numbers move), the remembered look,
+  Open Recent and session files (`.exrv`) next to the files follow the new names.
+- **Open… ▾ → Undo rename** gives the last renamed files their old names back
+  (also after restarting EXR View).
+
+### Channel-packed maps (ORM and others)
+
+Game engines store several greyscale maps in the channels of one texture, e.g. Unreal's
+**ORM**: R = Ambient Occlusion, G = Roughness, B = Metallic. The **Maps** button handles them:
+
+- **Show channels as:** the R / G / B / A buttons get the map names (R AO, G Rough, B Metal),
+  and the status bar shows the values under the cursor with those names. The maps are shown
+  as raw values. A file whose name ends in `_ORM`, `_ARM`, `_RMA`, `_MRA` or `_MaskMap`
+  is recognised automatically.
+- **Extract channels…** saves each channel as a greyscale PNG next to the file:
+  `T_Rock_ORM.png` → `T_Rock_AO.png`, `T_Rock_Roughness.png`, `T_Rock_Metallic.png`.
+  It can also do this for all packed files of the same kind in the folder.
+- **Pack channels…** builds one packed texture from separate maps. **Find maps…** fills in
+  the whole set from any one of its maps. For each channel you can choose the source channel,
+  **Invert** it (Gloss / Smoothness → Roughness) or use a fixed value when the map is missing.
+  Maps of different sizes are scaled to the largest one. The **Will be written as** box shows
+  the file name, bit depth, RGB / RGBA, the size and which map goes into which channel.
+  Extract channels and Pack folder show the size and bit depth of what they write, too.
+- **Size** in Extract channels, Pack channels and Pack folder writes the textures at full
+  resolution, 1/2, 1/4 or 1/8 (averaged down, like a mip level). **Add to name** marks the size
+  in the file name – a size word (`T_Rock_half_ORM.png`) or the resolution
+  (`T_Rock_1024x1024_ORM.png`); the map name stays at the end, so the file is still recognised.
+- **Pack folder…** packs every texture set in a folder (optionally with subfolders), found by
+  file names such as `T_Rock_AO.png`, `T_Rock_Roughness.png`, `T_Rock_Metallic.png`.
+  If only a Gloss / Smoothness map exists, it is inverted into Roughness automatically
+  (and the other way round for Unity's Smoothness).
+
+| Layout | R | G | B | A |
+|---|---|---|---|---|
+| ORM (Unreal / glTF), ARM | AO | Roughness | Metallic | – |
+| RMA | Roughness | Metallic | AO | – |
+| MRA | Metallic | Roughness | AO | – |
+| Unity Mask Map | Metallic | AO | Detail mask | Smoothness |
+
+Your own layouts can be added with **Show channels as → Edit custom layouts…**.
+Results are PNG (8 or 16-bit). Alpha is kept as data, never premultiplied.
+In Unreal, untick **sRGB** on a packed texture and set **Compression** to **Masks**.
+
+**In the 3D viewer** the Maps button stays: *Extract channels…* asks for a texture (starting in
+the model's folder), *Pack channels* and *Pack folder* start next to the model, and
+**Save model textures…** writes every texture of the model as a PNG – also those packed
+inside a GLB or FBX. A glTF metallic-roughness map is saved as `_ORM` (R = AO, G = Roughness,
+B = Metallic), so *Extract channels* splits it right away.
+
+### Colour
+
+- **Linear (raw):** no transform.
+- **sRGB, Rec.709, Gamma 2.2:** standard display curves.
+- **OCIO:** choose the input colour space, display and view. Unreal Engine renders are
+  usually *Linear Rec.709 (sRGB)*. The built-in config includes ACES 2.0 and
+  Un-tone-mapped views. Use **Config…** to load your own `.ocio` file.
+
+## Troubleshooting
+
+- Run `run_debug.bat` to see error messages in a console window.
+- Errors are also written to `exrview_error.log` in the program folder.
+- To remove the file registration, run `unregister_exr.bat`.
+- To uninstall, run `unregister_exr.bat`, then delete the folder and the desktop shortcut.
+
+## How it works (for developers)
+
+| File | Purpose |
+|---|---|
+| `core.py` | Sequence detection, frame loading (OpenImageIO, half-float) and a RAM cache. Worker threads always pick the most important missing frame: the playhead first, then forward, then a little behind. |
+| `color.py` | OCIO display/view transforms baked into a 65³ 3D LUT with a log2 shaper. |
+| `exrview.py` | Qt UI (PySide6) and the OpenGL viewer (GLSL view transforms, checker compositing). |
+| `grade.py` | Colour adjust: CDL maths, GLSL, the Grade panel, .cube / .cdl files. |
+| `packing.py` | Channel-packed maps (ORM …): layouts, extract, pack. |
+| `rename.py` | Renaming sequences and files, with preview, copies and Undo. |
+| `overlays.py` | Overlays, rulers and guides. |
+| `meshcheck.py` | 3D model check and UV map. |
+| `checker.py` | UV checker texture and its settings window. |
+| `model_export.py` | Pivots, moving to the origin and exporting 3D models (FBX, OBJ, glTF / GLB, USD / USDZ). |
+| `gizmo.py` | Move / rotate / scale gizmo in the 3D view. |
+| `exporter.py` | Image export, 3D Save view, Print and PDF. |
+| `video_export.py` | MP4 / MOV writing with ffmpeg, NVENC detection, 360° metadata. |
+| `audio.py` | Sound: decoding with ffmpeg, playback with Qt Multimedia, the sound clock. |
+| `model3d.py`, `view3d.py`, `fbxreader.py` | 3D model loading and drawing. |
+| `launcher/` | Source of `EXRView.exe` (see `launcher/BUILD.md`). |
+
+Run it directly with: `python exrview.py [file_or_folder]`
+
+## Third-party libraries
+
+These are installed by `install.bat` from PyPI:
+
+- [OpenImageIO](https://github.com/AcademySoftwareFoundation/OpenImageIO) (Apache-2.0)
+- [OpenColorIO](https://github.com/AcademySoftwareFoundation/OpenColorIO) (BSD-3-Clause)
+- [PySide6 / Qt](https://www.qt.io/qt-for-python) (LGPL-3.0)
+- [PyOpenGL](https://github.com/mcfletch/pyopengl) (BSD-style)
+- [NumPy](https://numpy.org) (BSD-3-Clause)
+- [OpenCV](https://opencv.org) (Apache-2.0) – also reads the video files
+- [imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg) (BSD-2-Clause) with its bundled [FFmpeg](https://ffmpeg.org) binary (GPL / LGPL), run as a separate program to write videos
+- [assimp-py](https://pypi.org/project/assimp-py/) / [Assimp](https://github.com/assimp/assimp) (BSD-3-Clause)
+- [usd-core / OpenUSD](https://github.com/PixarAnimationStudios/OpenUSD) (Tomorrow Open Source Technology License)
+
+## Feedback
+
+Found a bug or have an idea? Please open an [issue](https://github.com/cancelius/EXRView/issues).
+
+## Author
+
+[cancelius](https://github.com/cancelius) and [Claude](https://claude.ai) by Anthropic.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

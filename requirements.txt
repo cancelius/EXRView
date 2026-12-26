@@ -1,0 +1,6 @@
+numpy>=2.0
+OpenImageIO==3.2.3.0
+PySide6-Essentials==6.12.1
+PyOpenGL==4.0.0
+opencv-python-headless==5.0.0.93
+imageio-ffmpeg==0.6.0
