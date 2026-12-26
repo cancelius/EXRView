@@ -102,6 +102,9 @@ The main goal is fast, smooth review:
   diagonals, safe areas (action / title %), aspect-ratio masks (2.39, 1.85, 16:9, 9:16 …).
   **Rulers** (Ctrl+R) in image pixels and **guides** dragged out of them, with exact positions.
   See [Overlays, rulers and guides](#overlays-rulers-and-guides).
+- **Tileable textures (Tile…, Ctrl+T):** see a picture – or any texture of a 3D model – repeated
+  2×2 / 3×3, offset it by half and make it seamless; saved as a new file.
+  See [Tileable textures](#tileable-textures).
 - **In / Out (I / O):** play only a part of a long sequence, e.g. frames 25–63; the rest stays
   loaded and can be reached on the timeline. Loop, Ping-Pong, Once, scrubbing on the image,
   sound and Export follow the range;
@@ -173,6 +176,7 @@ If you move the folder later, run `install.bat` again.
 | ← / → or , / . | Previous / next frame |
 | Home / End | First / last frame – to In / Out when set (press again for the first / last frame) |
 | + / − / 0 | Exposure +0.5 / −0.5 / reset |
+| Ctrl+T | Tileable texture: repeat preview, offset, make seamless |
 | R G B A L | Show one channel (press again, or C, to go back to RGB) |
 | T | Checker (alpha as transparency) |
 | PageUp / PageDown | Previous / next layer (AOV) |
@@ -197,6 +201,9 @@ If you move the folder later, run `install.bat` again.
 | Ctrl + ' | Overlays on / off |
 | Ctrl + R | Rulers |
 | Ctrl + ; | Show / hide guides |
+| Ctrl + L | Lock / unlock guides |
+| Right-click a ruler | Ruler units, DPI, guide colour, reset the 0 |
+| Drag from the ruler corner | Move the rulers' 0 (double-click the corner resets it) |
 | Shift + I / Shift + O | Go to In / Out |
 | Alt + X | Clear In / Out |
 | Ctrl + Shift + F | Freeze B (in A/B compare) |
@@ -233,14 +240,20 @@ opening an image sequence switches back.
 | Double-click / F | Frame the model |
 | Q / W / E / R | Select / Move / Rotate / Scale (gizmo in the view) |
 | D | Display mode: Shaded, Shaded + Wire, Wireframe, Normals, X-Ray (see-through faces with the model's edges), Bounding box, Shaded + Bounding box (with the size along X / Y / Z in the units in use) |
-| T / G | Textures / ground grid on or off |
+| T / G | Textures / grid on or off. The grid lies at the world's 0 (Y = 0, with the axes) – Ctrl+B puts the model on it; the arrow of the Grid button switches it to *under the model* |
+| Colour (button) | The model's colour where no texture is shown: material colour, greys, clay, blue-grey or any other |
 | Texture list (next to Textures) | Show the model with another of its maps: Base colour, Normal, Roughness / Metallic, Occlusion, Emissive ... The glTF Roughness / Metallic map can also be shown one channel at a time: Roughness (G), Metallic (B) |
-| X | Coloured X / Y / Z axes at the model's origin on or off (the small axes in the bottom-left corner are always shown) |
+| X | Coloured X / Y / Z world axes at 0, 0, 0 on or off (labelled *World 0, 0, 0*; the pivot has its own small axes, labelled *Pivot*, joined to 0, 0, 0 by a dashed line when apart, with its distance from 0, 0, 0 along X / Y / Z; the small axes in the bottom-left corner are always shown) |
 | U | Z-up: stand up models that use Z as up (e.g. from 3ds Max) |
+| P | Show / hide the pivots (in 3D; with images P is the 360° view) |
 | Click / Ctrl + click | Select an object / add or remove one (click an empty place to clear) |
 | Ctrl + Z | Undo a pivot or move change |
 | Ctrl + B | Drop to origin: pivot to the bottom, move to 0, 0, 0, reset transforms (selected objects, or the whole model) |
 | Ctrl + Shift + E | Export the model (FBX, OBJ, GLB / glTF, USD / USDZ) |
+| Ctrl + E | Save the 3D view as an image |
+| Ctrl + Shift + P | Asset preview (thumbnail next to the model) |
+| Ctrl + Shift + T | Turntable (MP4, GIF, WebP, PNG sequence, sprite sheet) |
+| Ctrl + T | Tileable texture: any texture of the model |
 | H / Shift + H / Alt + H | Hide the selected objects / hide all but the selected / show all objects |
 | Right-click | Model info and warnings (e.g. textures that were not found) |
 | Ctrl + E | Save view: PNG / JPEG up to 4× the window size, optionally with a transparent background, with or without grid and axes |
@@ -275,6 +288,8 @@ removed first): opening the same, unchanged file again shows the check at once �
 **Check again** works it out anew. A changed file is always checked again. Mirrored or overlapping UVs and open edges can be on purpose (symmetric models,
 planes, leaves) – they are shown, not judged.
 
+![Check model panel and the bounding box with the size along X / Y / Z](docs/screenshots/EXRView_04.jpg)
+
 **UV map** (in the 3D toolbar) splits the view: the model on the left, its UV map on the right –
 drag the bar between them to change the sizes (double-click or right-click it for the default
 sizes). **Background** puts the UV checker, one of the model's texture maps (base colour, normal,
@@ -288,6 +303,8 @@ With several materials a list picks which UVs are shown.
 (alpha), or JPEG – at 512 to 8192 px, for the 0–1 tile (to paint textures over) or all tiles,
 with the wire (colour and width), solid islands, overlaps, background and frame as you choose.
 
+![UV map with the base colour map behind the UVs, texel density, and the model in Shaded + Bounding box](docs/screenshots/EXRView_03.jpg)
+
 **Lines** (next to Display) sets the line colour: one for Shaded + Wire, one shared by Wireframe
 and X-Ray – e.g. black outlines when the model is light or textures are off.
 
@@ -297,6 +314,8 @@ UV map background) opens a window with a preview: **Checker** (two colours), **C
 2×2 – 256×256 cells; cell labels (A1 …), direction arrows (+V up) and subdivision lines on / off; the colours;
 the size (512 – 8192 px); **Save PNG…** to use it as a texture in 3ds Max, Blender or Unreal. The same
 checker is used on the model and in the UV map.
+
+![UV checker settings, the rotate gizmo and the UV map with a faded checker background](docs/screenshots/EXRView_06.jpg)
 
 **Picture…** in the same list puts any picture of yours (PNG, JPG, TGA, TIFF, EXR …) on the model
 as a temporary texture – an orange note in the viewport and the status bar says it is not one of
@@ -335,14 +354,54 @@ steps), **Snap °** (1 – 90°) and **Snap %** (1 – 50 %), each on / off, the
 **USDZ**: the whole model, only the objects shown, the selected objects, or every object to its own file
 (named after the object). Each object is written at its pivot (OBJ has no pivots: vertices stay where they
 are); optionally every object is put at 0, 0, 0. Textures go along when the model has them – the original
-files are copied next to the export (packed into GLB / USDZ). glTF is converted to Y-up metres; FBX to centimetres with Z up (3ds Max, Unreal) or Y up (Maya,
-Blender, Unity), so objects import with no rotation and 100 % scale.
+files are copied next to the export (packed into GLB / USDZ). glTF is converted to Y-up metres; FBX is converted to the program it is for – Z up in centimetres (3ds Max,
+Unreal), Z up in metres (Blender), Y up in centimetres (Maya) or Y up in metres (Unity) – so objects
+import with no rotation and 100 % scale.
+
+![An exported FBX in 3ds Max: at 0, 0, 0 with the pivot at the base, 100 % scale](docs/screenshots/EXRView_08.jpg)
+
+![An exported FBX ("Z up, metres – Blender") in Blender: at 0, 0, 0, no rotation, scale 1](docs/screenshots/EXRView_07.jpg)
 
 **UV sets and UDIMs:** a model with several UV sets (for example a lightmap UV) gets a *UV 1 / UV 2*
 list next to the texture list – textures, the checker and pictures use that set. The UV map can
 show one set at a time or all sets overlaid (each in its own colours). Models using UDIM tiles show
 the tile borders and numbers (1001, 1002 …) on the UV map; a list shows all tiles or one tile on its
 own – then islands, seams, mirrored faces, faces, space used and overlap are all for that tile.
+
+#### Asset previews
+
+**Save view ▾ ▸ Asset preview…** (Ctrl+Shift+P) makes a square thumbnail of the model for an asset
+library (Connecter and others pick up `Chair.png` next to `Chair.fbx`):
+
+- **Size** 256 – 2048 px, **background** transparent, one colour or a gradient.
+- **Angle**: 3/4 view from above (front right or left), front, or the current view.
+- **Object fills the frame** crops to the object and centres it with a margin.
+- **Model's base colour textures** shows the colour textures whatever map the viewport shows;
+  the display mode (Shaded, Wire …) is taken from the 3D toolbar. Grid, axes, selection and pivots
+  are left out.
+- **Save preview** for the open model, or **Folder…** for every model in a folder (with subfolders):
+  each one is opened, rendered and saved next to itself; models that already have a picture are
+  skipped unless *Replace existing pictures* is ticked. A model's own texture is never replaced –
+  the preview is then saved as `Name_preview.png`.
+
+#### Turntables
+
+**Save view ▾ ▸ Turntable…** (Ctrl+Shift+T) renders the model going round:
+
+- **Rotate**: the camera goes round and the light stays on the object (its dark side comes into
+  view), or the object turns under a studio light that stays in place.
+- **Length** in frames and fps (30 by default), **direction** (clockwise / counter-clockwise seen
+  from above), **camera height** and the **start** angle (0° front, 90° right side).
+- **Size** square (512 – 2048), 16:9 (HD, Full HD) or vertical 9:16; **background** transparent, one
+  colour or a gradient; **object fills the frame** – one crop that holds the object in every frame.
+- **Save as** any of: **MP4** (H.264), **animated GIF**, **animated WebP** (smaller, with real
+  transparency), a **PNG sequence** (with transparency, for After Effects) and a **sprite sheet**
+  (all frames in one picture, at most 8192 px, with a .txt listing columns, rows and fps).
+  MP4 and GIF cannot be transparent – a transparent background becomes the background colour.
+- Saved next to the model (`Chair_turntable.mp4`, `Chair_turntable.gif`, `Chair_turntable/` …) or in
+  a chosen folder; **Folder…** renders a turntable for every model in a folder.
+- The slider under the preview looks through the turn. GIF / WebP are made with Pillow (run `install.bat`
+  again after updating), or with ffmpeg when Pillow is missing.
 
 ### Tips for large (8K / 360 stereo) sequences
 
@@ -473,6 +532,8 @@ or with an opened CDL, but not both together (save a .cube then).
 
 ### A|B compare
 
+![A|B wipe compare of a 360° render and its sketch, with rulers, guides, timeline markers and sound](docs/screenshots/EXRView_05.jpg)
+
 Compare two renders, e.g. `shot_v03` and `shot_v04`, frame by frame:
 
 1. Open the first sequence as usual – this is **A**.
@@ -481,8 +542,8 @@ Compare two renders, e.g. `shot_v03` and `shot_v04`, frame by frame:
    compare controls: B's name, the modes, the wipe line presets, the difference strength,
    **B colour**, **Grade on B**, **Names**, **Swap A ↔ B** and **Close B**.
    The same is in the **Compare** menu. The modes:
-   - **Wipe** – A on one side of a line, B on the other. Drag the dot to move the line,
-     the ring to turn it to any angle (hold **Shift** for 15° steps); double-click a handle
+   - **Wipe** – A on one side of a line, B on the other. Drag the dot to move the line
+     (hold **Shift** to make it stick to the nearest guide), the ring to turn it to any angle (hold **Shift** for 15° steps); double-click a handle
      to reset. **Wipe line** in the menu sets it vertical, horizontal or diagonal.
    - **Side by side** – both images next to each other.
    - **Difference** – only what changed: |A − B|, black where the two are equal.
@@ -528,15 +589,46 @@ Click **Overlays** (Ctrl+') to show the overlays; the arrow next to it picks whi
   1 : 1, 4 : 5, 9 : 16 or your own ratio (letterbox / pillarbox), with adjustable darkness.
 - **Overlay settings…** has all of them in one window, plus colour and opacity.
 
-**Rulers** (Ctrl+R) show image pixels along the top and left edge, with the image edges and
-the mouse position marked. **Guides:** drag from the top ruler for a horizontal guide or from
-the left ruler for a vertical one; the position is shown while dragging (hold **Shift** for
-tenths of a pixel). Drag a guide to move it, **double-click** it to type the exact position
-(or press *Centre*), drag it back onto a ruler or **right-click** it to delete. **New guide…**
-adds one by numbers, **Lock guides** keeps them from moving, Ctrl+; hides / shows them.
+**Rulers** (Ctrl+R) show the image along the top and left edge, with the image edges and
+the mouse position marked – in **pixels**, **percent**, **UV 0–1** or **millimetres / centimetres /
+inches** (right-click a ruler, or Overlays ▸ Ruler units). Drag from the ruler corner to move the rulers' 0 anywhere (measure both ways from it); Shift / Ctrl+Shift / Ctrl step it by 10 / 100 / 0.1 units, like the guides, Alt puts it exactly in the image centre and Ctrl+Alt on the nearest picture edges; double-click the corner to reset it. The physical units use the print resolution stored in the file (PNG,
+TIFF, JPEG …), or the DPI set in the Overlays window when the file has none (e.g. EXR renders) – handy
+for checking images made for print. Guide positions, the exact-position window and the Shift / Ctrl
+steps use the same units. **Guides:** drag from the top ruler for a horizontal guide or from
+the left ruler for a vertical one; the position is shown while dragging – whole pixels, or hold
+**Shift** for steps of 10 px, **Ctrl + Shift** for 100 px and **Ctrl** for 0.1 px. A guide already placed is
+dragged by its line (the cursor changes over it); with **Ctrl** or **Shift** held the nearest guide is
+grabbed from further away (about 40 px), so frames are not scrubbed by mistake. Drag a guide to move it, **double-click** it to type the exact position
+(or press *Centre*), drag it onto either ruler or **right-click** it to delete. Guides belong to the open
+sequence: a newly opened one starts without them; Save session and look files keep them. **New guide…**
+adds one by numbers, Alt while dragging puts a guide exactly in the image centre, **Ctrl+Alt** snaps it to the nearest edge in the picture (a shape's outline, also in the alpha), **Lock guides** (Ctrl+L) keeps them from moving, Ctrl+; hides / shows them. **Guide colour** (Overlays menu, the Overlays window or right-click) sets their colour.
 In side by side the overlays and vertical guides are shown on both images; in the 360° view
 only the centre cross (of the view) is shown. Overlays, rulers and guides are remembered and
 saved in session files, but never exported or printed.
+
+### Tileable textures
+
+**Tile…** in the top bar (Ctrl+T) opens the picture you are viewing – in 3D mode any texture of the
+model (pick it in the *Texture* list; the one shown behind the UV map is chosen first) – repeated:
+
+- **Repeat** 1×1 … 4×4, with dashed **tile borders** – seams and repeating patterns show at once.
+  Wheel zooms (the repeat continues past the window), drag pans, double-click fits.
+- **Offset by half** moves the texture by half its width and height, so the edges meet in the
+  middle. Save it and fix the cross in the middle – e.g. with inpaint in ComfyUI or a clone brush.
+- **Make seamless** blends the edges with the texture shifted by half; **Blend** sets how far in
+  from the edges (5–50 %). Good for noisy textures – sand, concrete, grass, fabric. Clear details
+  near the edges can show twice, and uneven lighting still repeats.
+
+- **Channel** shows one channel as a grey texture. Channel-packed maps get their meaning – ORM, ARM,
+  RMA … by the file name (or the layout chosen in *Maps*), and a glTF *Roughness / Metallic* map as
+  R Occlusion, G Roughness, B Metallic; the first channel with content is picked.
+- **Save channels separately…** splits the map into grey textures, e.g. `T_Rock_ORM.png` →
+  `T_Rock_Roughness.png`, `T_Rock_Metallic.png` (`T_Rock_AO.png`); a channel holding one flat value
+  is skipped. Offset / Make seamless are applied to each.
+
+**Save…** writes the result (the whole texture, or the chosen channel as grey) at full resolution as a new file (never over the source): the same
+format and bit depth by default (EXR stays half / float, 16-bit PNG / TIFF stay 16-bit), or PNG,
+TIFF, JPEG, EXR, TGA. The preview uses a copy of at most 1024 px.
 
 ### Renaming files
 

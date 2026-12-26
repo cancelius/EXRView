@@ -8,10 +8,40 @@ import math
 from PySide6 import QtCore, QtGui, QtWidgets
 
 RULER = 18                     # ruler thickness in logical pixels
-GUIDE_HIT = 5                  # how close (logical px) the mouse must be to grab a guide
+GUIDE_HIT = 8                  # how close (logical px) the mouse must be to grab a guide
+GUIDE_HIT_MOD = 40             # … with Ctrl or Shift held (grabs the nearest guide from further away)
 
 COLOURS = [("Yellow", "#ffd66b"), ("White", "#ffffff"), ("Cyan", "#5fd7ff"), ("Magenta", "#ff6bd6"),
            ("Green", "#6bff8a"), ("Red", "#ff5a50"), ("Black", "#000000")]
+def swatch(colour, size=12):
+    pm = QtGui.QPixmap(size, size)
+    pm.fill(QtGui.QColor(colour))
+    return QtGui.QIcon(pm)
+
+
+def fill_guide_colour_menu(menu, ov, changed, parent=None):
+    """Guide colour choices (presets + Custom…) into menu; changed() is called after a pick."""
+    cur = QtGui.QColor(ov.s.get("guide_colour", "#5fd7ff")).name().lower()
+    known = False
+    for n, c in COLOURS:
+        a = menu.addAction(swatch(c), n)
+        a.setCheckable(True)
+        a.setChecked(cur == c.lower())
+        known = known or cur == c.lower()
+        a.triggered.connect(lambda _=False, c=c: (ov.set(guide_colour=c), changed()))
+    menu.addSeparator()
+    a = menu.addAction(swatch(cur), "Custom…" if known else f"Custom…  ({cur})")
+    a.setCheckable(True)
+    a.setChecked(not known)
+
+    def pick():
+        col = QtWidgets.QColorDialog.getColor(QtGui.QColor(cur), parent, "Guide colour")
+        if col.isValid():
+            ov.set(guide_colour=col.name())
+            changed()
+    a.triggered.connect(pick)
+
+
 ASPECTS = [("2.39 : 1  (scope)", 2.39), ("2.35 : 1", 2.35), ("2 : 1", 2.0), ("1.85 : 1  (flat)", 1.85),
            ("16 : 9", 16 / 9), ("4 : 3", 4 / 3), ("1 : 1", 1.0), ("4 : 5  (portrait)", 0.8),
            ("9 : 16  (vertical)", 9 / 16)]
@@ -28,7 +58,78 @@ DEFAULTS = {
     "colour": "#ffd66b", "opacity": 0.8,
     "rulers": False,
     "guides_on": True, "guides_locked": False, "guide_colour": "#5fd7ff",
+    "ruler_unit": "px", "dpi": 300.0, "dpi_auto": True,
 }
+
+UNITS = [("px", "Pixels"), ("%", "Percent"), ("uv", "UV 0–1"), ("mm", "Millimetres"), ("cm", "Centimetres"),
+         ("in", "Inches")]
+PHYSICAL = ("mm", "cm", "in")
+BASE_STEP = {"px": 1.0, "%": 1.0, "uv": 0.01, "mm": 1.0, "cm": 0.1, "in": 0.1}   # guide step without keys
+
+
+class UnitMap:
+    """Image pixels <-> ruler units along x or y (UV v runs from the bottom up)."""
+
+    def __init__(self, unit, img_w, img_h, dpi, origin=None):
+        self.unit, self.w, self.h, self.dpi = unit, max(1e-9, float(img_w)), max(1e-9, float(img_h)), float(dpi or 300)
+        self.origin = origin       # (x, y) image px of the rulers' 0, or None
+
+    def per_px(self, axis):
+        u = self.unit
+        n = self.w if axis == "x" else self.h
+        return {"px": 1.0, "%": 100.0 / n, "uv": 1.0 / n, "mm": 25.4 / self.dpi, "cm": 2.54 / self.dpi,
+                "in": 1.0 / self.dpi}[u]
+
+    def _o(self, axis):
+        if self.origin is None:
+            return self.h if (self.unit == "uv" and axis == "y") else 0.0   # UV v: 0 at the bottom
+        return float(self.origin[0] if axis == "x" else self.origin[1])
+
+    def to_unit(self, px, axis):
+        if self.unit == "uv" and axis == "y":
+            return (self._o(axis) - px) / self.h          # v grows upwards
+        return (px - self._o(axis)) * self.per_px(axis)
+
+    def to_px(self, v, axis):
+        if self.unit == "uv" and axis == "y":
+            return self._o(axis) - v * self.h
+        return v / self.per_px(axis) + self._o(axis)
+
+    def text(self, px, axis, decimals=None):
+        v = self.to_unit(px, axis)
+        if decimals is None:
+            decimals = {"px": 1, "%": 2, "uv": 4, "mm": 1, "cm": 2, "in": 3}[self.unit]
+        s = f"{v:.{decimals}f}".rstrip("0").rstrip(".")
+        return s + {"px": " px", "%": " %", "uv": "", "mm": " mm", "cm": " cm", "in": " in"}[self.unit]
+
+
+_DPI_CACHE = {}
+
+
+def file_dpi(path):
+    """Print resolution stored in an image file (dots per inch), or None."""
+    if not path:
+        return None
+    if path in _DPI_CACHE:
+        return _DPI_CACHE[path]
+    dpi = None
+    try:
+        import OpenImageIO as oiio
+        inp = oiio.ImageInput.open(path)
+        if inp is not None:
+            sp = inp.spec()
+            x = sp.getattribute("XResolution")
+            unit = str(sp.getattribute("ResolutionUnit") or "").lower()
+            inp.close()
+            if x and float(x) > 0:
+                if unit in ("in", "inch", "2"):
+                    dpi = float(x)
+                elif unit in ("cm", "3"):
+                    dpi = float(x) * 2.54
+    except Exception:
+        dpi = None
+    _DPI_CACHE[path] = dpi
+    return dpi
 
 
 class Overlays:
@@ -39,12 +140,10 @@ class Overlays:
             self.s.update(json.loads(settings.value("overlays", "{}") or "{}"))
         except Exception:
             pass
-        self.guides = []           # [("v" | "h", position in image pixels)]
-        try:
-            self.guides = [(o, float(p)) for o, p in json.loads(settings.value("guides", "[]") or "[]")
-                           if o in ("v", "h")]
-        except Exception:
-            self.guides = []
+        # [("v" | "h", position in image pixels)] – they belong to the open sequence (kept in session and
+        # look files), so a newly opened sequence starts without guides
+        self.guides = []
+        self.origin = None         # (x, y) image pixels where the rulers' 0 is (None: the image's top-left)
 
     def __getitem__(self, k):
         return self.s[k]
@@ -55,7 +154,6 @@ class Overlays:
 
     def save(self):
         self.settings.setValue("overlays", json.dumps(self.s))
-        self.settings.setValue("guides", json.dumps(self.guides))
 
     def any_overlay(self):
         s = self.s
@@ -189,8 +287,9 @@ def _nice_step(px_per_unit, min_px=60):
     return 10 * e
 
 
-def paint_rulers(p, rect, img_w, img_h, view_w, view_h, cursor=None):
-    """Rulers along the top and left edge, in image pixels of the first image."""
+def paint_rulers(p, rect, img_w, img_h, view_w, view_h, cursor=None, um=None):
+    """Rulers along the top and left edge, in image pixels of the first image – or in the units of um."""
+    um = um or UnitMap("px", img_w, img_h, 300)
     bg = QtGui.QColor(30, 30, 33, 235)
     fg = QtGui.QColor(170, 170, 175)
     p.setPen(QtCore.Qt.NoPen)
@@ -202,48 +301,47 @@ def paint_rulers(p, rect, img_w, img_h, view_w, view_h, cursor=None):
     p.setFont(f)
     tick = QtGui.QPen(fg, 1)
     tick.setCosmetic(True)
-    # top
-    sx = rect.width() / max(1.0, img_w)
-    step = _nice_step(sx)
-    sub = step / 5 if step >= 5 else step
-    if sx > 0:
-        first = math.floor((RULER - rect.left()) / sx / sub) * sub
-        v = first
-        while True:
-            x = rect.left() + v * sx
-            if x > view_w:
-                break
-            if x >= RULER:
+    for axis in ("x", "y"):
+        n = img_w if axis == "x" else img_h
+        start = rect.left() if axis == "x" else rect.top()
+        size = rect.width() if axis == "x" else rect.height()
+        end = view_w if axis == "x" else view_h
+        if size <= 0 or n <= 0:
+            continue
+        s_px = size / n                                   # screen px per image px
+        per = abs(um.per_px(axis))
+        s_unit = s_px / per                               # screen px per unit
+        step = _nice_step(s_unit)
+        sub = step / 5 if (step / 5) * s_unit >= 4 else step / 2 if (step / 2) * s_unit >= 4 else step
+        a = um.to_unit((RULER - start) / s_px, axis)
+        b = um.to_unit((end - start) / s_px, axis)
+        lo, hi = min(a, b), max(a, b)
+        v = math.floor(lo / sub) * sub
+        k = 0
+        while v <= hi + sub and k < 4000:
+            k += 1
+            q = start + um.to_px(v, axis) * s_px
+            if RULER <= q <= end:
                 major = abs(v / step - round(v / step)) < 1e-6
                 p.setPen(tick)
-                p.drawLine(QtCore.QPointF(x, RULER - (8 if major else 4)), QtCore.QPointF(x, RULER))
+                if axis == "x":
+                    p.drawLine(QtCore.QPointF(q, RULER - (8 if major else 4)), QtCore.QPointF(q, RULER))
+                else:
+                    p.drawLine(QtCore.QPointF(RULER - (8 if major else 4), q), QtCore.QPointF(RULER, q))
                 if major:
-                    p.drawText(QtCore.QPointF(x + 2, 9), f"{v:g}")
+                    txt = f"{round(v, 6):g}"
+                    if axis == "x":
+                        p.drawText(QtCore.QPointF(q + 2, 9), txt)
+                    else:
+                        tw = p.fontMetrics().horizontalAdvance(txt)
+                        p.save()
+                        p.translate(9, q + 2 + tw)
+                        p.rotate(-90)
+                        p.drawText(QtCore.QPointF(0, 0), txt)
+                        p.restore()
             v += sub
-    # left
-    sy = rect.height() / max(1.0, img_h)
-    step = _nice_step(sy)
-    sub = step / 5 if step >= 5 else step
-    if sy > 0:
-        first = math.floor((RULER - rect.top()) / sy / sub) * sub
-        v = first
-        while True:
-            y = rect.top() + v * sy
-            if y > view_h:
-                break
-            if y >= RULER:
-                major = abs(v / step - round(v / step)) < 1e-6
-                p.setPen(tick)
-                p.drawLine(QtCore.QPointF(RULER - (8 if major else 4), y), QtCore.QPointF(RULER, y))
-                if major:
-                    txt = f"{v:g}"
-                    tw = p.fontMetrics().horizontalAdvance(txt)
-                    p.save()
-                    p.translate(9, y + 2 + tw)
-                    p.rotate(-90)
-                    p.drawText(QtCore.QPointF(0, 0), txt)
-                    p.restore()
-            v += sub
+    # the unit in the corner
+    lab = {"px": "px", "%": "%", "uv": "uv", "mm": "mm", "cm": "cm", "in": "in"}.get(um.unit, "")
     # image edges and the cursor
     edge = QtGui.QPen(QtGui.QColor(255, 214, 107, 160), 1)
     edge.setCosmetic(True)
@@ -263,6 +361,11 @@ def paint_rulers(p, rect, img_w, img_h, view_w, view_h, cursor=None):
         if cursor.y() >= RULER:
             p.drawLine(QtCore.QPointF(0, cursor.y()), QtCore.QPointF(RULER, cursor.y()))
     p.fillRect(QtCore.QRectF(0, 0, RULER, RULER), QtGui.QColor(30, 30, 33))
+    p.setPen(QtGui.QColor(120, 200, 235))
+    f2 = p.font()
+    f2.setPointSizeF(6.5)
+    p.setFont(f2)
+    p.drawText(QtCore.QRectF(0, 0, RULER, RULER), QtCore.Qt.AlignCenter, lab)
 
 
 # ------------------------------------------------------------------ settings panel
@@ -371,11 +474,44 @@ class OverlayPanel(QtWidgets.QDialog):
 
         self.ck_rulers = QtWidgets.QCheckBox("Rulers  (Ctrl+R) – drag from a ruler to make a guide")
         lay.addWidget(self.ck_rulers)
+        ur = QtWidgets.QHBoxLayout()
+        ur.addWidget(QtWidgets.QLabel("Units"))
+        self.cb_unit = QtWidgets.QComboBox()
+        for k_, n_ in UNITS:
+            self.cb_unit.addItem(n_, k_)
+        self.cb_unit.setToolTip("Units of the rulers and guides: pixels, percent of the image, UV 0–1,\n"
+                                "or millimetres / centimetres / inches at the print resolution (DPI)")
+        ur.addWidget(self.cb_unit)
+        ur.addWidget(QtWidgets.QLabel("DPI"))
+        self.sp_dpi = QtWidgets.QDoubleSpinBox()
+        self.sp_dpi.setRange(1, 4800)
+        self.sp_dpi.setDecimals(0)
+        self.sp_dpi.setToolTip("Print resolution used for mm / cm / inches when the file does not have one")
+        ur.addWidget(self.sp_dpi)
+        self.ck_dpi_auto = QtWidgets.QCheckBox("from the file")
+        self.ck_dpi_auto.setToolTip("Use the resolution stored in the image (PNG, TIFF, JPEG …) when it has one")
+        ur.addWidget(self.ck_dpi_auto)
+        self.lb_dpi = QtWidgets.QLabel()
+        self.lb_dpi.setStyleSheet("color:#999;")
+        ur.addWidget(self.lb_dpi)
+        ur.addStretch(1)
+        lay.addLayout(ur)
         hr = QtWidgets.QHBoxLayout()
         self.ck_guides = QtWidgets.QCheckBox("Show guides  (Ctrl+;)")
-        self.ck_lock = QtWidgets.QCheckBox("Lock guides")
+        self.ck_lock = QtWidgets.QCheckBox("Lock guides  (Ctrl+L)")
         hr.addWidget(self.ck_guides)
         hr.addWidget(self.ck_lock)
+        self.bt_gcol = QtWidgets.QToolButton()
+        self.bt_gcol.setText(" Colour")
+        self.bt_gcol.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.bt_gcol.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.bt_gcol.setToolTip("Colour of the guides")
+        gm = QtWidgets.QMenu(self.bt_gcol)
+        gm.aboutToShow.connect(lambda: (gm.clear(), fill_guide_colour_menu(
+            gm, self.ov, lambda: (self.main.overlays_changed(), self.load()), self)))
+        self.bt_gcol.setMenu(gm)
+        hr.addWidget(QtWidgets.QLabel("  Guides:"))
+        hr.addWidget(self.bt_gcol)
         hr.addStretch(1)
         lay.addLayout(hr)
         br = QtWidgets.QHBoxLayout()
@@ -404,14 +540,17 @@ class OverlayPanel(QtWidgets.QDialog):
         for w in (self.sp_rows, self.sp_cols, self.sp_action, self.sp_title, self.sp_custom, self.sl_mask,
                   self.sl_op):
             w.valueChanged.connect(self.apply)
-        for w in (self.cb_ratio, self.cb_colour):
+        for w in (self.cb_ratio, self.cb_colour, self.cb_unit):
             w.currentIndexChanged.connect(self.apply)
+        self.sp_dpi.valueChanged.connect(self.apply)
+        self.ck_dpi_auto.toggled.connect(self.apply)
 
     def load(self):
         s = self.ov.s
         ws = [self.ck_on, self.ck_center, self.ck_grid, self.ck_thirds, self.ck_golden, self.ck_diag, self.ck_safe,
               self.ck_aspect, self.ck_rulers, self.ck_guides, self.ck_lock, self.sp_rows, self.sp_cols,
-              self.sp_action, self.sp_title, self.sp_custom, self.sl_mask, self.sl_op, self.cb_ratio, self.cb_colour]
+              self.sp_action, self.sp_title, self.sp_custom, self.sl_mask, self.sl_op, self.cb_ratio, self.cb_colour,
+              self.cb_unit, self.sp_dpi, self.ck_dpi_auto]
         for w in ws:
             w.blockSignals(True)
         self.ck_on.setChecked(s["on"])
@@ -437,8 +576,20 @@ class OverlayPanel(QtWidgets.QDialog):
         self.ck_rulers.setChecked(s["rulers"])
         self.ck_guides.setChecked(s["guides_on"])
         self.ck_lock.setChecked(s["guides_locked"])
+        self.bt_gcol.setIcon(swatch(s.get("guide_colour", "#5fd7ff"), 14))
+        self.cb_unit.setCurrentIndex(max(0, self.cb_unit.findData(s.get("ruler_unit", "px"))))
+        self.sp_dpi.setValue(float(s.get("dpi", 300)))
+        self.ck_dpi_auto.setChecked(bool(s.get("dpi_auto", True)))
         for w in ws:
             w.blockSignals(False)
+        self._dpi_note()
+
+    def _dpi_note(self):
+        fd = self.main.viewer.file_dpi() if hasattr(self.main.viewer, "file_dpi") else None
+        phys = self.cb_unit.currentData() in PHYSICAL
+        for w in (self.sp_dpi, self.ck_dpi_auto, self.lb_dpi):
+            w.setEnabled(phys)
+        self.lb_dpi.setText(f"file: {fd:g} DPI" if fd else "file: no DPI")
 
     def apply(self, *_):
         any_on = any(w.isChecked() for w in (self.ck_center, self.ck_grid, self.ck_thirds, self.ck_golden,
@@ -458,14 +609,16 @@ class OverlayPanel(QtWidgets.QDialog):
                     custom_ratio=self.sp_custom.value(), mask=self.sl_mask.value() / 100.0,
                     colour=self.cb_colour.currentData(), opacity=self.sl_op.value() / 100.0,
                     rulers=self.ck_rulers.isChecked(), guides_on=self.ck_guides.isChecked(),
-                    guides_locked=self.ck_lock.isChecked())
+                    guides_locked=self.ck_lock.isChecked(), ruler_unit=self.cb_unit.currentData(),
+                    dpi=self.sp_dpi.value(), dpi_auto=self.ck_dpi_auto.isChecked())
+        self._dpi_note()
         self.main.overlays_changed()
 
 
 class GuideDialog(QtWidgets.QDialog):
     """Exact position of a guide (new or existing)."""
 
-    def __init__(self, parent, orient="v", pos=0.0, img_w=0, img_h=0, existing=False):
+    def __init__(self, parent, orient="v", pos=0.0, img_w=0, img_h=0, existing=False, um=None):
         super().__init__(parent)
         self.setWindowTitle("Guide")
         lay = QtWidgets.QFormLayout(self)
@@ -474,28 +627,33 @@ class GuideDialog(QtWidgets.QDialog):
         self.cb_o.addItem("Horizontal  (y)", "h")
         self.cb_o.setCurrentIndex(0 if orient == "v" else 1)
         lay.addRow("Orientation", self.cb_o)
+        self.um = um or UnitMap("px", img_w, img_h, 300)
+        ax = lambda: "x" if self.cb_o.currentData() == "v" else "y"
         self.sp = QtWidgets.QDoubleSpinBox()
-        self.sp.setRange(-100000, 100000)
-        self.sp.setDecimals(1)
-        self.sp.setSuffix(" px")
-        self.sp.setValue(pos)
+        self.sp.setRange(-1000000, 1000000)
+        self.sp.setDecimals({"px": 1, "%": 3, "uv": 5, "mm": 2, "cm": 3, "in": 4}[self.um.unit])
+        self.sp.setSuffix({"px": " px", "%": " %", "uv": "", "mm": " mm", "cm": " cm", "in": " in"}[self.um.unit])
+        self.sp.setValue(self.um.to_unit(pos, ax()))
         lay.addRow("Position", self.sp)
         self.img = (img_w, img_h)
+        self._ax = ax
         hint = QtWidgets.QLabel()
         hint.setStyleSheet("color:#999;")
         lay.addRow("", hint)
         cr = QtWidgets.QHBoxLayout()
         b = QtWidgets.QPushButton("Centre")
         b.setToolTip("Put the guide in the middle of the image")
-        b.clicked.connect(lambda: self.sp.setValue((self.img[0] if self.cb_o.currentData() == "v" else self.img[1]) / 2))
+        b.clicked.connect(lambda: self.sp.setValue(self.um.to_unit(
+            (self.img[0] if self.cb_o.currentData() == "v" else self.img[1]) / 2, self._ax())))
         cr.addWidget(b)
         cr.addStretch(1)
         lay.addRow("", cr)
 
         def upd():
-            n = img_w if self.cb_o.currentData() == "v" else img_h
-            hint.setText(f"0 = {'left' if self.cb_o.currentData() == 'v' else 'top'} edge, "
-                         f"{n:g} = {'right' if self.cb_o.currentData() == 'v' else 'bottom'} edge")
+            v = self.cb_o.currentData() == "v"
+            n = img_w if v else img_h
+            a, b = self.um.text(0, self._ax()), self.um.text(n, self._ax())
+            hint.setText(f"{a} = {'left' if v else 'top'} edge, {b} = {'right' if v else 'bottom'} edge")
         self.cb_o.currentIndexChanged.connect(upd)
         upd()
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
@@ -513,4 +671,5 @@ class GuideDialog(QtWidgets.QDialog):
         self.accept()
 
     def value(self):
-        return self.cb_o.currentData(), self.sp.value()
+        """(orientation, position in image pixels)."""
+        return self.cb_o.currentData(), round(self.um.to_px(self.sp.value(), self._ax()), 3)

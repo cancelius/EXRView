@@ -1,5 +1,132 @@
 # Changelog
 
+## 1.69.3
+- 3D: P shows / hides the pivots (Model ▸ Show pivots); with images P stays the 360° view
+
+## 1.69.2
+- 3D: under the Pivot label, how far it is from 0, 0, 0 along X / Y / Z, in the units in use (the dashed line to 0, 0, 0 is where Move to 0, 0, 0 takes the model)
+
+## 1.69.1
+- Fix: with Show pivots on, a newly opened model did not show its pivot until a pivot command was used
+
+## 1.69.0
+- 3D grid at the world's 0 (Y = 0), centred on 0, 0, 0 with the axes – as in 3ds Max / Blender; Ctrl+B (Drop to origin) puts the model on it. The arrow of the Grid button switches back to "Grid under the model" (remembered)
+
+## 1.68.4
+- 3D: the pivot and the world axes are told apart – the pivot is labelled "Pivot" (or "Pivot (at 0, 0, 0)"), the long axes "World 0, 0, 0" where they meet, and a dashed line joins the pivot to 0, 0, 0 when they are apart (Move to 0, 0, 0 brings it along that line)
+
+## 1.68.3
+- Fix: in a model with one object the whole-model pivot and the object's pivot were two different points – after Model ▸ Move to 0, 0, 0 the selected object's gizmo could stay in its old place; they are now one and the same
+- Fix: objects' own pivots always move along when the whole model is moved (before, an object first selected after the move could show its pivot where it was)
+
+## 1.68.2
+- About: up to date – images and 3D features (tileable textures, rulers and guides, asset preview, turntable …), Pillow / ffmpeg versions, and all current shortcuts (3D: D display mode, Q / W / E / R gizmo, H hide, Ctrl+B, Ctrl+Shift+P / T …)
+- README: missing shortcuts added to the tables
+
+## 1.68.1
+- Turntable: GIF / WebP work without Pillow too (made with ffmpeg then); formats that cannot be made are reported before rendering starts, not after the MP4 is written
+
+## 1.68.0
+- Turntable (3D: Save view ▾ ▸ Turntable…, Ctrl+Shift+T): camera goes round (light stays on the object) or object turns (studio light); frames, fps, direction, camera height, start angle; square / 16:9 / 9:16 sizes; transparent / one colour / gradient background; object fills the frame in every frame
+- Saves MP4, animated GIF, animated WebP, PNG sequence and / or a sprite sheet (+ .txt with columns, rows, fps); next to the model or in a folder; Folder… for every model in a folder
+- New library: Pillow (for GIF / WebP) – run install.bat again
+
+## 1.67.0
+- Asset preview (3D: Save view ▾ ▸ Asset preview…, Ctrl+Shift+P): square thumbnail 256 – 2048 px, transparent / one colour / gradient background, 3/4 view from above, front or current view, object filling the frame with a margin, base colour textures
+- Saved next to the model with the same name (Chair.fbx → Chair.png) or anywhere; **Folder…** makes previews for every model in a folder and its subfolders, skipping ones that already have a picture; a model's own textures are never replaced
+
+## 1.66.0
+- Tileable texture window: **Channel** – show / save one channel as grey; packed maps named (ORM, ARM, RMA … by file name or the Maps layout; glTF Roughness / Metallic as Occlusion / Roughness / Metallic)
+- **Save channels separately…** – splits a packed map into grey textures (T_Rock_ORM → T_Rock_Roughness, T_Rock_Metallic …); flat channels skipped
+
+## 1.65.2
+- Fix: the Tile… button was missing from the top bar in 3D mode (Ctrl+T worked)
+
+## 1.65.1
+- Ctrl+Alt edge snapping: Ctrl / Alt are read from the keyboard directly (not only from the mouse event); the picture's own border counts as an edge; works when the mouse is beside the picture; search ±20 px; the status bar says whether an edge was found
+
+## 1.65.0
+- Ctrl+Alt while dragging a guide or the ruler 0: snaps to the nearest edge in the picture (within about 16 screen px) – colour edges and, stronger, transparency edges; the line sits exactly between the two pixels
+
+## 1.64.0
+- Tileable textures – Tile… in the top bar (Ctrl+T), in images and in 3D (any texture of the model):
+  - Repeat preview 1×1 … 4×4 with tile borders, zoom and pan
+  - Offset by half (edges meet in the middle)
+  - Make seamless: edges blended with the texture shifted by half, adjustable blend width
+  - Save… at full resolution as a new file, same format and bit depth or PNG / TIFF / JPEG / EXR / TGA
+
+## 1.63.0
+- Guide colour: Yellow, White, Cyan, Magenta, Green, Red, Black or any custom colour – in the Overlays window (Guides: Colour), Overlays ▸ Guide colour, and the right-click menus of a guide and of the rulers
+
+## 1.62.7
+- Shift while moving the compare wipe line: it sticks to the nearest guide (vertical and horizontal, within 30 px)
+
+## 1.62.6
+- Fix: the compare wipe line could not be dragged when it lay on a locked guide; a locked guide no longer blocks it
+
+## 1.62.5
+- Alt while dragging a guide: it jumps exactly to the image centre
+
+## 1.62.4
+- Alt while moving the ruler 0: it jumps exactly to the image centre
+
+## 1.62.3
+- Fit leaves room for the rulers when they are on, so the image is no longer hidden under them; showing / hiding the rulers refits
+
+## 1.62.2
+- Ctrl+L locks / unlocks the guides (also shown in Overlays ▸ Lock guides and the Overlays window); the status bar says which
+
+## 1.62.1
+- Moving the ruler 0 steps like the guides: 1 unit, Shift 10, Ctrl+Shift 100, Ctrl 0.1 (counted from the image corner); its position is shown while dragging
+
+## 1.62.0
+- Ruler 0 can be moved, as in Photoshop: drag from the corner where the rulers meet and drop where the 0 should be (Ctrl: sub-pixel). Values left of and above it are negative
+- Double-click the corner (or right-click a ruler ▸ Reset the 0) puts it back at the image corner
+- The 0 belongs to the sequence like the guides: kept in sessions, reset when another sequence is opened
+
+## 1.61.1
+- Right-click a ruler: its units (pixels, percent, UV, mm, cm, inches), DPI from the file on / off, Set DPI…, Hide rulers
+
+## 1.61.0
+- Rulers and guides in other units: pixels, percent, UV 0–1, millimetres, centimetres or inches (Overlays window, or Overlays ▸ Ruler units); the unit is shown in the ruler corner
+- mm / cm / inches use the print resolution stored in the file (PNG, TIFF, JPEG …) – or the DPI set in the Overlays window when the file has none, or when "from the file" is off
+- The guide position while dragging, the exact-position window and the steps (no key / Shift / Ctrl + Shift / Ctrl) follow the units – e.g. 1 / 10 / 100 / 0.1 mm
+
+## 1.60.4
+- Fixed: right-clicking a toolbar showed a menu that could hide every toolbar with no way to get them back (only a restart did); that menu is gone
+
+## 1.60.3
+- Images: Print and PDF are one button in the top bar – click: Print; the arrow: Print, PDF (Ctrl+P as before)
+
+## 1.60.2
+- Guides belong to the open sequence: a newly opened sequence starts without them (before, the guides of the last sequence stayed); session and look files keep them, renaming keeps them
+- Fixed: a horizontal guide dragged onto the left ruler was not deleted (now either ruler deletes any guide)
+
+## 1.60.1
+- Guides: over a locked guide the cursor shows "not allowed", and trying to drag it says in the status bar that guides are locked and how to unlock them (the click no longer scrubs frames)
+
+## 1.60.0
+- Guides: easier to grab – a wider hit area (8 px), and with Ctrl or Shift held the nearest guide is grabbed from up to about 40 px away (no frame scrubbing then); the step keys work at once (Shift 10 px, Ctrl + Shift 100 px, Ctrl 0.1 px)
+
+## 1.59.1
+- Guides: while dragging, Shift moves in steps of 10 px, Ctrl + Shift in 100 px and Ctrl in 0.1 px (Shift used to mean 0.1 px); whole pixels without a key
+
+## 1.59.0
+- 3D: Colour button next to Display – the model's colour where no texture is shown (textures off, or none): the material colour from the file, light / mid / dark grey, clay, blue-grey or any other; makes Check model highlights and UV seams easier to see; remembered
+
+## 1.58.1
+- README: new Blender screenshot (FBX for Blender: scale 1)
+
+## 1.58.0
+- FBX export: "FBX for" – Z up in centimetres (3ds Max, Unreal), Z up in metres (Blender), Y up in centimetres (Maya) or Y up in metres (Unity), so each program imports objects at 100 % scale (Blender showed 0.01 with centimetres)
+- README: screenshots of an exported FBX in 3ds Max and Blender
+
+## 1.57.3
+- Fixed: the UV checker window stayed open after leaving 3D (e.g. opening a sequence)
+
+## 1.57.2
+- README: screenshots of the UV map, Check model, UV checker settings and A|B compare
+
 ## 1.57.1
 - Authors in About, README and LICENSE: cancelius and Claude (Anthropic)
 

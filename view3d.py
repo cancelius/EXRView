@@ -31,6 +31,7 @@ FRAG = """
 uniform sampler2D tex;
 uniform int hasTex;
 uniform int texChan;       // -1 all channels, 0..3: show one channel (R, G, B, A) as grey
+uniform vec3 lightDir;     // key light direction in view space
 uniform vec3 color;
 uniform int mode;          // 0 lit, 1 normals, 2 flat colour (wire / grid)
 uniform float alpha;
@@ -53,7 +54,7 @@ void main() {
         base *= pow(tc, vec3(2.2));
     }
     vec3 V = normalize(-vPos);
-    vec3 L = normalize(vec3(0.45, 0.65, 0.6));      // key light, fixed to the camera
+    vec3 L = normalize(lightDir);                   // key light in view space (normally fixed to the camera)
     float d = max(dot(n, L), 0.0);
     float hemi = 0.5 + 0.5 * n.y;
     vec3 amb = mix(vec3(0.07, 0.07, 0.08), vec3(0.30, 0.31, 0.34), hemi);
@@ -63,6 +64,21 @@ void main() {
     gl_FragColor = vec4(pow(lin, vec3(1.0 / 2.2)), alpha);
 }
 """
+
+def _tag(painter, x, y, text, colour):
+    """A small label on a dark plate, readable over a light model too."""
+    from PySide6 import QtCore, QtGui
+    fm = painter.fontMetrics()
+    r = QtCore.QRectF(x, y, fm.horizontalAdvance(text) + 10, fm.height() + 4)
+    painter.setPen(QtCore.Qt.NoPen)
+    painter.setBrush(QtGui.QColor(20, 20, 24, 185))
+    painter.drawRoundedRect(r, 3, 3)
+    painter.setBrush(QtCore.Qt.NoBrush)
+    painter.setPen(colour)
+    painter.drawText(r, QtCore.Qt.AlignCenter, text)
+
+
+LIGHT_VIEW = (0.45, 0.65, 0.6)       # the key light, fixed to the camera
 
 DISPLAY_MODES = ["Shaded", "Shaded + Wire", "Wireframe", "Normals", "X-Ray", "Bounding box",
                  "Shaded + Bounding box"]
@@ -145,6 +161,8 @@ class ModelRenderer:
         self.heat, self._heat_gpu, self._heat_dirty = [], [], False   # texel density heatmap triangles
         self.dirty_meshes = set()       # meshes whose vertices changed (gizmo): their buffers are refilled
         self.overlay_cb = None          # extra 2D drawing over the view (the gizmo)
+        self.light_view = None          # key light in view space; None: the usual one fixed to the camera
+        self.grid_world = True          # True: the grid lies at the world's 0 (Y = 0); False: under the model
         self.grid_label = ""
         self.z_up = False
         self.yaw, self.pitch, self.dist = math.radians(35), math.radians(20), 5.0
@@ -484,8 +502,9 @@ class ModelRenderer:
     def _material_texture(self, mi):
         """(GL texture or None, colour factor) for a material with the chosen map."""
         mat = self.model.materials[mi]
+        base = getattr(self, "shade_color", None) or mat.color      # the colour where no texture is shown
         if not self.use_textures:
-            return None, mat.color
+            return None, base
         if self.map_name.startswith(CHECKER_PREFIX):
             return self._checker_tex(), (1.0, 1.0, 1.0)
         if self.map_name.startswith(PICTURE_PREFIX):
@@ -493,7 +512,7 @@ class ModelRenderer:
         tex = self.textures.get(mi, {}).get(self.map_name)
         if self.map_name != "Base colour":
             return tex, ((1.0, 1.0, 1.0) if tex else (0.5, 0.5, 0.5))   # data maps: no colour tint
-        return tex, mat.color
+        return tex, (mat.color if tex else base)
 
     def model_matrix(self):
         return Z_UP_TO_Y_UP if self.z_up else np.identity(4, np.float32)
@@ -631,11 +650,30 @@ class ModelRenderer:
         if not marks:
             return
         L = 26.0
+        z = self._project([0.0, 0.0, 0.0])                     # the world's 0, 0, 0 on screen
+        f = painter.font()
+        f.setBold(False)
+        f.setPointSizeF(8.5)
+        painter.setFont(f)
         for p, label in marks:
             o = self._project(p)
             if not o:
                 continue
             ox, oy = o[0] / dpr, o[1] / dpr
+            at_zero = float(np.linalg.norm(np.asarray(p, np.float64))) <= max(1e-9, self.radius * 1e-4)
+            if z and not at_zero:
+                # a dashed line to 0, 0, 0: Move to 0, 0, 0 brings the pivot along it to the world axes
+                pen = QtGui.QPen(QtGui.QColor(255, 158, 38, 150), 1.2, QtCore.Qt.DashLine)
+                painter.setPen(pen)
+                painter.drawLine(QtCore.QPointF(z[0] / dpr, z[1] / dpr), QtCore.QPointF(ox, oy))
+                if len(marks) == 1:              # how far the pivot is from 0, 0, 0, along each axis
+                    fmt = getattr(self, "length_fmt", None) or (lambda v: f"{v:.4g}")
+                    pp = np.asarray(p, np.float64)
+                    parts = [f"{n} {fmt(float(v))}" for n, v in zip("XYZ", pp) if abs(v) > self.radius * 1e-4]
+                    if parts:
+                        fh = painter.fontMetrics().height() + 4           # right under the Pivot label
+                        _tag(painter, ox + 8, oy + 6 + fh + 3, "from 0, 0, 0:  " + "   ".join(parts),
+                             QtGui.QColor(255, 190, 110))
             step = self.radius * 0.05
             for i, col in enumerate(AXIS_COLORS):
                 e = np.array(p, np.float64).copy()
@@ -656,6 +694,8 @@ class ModelRenderer:
             if label and label != "pivot":
                 painter.setPen(QtGui.QColor(230, 230, 230))
                 painter.drawText(QtCore.QPointF(ox + 7, oy + 14), label)
+            elif label == "pivot":
+                _tag(painter, ox + 8, oy + 6, "Pivot  (at 0, 0, 0)" if at_zero else "Pivot", QtGui.QColor(255, 190, 110))
 
     def _paint_selection_label(self, painter, w, h, dpr):
         """The selected object's name in a small orange tag above it (kept inside the view)."""
@@ -712,6 +752,18 @@ class ModelRenderer:
                 if p:
                     painter.setPen(qc[i])
                     painter.drawText(QtCore.QPointF(p[0] / dpr - 4 * scale, p[1] / dpr + 4 * scale), name)
+            o0 = self._project([0.0, 0.0, 0.0])
+            marks = getattr(self, "pivot_marks", None) or []
+            piv_here = any(float(np.linalg.norm(np.asarray(mp, np.float64))) <= max(1e-9, self.radius * 1e-4)
+                           for mp, _l in marks)
+            if o0 and not piv_here:          # the long axes are the world's: say so where they meet
+                f0 = painter.font()
+                f0.setBold(False)
+                f0.setPointSizeF(8.5 * scale)
+                painter.setFont(f0)
+                _tag(painter, o0[0] / dpr + 6 * scale, o0[1] / dpr - 22 * scale, "World 0, 0, 0",
+                     QtGui.QColor(215, 217, 222))
+                painter.setFont(f)
         if not gizmo:
             return
         self._paint_box_sizes(painter, dpr)
@@ -847,7 +899,11 @@ class ModelRenderer:
 
     def _build_grid(self):
         lo, hi = self.world_bounds()
-        size = max(hi[0] - lo[0], hi[2] - lo[2]) * 1.6
+        if self.grid_world:              # centred on 0, 0, 0 and reaching past the model, wherever it is
+            reach = max(abs(lo[0]), abs(hi[0]), abs(lo[2]), abs(hi[2]), (hi[1] - lo[1]) / 2, 1e-6)
+            size = reach * 2 * 1.25
+        else:
+            size = max(hi[0] - lo[0], hi[2] - lo[2]) * 1.6
         if self.mpu:
             # grid cells in round real-world sizes: 1 mm, 1 cm, 10 cm, 1 m, 10 m ...
             step_m = 10 ** math.floor(math.log10(max(size * self.mpu / 10, 1e-9)))
@@ -858,10 +914,27 @@ class ModelRenderer:
             step = 10 ** math.floor(math.log10(max(size / 10, 1e-9)))
             self.grid_label = f"{step:g} unit" + ("" if step == 1 else "s")
         self.grid_step = step
-        n = int(math.ceil(size / step / 2))
-        cx = round(self.target[0] / step) * step
-        cz = round(self.target[2] / step) * step
-        y = lo[1]
+        if self.grid_world:
+            # cells sized from the model, not from how far it is from 0, 0, 0
+            msize = max(hi[0] - lo[0], hi[2] - lo[2]) * 1.6
+            if self.mpu:
+                step_m = 10 ** math.floor(math.log10(max(msize * self.mpu / 10, 1e-9)))
+                step = step_m / self.mpu
+                from model3d import format_length
+                self.grid_label = format_length(step_m)
+            else:
+                step = 10 ** math.floor(math.log10(max(msize / 10, 1e-9)))
+                self.grid_label = f"{step:g} unit" + ("" if step == 1 else "s")
+            self.grid_step = step
+            n = int(math.ceil(size / step / 2))
+            n = min(n, 400)                         # a model far from 0: at most 800 cells across
+            cx = cz = 0.0
+            y = 0.0
+        else:
+            n = int(math.ceil(size / step / 2))
+            cx = round(self.target[0] / step) * step
+            cz = round(self.target[2] / step) * step
+            y = lo[1]
         lines = []
         for k in range(-n, n + 1):
             lines += [(cx + k * step, y, cz - n * step), (cx + k * step, y, cz + n * step),
@@ -903,6 +976,8 @@ class ModelRenderer:
         # clip planes from the whole model (and its ground grid), not from the last Fit: after fitting a
         # small object or panning away, nearby parts of the model must not be cut off
         lo_w, hi_w = self.world_bounds()
+        if self.grid_world and self.show_grid:           # the grid at 0, 0, 0 must not be cut off
+            lo_w, hi_w = np.minimum(lo_w, 0.0), np.maximum(hi_w, 0.0)
         c_w = (lo_w + hi_w) / 2.0
         R_w = max(1e-6, float(np.linalg.norm(hi_w - lo_w)) / 2) * 2.2      # the grid reaches past the model
         d_w = float(np.linalg.norm(self._eye() - c_w))
@@ -918,6 +993,8 @@ class ModelRenderer:
         GL.glUseProgram(p)
         loc = lambda n: GL.glGetUniformLocation(p, n)
         GL.glUniform1i(loc("texChan"), int(self.tex_chan))
+        GL.glUniform3f(loc("lightDir"), *[float(x) for x in (self.light_view if self.light_view is not None
+                                                              else LIGHT_VIEW)])
         GL.glUniformMatrix4fv(loc("mvp"), 1, GL.GL_TRUE, mvp)
         GL.glUniformMatrix4fv(loc("mv"), 1, GL.GL_TRUE, mv)
         GL.glUniform1i(loc("tex"), 0)

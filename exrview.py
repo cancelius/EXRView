@@ -32,7 +32,7 @@ import model_export
 import gizmo
 
 APP_NAME = "EXR View"
-VERSION = "1.57.1"
+VERSION = "1.69.3"
 
 IMG_PATTERNS = " ".join("*" + x for x in sorted(core.IMAGE_EXTS)) + " *.EXR"
 VIDEO_PATTERNS = " ".join("*" + x for x in sorted(core.VIDEO_EXTS))
@@ -440,8 +440,10 @@ class Viewer(QOpenGLWidget):
             return
         dw, dh = self.disp_size()
         W, H = self.width() * self._dpr(), self.height() * self._dpr()
-        self.zoom = max(1e-4, min(W / dw, H / dh))
-        self.pan = QtCore.QPointF(0, 0)
+        ov = self.overlays
+        r = overlays.RULER * self._dpr() if (ov is not None and ov.s.get("rulers")) else 0.0
+        self.zoom = max(1e-4, min((W - r) / dw, (H - r) / dh))     # rulers on: fit the space beside them
+        self.pan = QtCore.QPointF(r / 2, r / 2)
         self.fit_mode = True
         self.zoomChanged.emit(self.zoom)
         self.update()
@@ -667,10 +669,29 @@ class Viewer(QOpenGLWidget):
         if not pano:
             overlays.paint_guides(p, ov, rects, iw, ih, vw, vh, self.guide_drag)
             if ov.s["rulers"]:
-                overlays.paint_rulers(p, rects[0], iw, ih, vw, vh, self.mouse_pos)
+                um = self.unit_map()
+                overlays.paint_rulers(p, rects[0], iw, ih, vw, vh, self.mouse_pos, um)
+                if getattr(self, "origin_drag", False) and self.mouse_pos is not None:
+                    pen = QtGui.QPen(QtGui.QColor(120, 200, 235, 220), 1, QtCore.Qt.DashLine)
+                    pen.setCosmetic(True)
+                    p.setPen(pen)
+                    mp = self.mouse_pos
+                    ox, oy = self._origin_value(mp.x(), mp.y(), QtWidgets.QApplication.queryKeyboardModifiers())
+                    r0 = rects[0]
+                    sx = r0.left() + ox / max(1e-6, iw) * r0.width()     # snapped spot on screen
+                    sy = r0.top() + oy / max(1e-6, ih) * r0.height()
+                    p.drawLine(QtCore.QPointF(sx, overlays.RULER), QtCore.QPointF(sx, vh))
+                    p.drawLine(QtCore.QPointF(overlays.RULER, sy), QtCore.QPointF(vw, sy))
+                    um0 = overlays.UnitMap(um.unit, iw, ih, um.dpi)
+                    txt = f"0 at  x {round(um0.to_unit(ox, 'x'), 4):g}   y {round(um0.to_unit(oy, 'y'), 4):g} {um.unit}"
+                    fm = p.fontMetrics()
+                    box = QtCore.QRectF(sx + 8, sy - 10 - fm.height(), fm.horizontalAdvance(txt) + 10, fm.height() + 4)
+                    p.fillRect(box, QtGui.QColor(20, 20, 22, 220))
+                    p.setPen(QtGui.QColor(255, 255, 255))
+                    p.drawText(box, QtCore.Qt.AlignCenter, txt)
                 if self.guide_drag is not None and self.guide_drag < len(ov.guides):
                     o, pos = ov.guides[self.guide_drag]
-                    txt = f"{'x' if o == 'v' else 'y'} {pos:g}"
+                    txt = f"{'x' if o == 'v' else 'y'} {um.text(pos, 'x' if o == 'v' else 'y')}"
                     mp = self.mouse_pos or QtCore.QPointF(40, 40)
                     fm = p.fontMetrics()
                     r = QtCore.QRectF(mp.x() + 12, mp.y() + 12, fm.horizontalAdvance(txt) + 10, fm.height() + 4)
@@ -679,11 +700,82 @@ class Viewer(QOpenGLWidget):
                     p.drawText(r, QtCore.Qt.AlignCenter, txt)
         p.end()
 
+    def _ruler_menu(self, gpos):
+        ov = self.overlays
+        main = self.window()
+        menu = QtWidgets.QMenu(self)
+        hdr = menu.addAction("Ruler units")
+        hdr.setEnabled(False)
+        cur = ov.s.get("ruler_unit", "px")
+        for k, n in overlays.UNITS:
+            a = menu.addAction("    " + n)
+            a.setCheckable(True)
+            a.setChecked(cur == k)
+            a.triggered.connect(lambda _=False, k=k: (ov.set(ruler_unit=k), self._overlays_refresh(main)))
+        menu.addSeparator()
+        fd = self.file_dpi()
+        auto = bool(ov.s.get("dpi_auto", True))
+        a = menu.addAction(f"DPI from the file ({fd:g})" if fd else "DPI from the file (this file has none)")
+        a.setCheckable(True)
+        a.setChecked(auto)
+        a.triggered.connect(lambda on: (ov.set(dpi_auto=bool(on)), self._overlays_refresh(main)))
+        a = menu.addAction(f"Set DPI…  (now {float(ov.s.get('dpi', 300)):g})")
+        a.triggered.connect(lambda: self._ask_dpi(main))
+        menu.addSeparator()
+        gc = menu.addMenu(overlays.swatch(ov.s.get("guide_colour", "#5fd7ff")), "Guide colour")
+        overlays.fill_guide_colour_menu(gc, ov, lambda: self._overlays_refresh(main), self)
+        a = menu.addAction("Reset the 0 to the image corner  (double-click the corner)")
+        a.setEnabled(ov.origin is not None)
+        a.triggered.connect(self.reset_ruler_origin)
+        menu.addAction("Hide rulers\tCtrl+R").triggered.connect(
+            lambda: (ov.set(rulers=False), self._overlays_refresh(main)))
+        menu.exec(gpos)
+
+    def _ask_dpi(self, main):
+        ov = self.overlays
+        v, ok = QtWidgets.QInputDialog.getDouble(self, "Print resolution", "DPI (used for mm / cm / inches when "
+                                                 "the file has none):", float(ov.s.get("dpi", 300)), 1, 4800, 0)
+        if ok:
+            ov.set(dpi=v)
+            self._overlays_refresh(main)
+
+    def _overlays_refresh(self, main):
+        if hasattr(main, "overlays_changed"):
+            main.overlays_changed()
+        self.update()
+
+    def file_dpi(self):
+        """Print resolution of the image on screen (from its file), or None."""
+        src = getattr(self, "dpi_source", None)
+        try:
+            return src() if src else None
+        except Exception:
+            return None
+
+    def unit_map(self):
+        """Pixels <-> the ruler units chosen in Overlays (DPI from the file or the one set there)."""
+        ov = self.overlays
+        iw, ih = self.img_dims()
+        s = ov.s if ov is not None else {}
+        dpi = (self.file_dpi() if s.get("dpi_auto", True) else None) or float(s.get("dpi", 300))
+        return overlays.UnitMap(s.get("ruler_unit", "px"), iw, ih, dpi, getattr(ov, "origin", None))
+
+    def _image_px_at(self, mx, my):
+        """Image pixel (x, y) under the logical point (mx, my), on the first image."""
+        iw, ih = self.img_dims()
+        r = self.image_rects()[0]
+        return ((mx - r.left()) / max(1e-6, r.width()) * iw, (my - r.top()) / max(1e-6, r.height()) * ih)
+
+    def reset_ruler_origin(self):
+        if self.overlays is not None and self.overlays.origin is not None:
+            self.overlays.origin = None
+            self.update()
+
     def _guide_tools(self):
         return (self.overlays is not None and self.model is None and not self.pano and self.frame is not None)
 
-    def guide_at(self, mx, my):
-        """Index of the guide under the mouse, or None."""
+    def guide_at(self, mx, my, reach=None):
+        """Index of the guide under the mouse (within reach logical px), or None."""
         ov = self.overlays
         if not self._guide_tools() or not ov.s["guides_on"] or not ov.guides:
             return None
@@ -693,11 +785,13 @@ class Viewer(QOpenGLWidget):
             for r in self.image_rects():
                 v = overlays.guide_screen_pos(o, pos, r, iw, ih)
                 d = abs((mx if o == "v" else my) - v)
-                if d <= overlays.GUIDE_HIT and (best is None or d < best[0]):
+                if d <= (reach or overlays.GUIDE_HIT) and (best is None or d < best[0]):
                     best = (d, k)
         return best[1] if best else None
 
-    def _guide_value(self, o, mx, my, exact=False):
+    def _guide_value(self, o, mx, my, step=1.0):
+        """Guide position in image pixels, snapped to step × the base step of the ruler units
+        (pixels: 0.1, 1, 10 or 100 px; mm: 0.1, 1, 10, 100 mm …)."""
         iw, ih = self.img_dims()
         rects = self.image_rects()
         r = rects[-1] if (len(rects) > 1 and mx >= rects[1].left()) else rects[0]
@@ -705,7 +799,110 @@ class Viewer(QOpenGLWidget):
             v = (mx - r.left()) / max(1e-6, r.width()) * iw
         else:
             v = (my - r.top()) / max(1e-6, r.height()) * ih
-        return round(v, 1) if exact else float(round(v))
+        um = self.unit_map()
+        ax = "x" if o == "v" else "y"
+        st = overlays.BASE_STEP.get(um.unit, 1.0) * step
+        u = round(um.to_unit(v, ax) / st) * st
+        return round(um.to_px(u, ax), 3)
+
+    def _edge_at(self, axis, mx, my):
+        """Image px of the strongest edge in the picture near the mouse, for a guide along axis
+        ("x": a vertical line, "y": a horizontal one), or None. Edges sit between two pixels;
+        transparency edges count more than colour edges."""
+        fr = self.frame
+        if not fr or fr.pixels is None:
+            return None
+        px = fr.pixels
+        ph, pw = px.shape[:2]
+        iw, ih = self.img_dims()
+        r = self.image_rects()[0]
+        if r.width() <= 0 or r.height() <= 0:
+            return None
+        u0, v0, u1, v1 = self.eye
+        sx, sy = pw / max(1.0, fr.full_width), ph / max(1.0, fr.full_height)   # proxy: fewer pixels
+        ix = (mx - r.left()) / r.width() * iw                  # image px under the mouse
+        iy = (my - r.top()) / r.height() * ih
+        spp = iw / r.width()                                   # image px per screen px
+        reach, side = max(2.0, 20 * spp), max(3.0, 40 * spp)   # search ±20 px, look ±40 px along the line
+        here, along, n_here, n_along = (ix, iy, iw, ih) if axis == "x" else (iy, ix, ih, iw)
+        # the image's own border counts as an edge too
+        border = min((0.0, n_here), key=lambda b: abs(b - here))
+        a0, a1 = here - reach, here + reach
+        # look along the line near the mouse – moved inside the picture when the mouse is beside it
+        b0, b1 = along - side, along + side
+        if b1 > n_along:
+            b0, b1 = n_along - 2 * side, n_along
+        if b0 < 0:
+            b0, b1 = 0.0, min(n_along, 2 * side)
+        if axis == "x":
+            b0, b1, a0, a1 = b0, b1, a0, a1
+        # to pixel indices of the (maybe proxy) frame
+        ox, oy = u0 * fr.full_width, v0 * fr.full_height
+        if axis == "x":
+            c0, c1 = int(max(0, (ox + a0) * sx)), int(min(pw - 1, (ox + a1) * sx))
+            r0, r1 = int(max(0, (oy + b0) * sy)), int(min(ph, (oy + b1) * sy) + 1)
+            if c1 - c0 < 1 or r1 - r0 < 1:
+                return None
+            blk = np.asarray(px[r0:r1, c0:c1 + 1], np.float32)
+            d = np.diff(blk, axis=1)                           # between column k and k+1
+        else:
+            r0, r1 = int(max(0, (oy + a0) * sy)), int(min(ph - 1, (oy + a1) * sy))
+            c0, c1 = int(max(0, (ox + b0) * sx)), int(min(pw, (ox + b1) * sx) + 1)
+            if r1 - r0 < 1 or c1 - c0 < 1:
+                return None
+            blk = np.asarray(px[r0:r1 + 1, c0:c1], np.float32)
+            d = np.diff(blk, axis=0)
+        n = blk.shape[2]
+        col = np.abs(d[..., :min(3, n)] if n >= 3 else d[..., :1])
+        col = np.minimum(col, 4.0).mean(axis=2)                # bright HDR spots do not take over
+        score = col
+        if n in (2, 4):
+            score = col + 3.0 * np.abs(d[..., -1])             # alpha edge: the shape's outline
+        prof = score.sum(axis=0) if axis == "x" else score.sum(axis=1)
+        near_border = abs(border - here) <= reach
+        if prof.size == 0 or float(prof.max()) <= 1e-6:
+            return float(border) if near_border else None
+        k = int(np.argmax(prof))
+        if near_border:
+            pos_k = ((c0 if axis == "x" else r0) + k + 1) / (sx if axis == "x" else sy) - (ox if axis == "x" else oy)
+            if abs(border - here) < abs(pos_k - here):
+                return float(border)                           # the picture's border is nearer
+        if axis == "x":
+            edge_px = (c0 + k + 1) / sx - ox                   # the boundary after column k
+            return float(min(iw, max(0.0, round(edge_px, 3))))
+        edge_px = (r0 + k + 1) / sy - oy
+        return float(min(ih, max(0.0, round(edge_px, 3))))
+
+    def _edge_note(self, found):
+        w = self.window()
+        if hasattr(w, "statusBar"):
+            w.statusBar().showMessage("Ctrl+Alt: snapped to an edge in the picture" if found is not None else
+                                      "Ctrl+Alt: no edge in the picture within 20 px of the mouse", 1500)
+
+    def _origin_value(self, mx, my, mods):
+        """Where the rulers' 0 goes for the mouse at (mx, my): steps like the guides,
+        counted from the image corner (Shift ×10, Ctrl+Shift ×100, Ctrl ×0.1); Alt: the image centre."""
+        if mods & QtCore.Qt.AltModifier and mods & QtCore.Qt.ControlModifier:   # Ctrl+Alt: picture edges
+            ov = self.overlays
+            keep, ov.origin = ov.origin, None
+            try:
+                ex, ey = self._edge_at("x", mx, my), self._edge_at("y", mx, my)
+                self._edge_note(ex if ex is not None else ey)
+                return (ex if ex is not None else self._guide_value("v", mx, my),
+                        ey if ey is not None else self._guide_value("h", mx, my))
+            finally:
+                ov.origin = keep
+        if mods & QtCore.Qt.AltModifier:                 # Alt: exactly the image centre
+            iw, ih = self.img_dims()
+            return (iw / 2.0, ih / 2.0)
+        ctrl, shift = bool(mods & QtCore.Qt.ControlModifier), bool(mods & QtCore.Qt.ShiftModifier)
+        step = 100.0 if (ctrl and shift) else 10.0 if shift else 0.1 if ctrl else 1.0
+        ov = self.overlays
+        keep, ov.origin = ov.origin, None
+        try:
+            return (self._guide_value("v", mx, my, step), self._guide_value("h", mx, my, step))
+        finally:
+            ov.origin = keep
 
     def clear_guides(self):
         if self.overlays is not None:
@@ -719,7 +916,7 @@ class Viewer(QOpenGLWidget):
         iw, ih = self.img_dims()
         if pos is None:
             pos = iw / 2 if orient == "v" else ih / 2
-        dlg = overlays.GuideDialog(self, orient, pos, iw, ih, existing=index is not None)
+        dlg = overlays.GuideDialog(self, orient, pos, iw, ih, existing=index is not None, um=self.unit_map())
         if dlg.exec() != QtWidgets.QDialog.Accepted:
             return
         ov = self.overlays
@@ -1019,6 +1216,10 @@ class Viewer(QOpenGLWidget):
         alt = bool(e.modifiers() & QtCore.Qt.AltModifier)
         mx, my = e.position().x(), e.position().y()
         ov = self.overlays
+        if e.button() == QtCore.Qt.RightButton and ov is not None and ov.s["rulers"] and self._guide_tools() \
+                and (mx < overlays.RULER or my < overlays.RULER):
+            self._ruler_menu(e.globalPosition().toPoint())      # right-click on a ruler: its units
+            return
         if e.button() == QtCore.Qt.RightButton and self.guide_at(mx, my) is not None:
             k = self.guide_at(mx, my)
             menu = QtWidgets.QMenu(self)
@@ -1026,7 +1227,15 @@ class Viewer(QOpenGLWidget):
                 lambda: self.new_guide_dialog(ov.guides[k][0], ov.guides[k][1], k))
             menu.addAction("Delete guide").triggered.connect(lambda: (ov.guides.pop(k), ov.save(), self.update()))
             menu.addAction("Delete all guides").triggered.connect(self.clear_guides)
+            menu.addSeparator()
+            gc = menu.addMenu(overlays.swatch(ov.s.get("guide_colour", "#5fd7ff")), "Guide colour")
+            overlays.fill_guide_colour_menu(gc, ov, lambda: self._overlays_refresh(self.window()), self)
             menu.exec(e.globalPosition().toPoint())
+            return
+        if e.button() == QtCore.Qt.LeftButton and self._guide_tools() and ov.s["rulers"] \
+                and mx < overlays.RULER and my < overlays.RULER:
+            self.origin_drag = True                      # from the corner: move the rulers' 0
+            self.mouse_pos = e.position()
             return
         if e.button() == QtCore.Qt.LeftButton and self._guide_tools():
             if ov.s["rulers"] and (my < overlays.RULER or mx < overlays.RULER) and not (
@@ -1037,9 +1246,19 @@ class Viewer(QOpenGLWidget):
                 self.guide_drag = len(ov.guides) - 1
                 self.update()
                 return
-            k = self.guide_at(mx, my)
+            mods = e.modifiers()
+            held = bool(mods & (QtCore.Qt.ControlModifier | QtCore.Qt.ShiftModifier))
+            # Ctrl / Shift held: grab the nearest guide from further away (the frames are not scrubbed then)
+            k = self.guide_at(mx, my, overlays.GUIDE_HIT_MOD if held else None)
+            if k is not None and ov.s["guides_locked"] and self.wipe_hit(mx, my):
+                k = None                                         # a locked guide never blocks the wipe line
             if k is not None and not ov.s["guides_locked"]:
                 self.guide_drag = k
+                return
+            if k is not None and ov.s["guides_locked"]:          # say why the guide does not move
+                w = self.window()
+                if hasattr(w, "statusBar"):
+                    w.statusBar().showMessage("Guides are locked – Ctrl+L or Overlays ▸ Lock guides unlocks them", 5000)
                 return
         if e.button() == QtCore.Qt.RightButton:
             self.info_b = self.is_b_at(e.position().x(), e.position().y())
@@ -1111,22 +1330,43 @@ class Viewer(QOpenGLWidget):
                     self._wrap_cursor(pos)
             return
         ov = self.overlays
+        if getattr(self, "origin_drag", False):
+            self.mouse_pos = e.position()
+            self.update()
+            return
         if ov is not None and (ov.s["rulers"] or self.guide_drag is not None):
             self.mouse_pos = e.position()
             self.update()
         if self.guide_drag is not None and ov is not None and self.guide_drag < len(ov.guides):
             o = ov.guides[self.guide_drag][0]
-            exact = bool(e.modifiers() & QtCore.Qt.ShiftModifier)
-            ov.guides[self.guide_drag] = (o, self._guide_value(o, e.position().x(), e.position().y(), exact))
+            mods = e.modifiers() | QtWidgets.QApplication.queryKeyboardModifiers()
+            sh, ct = bool(mods & QtCore.Qt.ShiftModifier), bool(mods & QtCore.Qt.ControlModifier)
+            step = 100.0 if (sh and ct) else 10.0 if sh else 0.1 if ct else 1.0   # Shift 10, Ctrl+Shift 100, Ctrl 0.1
+            if mods & QtCore.Qt.AltModifier and ct:          # Ctrl+Alt: the nearest edge in the picture
+                ev = self._edge_at("x" if o == "v" else "y", e.position().x(), e.position().y())
+                self._edge_note(ev)
+                ov.guides[self.guide_drag] = (o, ev if ev is not None else
+                                              self._guide_value(o, e.position().x(), e.position().y()))
+            elif mods & QtCore.Qt.AltModifier:                # Alt: exactly the image centre
+                iw, ih = self.img_dims()
+                ov.guides[self.guide_drag] = (o, (iw if o == "v" else ih) / 2.0)
+            else:
+                ov.guides[self.guide_drag] = (o, self._guide_value(o, e.position().x(), e.position().y(), step))
             self.update()
             return
         if ov is not None and self.wipe_drag is None and self.scrub_x0 is None and not self.drag_start:
-            k = self.guide_at(e.position().x(), e.position().y())
-            if k is not None and not ov.s["guides_locked"]:
-                want = QtCore.Qt.SplitHCursor if ov.guides[k][0] == "v" else QtCore.Qt.SplitVCursor
+            held = bool(e.modifiers() & (QtCore.Qt.ControlModifier | QtCore.Qt.ShiftModifier))
+            k = self.guide_at(e.position().x(), e.position().y(), overlays.GUIDE_HIT_MOD if held else None)
+            if k is not None and ov.s["guides_locked"] and self.wipe_hit(e.position().x(), e.position().y()):
+                k = None                                         # the wipe line under a locked guide wins
+            if k is not None:
+                if ov.s["guides_locked"]:
+                    want = QtCore.Qt.ForbiddenCursor                  # locked: it cannot be moved
+                else:
+                    want = QtCore.Qt.SplitHCursor if ov.guides[k][0] == "v" else QtCore.Qt.SplitVCursor
                 if self.cursor().shape() != want:
                     self.setCursor(want)
-            elif self.cursor().shape() in (QtCore.Qt.SplitHCursor, QtCore.Qt.SplitVCursor):
+            elif self.cursor().shape() in (QtCore.Qt.SplitHCursor, QtCore.Qt.SplitVCursor, QtCore.Qt.ForbiddenCursor):
                 self.unsetCursor()
         if self.wipe_drag == "move":
             X, Y = e.position().x() * self._dpr(), e.position().y() * self._dpr()
@@ -1137,6 +1377,26 @@ class Viewer(QOpenGLWidget):
                 self.wipe, self.wipe_y = (X - ix) / max(1.0, iw), (Y - iy) / max(1.0, ih)
             self.wipe = min(1.0, max(0.0, self.wipe))
             self.wipe_y = min(1.0, max(0.0, self.wipe_y))
+            ov = self.overlays
+            if e.modifiers() & QtCore.Qt.ShiftModifier and not self.pano and ov is not None \
+                    and ov.s["guides_on"] and ov.guides:
+                # Shift: the line sticks to the nearest guide (within 30 screen px)
+                gw, gh = self.img_dims()
+                reach = 30 * self._dpr()
+                bx = by = None
+                for o, gpos in ov.guides:
+                    if o == "v":
+                        d = abs(ix + gpos / max(1e-6, gw) * iw - X)
+                        if d <= reach and (bx is None or d < bx[0]):
+                            bx = (d, gpos / max(1e-6, gw))
+                    else:
+                        d = abs(iy + gpos / max(1e-6, gh) * ih - Y)
+                        if d <= reach and (by is None or d < by[0]):
+                            by = (d, gpos / max(1e-6, gh))
+                if bx is not None:
+                    self.wipe = min(1.0, max(0.0, bx[1]))
+                if by is not None:
+                    self.wipe_y = min(1.0, max(0.0, by[1]))
             self.update()
         elif self.wipe_drag == "rot":
             import math
@@ -1265,6 +1525,13 @@ class Viewer(QOpenGLWidget):
         return min(max(u, 0.0), 0.999999), min(max(v, 0.0), 0.999999)
 
     def mouseReleaseEvent(self, e):
+        if getattr(self, "origin_drag", False):
+            self.origin_drag = False
+            mx, my = e.position().x(), e.position().y()
+            if self.overlays is not None and not (mx < overlays.RULER and my < overlays.RULER):
+                self.overlays.origin = self._origin_value(mx, my, e.modifiers() | QtWidgets.QApplication.queryKeyboardModifiers())
+            self.update()
+            return
         if getattr(self, "gizmo_drag", False):
             self.gizmo_drag = False
             if getattr(self, "gizmo", None) is not None:
@@ -1279,7 +1546,7 @@ class Viewer(QOpenGLWidget):
                 mx, my = e.position().x(), e.position().y()
                 o = ov.guides[k][0]
                 outside = not self.rect().contains(e.position().toPoint())
-                on_ruler = ov.s["rulers"] and ((o == "h" and my < overlays.RULER) or (o == "v" and mx < overlays.RULER))
+                on_ruler = ov.s["rulers"] and (my < overlays.RULER or mx < overlays.RULER)   # either ruler
                 if outside or on_ruler:
                     del ov.guides[k]          # dropped back on the ruler: delete
                 ov.save()
@@ -1300,6 +1567,11 @@ class Viewer(QOpenGLWidget):
         self.scrub_x0 = None
 
     def mouseDoubleClickEvent(self, e):
+        ov = self.overlays
+        if ov is not None and ov.s["rulers"] and self._guide_tools() and \
+                e.position().x() < overlays.RULER and e.position().y() < overlays.RULER:
+            self.reset_ruler_origin()                    # double-click the corner: 0 back at the top-left
+            return
         k = self.guide_at(e.position().x(), e.position().y())
         if k is not None:
             o, pos = self.overlays.guides[k]
@@ -1696,12 +1968,13 @@ class ExportModelDialog(QtWidgets.QDialog):
         self.ck_origin.clicked.connect(lambda *_: setattr(self, "_origin_touched", True))
         form.addRow("", self.ck_origin)
         self.cb_fbx_up = QtWidgets.QComboBox()
-        self.cb_fbx_up.addItem("Z up, centimetres – 3ds Max, Unreal", True)
-        self.cb_fbx_up.addItem("Y up, centimetres – Maya, Blender, Unity", False)
+        for label, data in (("Z up, centimetres – 3ds Max, Unreal", "z_cm"), ("Z up, metres – Blender", "z_m"),
+                            ("Y up, centimetres – Maya", "y_cm"), ("Y up, metres – Unity", "y_m")):
+            self.cb_fbx_up.addItem(label, data)
         self.cb_fbx_up.setToolTip("The points are converted to these axes and units, so the program reading the FBX\n"
                                   "has nothing to convert: objects come in with 0° rotation and 100 % scale")
-        self.cb_fbx_up.setCurrentIndex(0 if s.value("mexp_fbx_zup", "true") in (True, "true") else 1)
-        self.lb_fbx_up = QtWidgets.QLabel("FBX axes")
+        self.cb_fbx_up.setCurrentIndex(max(0, self.cb_fbx_up.findData(s.value("mexp_fbx_axes", "z_cm"))))
+        self.lb_fbx_up = QtWidgets.QLabel("FBX for")
         form.addRow(self.lb_fbx_up, self.cb_fbx_up)
         row = QtWidgets.QHBoxLayout()
         self.ed_path = QtWidgets.QLineEdit()
@@ -1757,7 +2030,7 @@ class ExportModelDialog(QtWidgets.QDialog):
         self.lb_fbx_up.setVisible(ext == ".fbx")
         if ext == ".fbx":
             notes.append("FBX is written as text (FBX 7.4 ASCII) – 3ds Max, Maya, Blender and Unreal read it; "
-                         "converted to the axes and centimetres chosen above")
+                         "converted to the axes and units chosen above")
         mpu = self.main._effective_units()[0]
         if ext in (".glb", ".gltf"):
             notes.append("glTF is always Y-up in metres – converted" + ("" if mpu else " (units not known: 1 unit = 1 m)"))
@@ -1811,7 +2084,7 @@ class ExportModelDialog(QtWidgets.QDialog):
         s.setValue("mexp_fmt", ext)
         s.setValue("mexp_what", what)
         s.setValue("mexp_origin", self.ck_origin.isChecked())
-        s.setValue("mexp_fbx_zup", bool(self.cb_fbx_up.currentData()))
+        s.setValue("mexp_fbx_axes", self.cb_fbx_up.currentData())
         s.setValue("mexp_dir", os.path.dirname(path) if what != "each" else os.path.dirname(path.rstrip("/\\")))
         pivots = {}
         for n, ix, _t in main.objects_panel.groups:
@@ -1840,7 +2113,8 @@ class ExportModelDialog(QtWidgets.QDialog):
             for p, ob in targets:
                 os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
                 model_export.export(p, main.viewer.model, ob, z_up, mpu, at_origin=self.ck_origin.isChecked(),
-                                    pivots=pivots, fbx_z_up=bool(self.cb_fbx_up.currentData()))
+                                    pivots=pivots, fbx_z_up=self.cb_fbx_up.currentData().startswith("z"),
+                                    fbx_metres=self.cb_fbx_up.currentData().endswith("_m"))
         except Exception as e:
             QtWidgets.QApplication.restoreOverrideCursor()
             QtWidgets.QMessageBox.warning(self, "Export 3D model", f"Could not export:\n{e}")
@@ -2068,6 +2342,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer.scrubMove.connect(self.on_view_scrub_move)
         self.viewer.infoRequested.connect(self.show_info)
         self.viewer.modelClicked.connect(self._model_clicked)
+        self.viewer.dpi_source = self._current_dpi
         self._apply_3d_settings()
         self.sel_meshes, self.sel_name = set(), ""
         self.obj_pivots, self.model_pivot, self.edit_undo = {}, np.zeros(3), []
@@ -2220,12 +2495,22 @@ class MainWindow(QtWidgets.QMainWindow):
         a.setToolTip(self.EXPORT_TIP_2D)
         a.triggered.connect(lambda: self.export_model_dialog() if self.viewer.model is not None
                             else exporter.run_export(self))
-        a = tb.addAction("Print…")
-        a.setToolTip("Print the current frame as it looks on screen, on an A4 page (Ctrl+P)")
-        a.triggered.connect(lambda: exporter.print_view(self))
-        a = tb.addAction("PDF…")
-        a.setToolTip("Save the current frame as it looks on screen as an A4 PDF page")
-        a.triggered.connect(lambda: exporter.print_view(self, to_pdf=True))
+        a = tb.addAction("Tile…")
+        a.setToolTip("Tileable texture (Ctrl+T): see the picture – or a model texture in 3D – repeated 2×2 / 3×3,\n"
+                     "offset it by half and make it seamless; saves a new file")
+        a.triggered.connect(self.show_tile_dialog)
+        self.act_tile = a
+        b = QtWidgets.QToolButton()
+        b.setText("Print")
+        b.setToolTip("Print the current frame as it looks on screen, on an A4 page (Ctrl+P);\n"
+                     "the arrow: Print or save as an A4 PDF page")
+        b.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        b.clicked.connect(lambda: exporter.print_view(self))
+        m_pr = QtWidgets.QMenu(b)
+        m_pr.addAction("Print…\tCtrl+P").triggered.connect(lambda: exporter.print_view(self))
+        m_pr.addAction("PDF…").triggered.connect(lambda: exporter.print_view(self, to_pdf=True))
+        b.setMenu(m_pr)
+        tb.addWidget(b)
         a = tb.addAction("Rename…")
         a.setToolTip("Rename the frames of this sequence (or this file): new name, find / replace,\n"
                      "separator, case and frame numbers – with a preview and Undo (F2)")
@@ -2528,6 +2813,7 @@ class MainWindow(QtWidgets.QMainWindow):
             s.activated.connect(fn)
 
         sc("Ctrl+O", self.open_dialog)
+        sc("Ctrl+T", self.show_tile_dialog)
         sc("F1", self.show_about)
         sc("Ctrl+E", lambda: exporter.save_3d_view(self) if self.viewer.model is not None else exporter.run_export(self))
         sc("Ctrl+P", lambda: exporter.print_view(self))
@@ -2537,6 +2823,7 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("Ctrl+'", lambda: self.act_overlays.toggle())
         sc("Ctrl+R", lambda: self._toggle_overlay("rulers"))
         sc("Ctrl+;", lambda: self._toggle_overlay("guides_on"))
+        sc("Ctrl+L", self.toggle_guides_lock)
         sc("I", self.set_in)
         sc("O", self.set_out)
         sc("Alt+X", self.clear_in_out)
@@ -2572,6 +2859,8 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("C", lambda: self._chan_key(0))
         sc("Ctrl+Z", lambda: self.undo_edit() if self.viewer.model is not None else None)
         sc("Ctrl+B", lambda: self.drop_to_origin() if self.viewer.model is not None else None)
+        sc("Ctrl+Shift+T", lambda: self.show_turntable() if self.viewer.model is not None else None)
+        sc("Ctrl+Shift+P", lambda: self.show_asset_preview() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+E", lambda: self.export_model_dialog() if self.viewer.model is not None else None)
         sc("H", lambda: self.hide_selected() if self.viewer.model is not None else None)
         sc("Shift+H", lambda: self.hide_unselected() if self.viewer.model is not None else None)
@@ -2582,7 +2871,8 @@ class MainWindow(QtWidgets.QMainWindow):
             (self.cb_disp3d.currentIndex() + 1) % self.cb_disp3d.count()))
         sc("U", lambda: self.viewer.model is not None and self.act_zup.toggle())
         sc("X", lambda: self.viewer.model is not None and self.act_axes3d.toggle())
-        sc("P", lambda: self.act_pano.toggle())
+        sc("P", lambda: self._toggle_pivots(not self.show_pivots) if self.viewer.model is not None
+           else self.act_pano.toggle())          # 3D: show pivots; images: 360 view
         sc("Q", lambda: self.set_gizmo_mode("select") if self.viewer.model is not None else self.toggle_ab())
         sc("Shift+Q", self.cycle_compare)
         sc("Ctrl+Shift+O", self.open_b_dialog)
@@ -2755,6 +3045,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_lines3d = tb.addWidget(self.btn_lines3d)
         self._set_line_colour(self.settings.value("swire_col3d", "#141417"), save=False, key="swire_col3d")
         self._set_line_colour(self.settings.value("line_col3d", "#d9dee8"), save=False, key="line_col3d")
+        self.btn_shade3d = QtWidgets.QToolButton()
+        self.btn_shade3d.setText("Colour")
+        self.btn_shade3d.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.btn_shade3d.setToolTip("Colour of the model where no texture is shown (textures off, or none):\n"
+                                    "the material colour from the file, greys, clay, blue-grey or any other")
+        self.shade_menu = QtWidgets.QMenu(self)
+        self.shade_menu.aboutToShow.connect(self._fill_shade_menu)
+        self.btn_shade3d.setMenu(self.shade_menu)
+        self.act_shade3d = tb.addWidget(self.btn_shade3d)
+        self._set_shade_colour(self.settings.value("shade_col3d", ""), save=False)
         self.act_tex3d = tb.addAction("Textures")
         self.act_tex3d.setCheckable(True)
         self.act_tex3d.setChecked(self.settings.value("tex3d", "true") in (True, "true"))
@@ -2775,12 +3075,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_grid3d = tb.addAction("Grid")
         self.act_grid3d.setCheckable(True)
         self.act_grid3d.setChecked(self.settings.value("grid3d", "true") in (True, "true"))
-        self.act_grid3d.setToolTip("Ground grid (G)")
+        self.act_grid3d.setToolTip("Ground grid (G). The arrow: at the world's 0 (Y = 0) or under the model")
         self.act_grid3d.toggled.connect(self._apply_3d)
+        gb = tb.widgetForAction(self.act_grid3d)
+        if isinstance(gb, QtWidgets.QToolButton):
+            gm = QtWidgets.QMenu(gb)
+            grp_g = QtGui.QActionGroup(gm)
+            self.grid_world = self.settings.value("grid_world", "true") in (True, "true")
+            for text, val in (("Grid at the world's 0  (Y = 0, with the axes)", True),
+                              ("Grid under the model  (at its lowest point)", False)):
+                a = gm.addAction(text)
+                a.setCheckable(True)
+                a.setChecked(self.grid_world == val)
+                grp_g.addAction(a)
+                a.triggered.connect(lambda _=False, v=val: self._set_grid_world(v))
+            gb.setMenu(gm)
+            gb.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
         self.act_axes3d = tb.addAction("Axes")
         self.act_axes3d.setCheckable(True)
         self.act_axes3d.setChecked(self.settings.value("axes3d", "true") in (True, "true"))
-        self.act_axes3d.setToolTip("Coloured X / Y / Z axes at the model's origin (X).\n"
+        self.act_axes3d.setToolTip("Coloured X / Y / Z world axes at 0, 0, 0 (X).\n"
                                    "The small axes in the bottom-left corner are always shown.")
         self.act_axes3d.toggled.connect(self._apply_3d)
         self.act_zup = tb.addAction("Z-up")
@@ -2874,6 +3188,9 @@ class MainWindow(QtWidgets.QMainWindow):
         m_sv.addAction("Save view…\tCtrl+E").triggered.connect(lambda: exporter.save_3d_view(self))
         m_sv.addAction("Print…\tCtrl+P").triggered.connect(lambda: exporter.print_view(self))
         m_sv.addAction("PDF…").triggered.connect(lambda: exporter.print_view(self, to_pdf=True))
+        m_sv.addSeparator()
+        m_sv.addAction("Asset preview…\tCtrl+Shift+P").triggered.connect(self.show_asset_preview)
+        m_sv.addAction("Turntable…\tCtrl+Shift+T").triggered.connect(self.show_turntable)
         b.setMenu(m_sv)
         # in the top bar, right after Export (shown in 3D only)
         acts = self.tb_main.actions()
@@ -2952,6 +3269,45 @@ class MainWindow(QtWidgets.QMainWindow):
     def _line_default(self, key):
         return "#141417" if key == "swire_col3d" else "#d9dee8"
 
+    SHADE_COLOURS = [("Material colour (from the file)", ""), ("Light grey", "#b8bac0"), ("Mid grey", "#8a8c92"),
+                     ("Dark grey", "#55575c"), ("Clay", "#b08a6e"), ("Blue-grey", "#7d8ea3")]
+
+    def _fill_shade_menu(self):
+        m = self.shade_menu
+        m.clear()
+        cur = self.settings.value("shade_col3d", "")
+        for label, col in self.SHADE_COLOURS:
+            pm = QtGui.QPixmap(12, 12)
+            pm.fill(QtGui.QColor(col) if col else QtGui.QColor(0, 0, 0, 0))
+            a = m.addAction(QtGui.QIcon(pm), label)
+            a.setCheckable(True)
+            a.setChecked(cur == col)
+            a.triggered.connect(lambda _=False, c=col: self._set_shade_colour(c))
+        m.addSeparator()
+        a = m.addAction("Other colour…")
+        a.triggered.connect(self._pick_shade_colour)
+
+    def _pick_shade_colour(self):
+        c = QtWidgets.QColorDialog.getColor(QtGui.QColor(self.settings.value("shade_col3d", "") or "#b8bac0"),
+                                            self, "Model colour")
+        if c.isValid():
+            self._set_shade_colour(c.name())
+
+    def _set_shade_colour(self, hexcol, save=True):
+        r = self.viewer.r3d
+        if hexcol:
+            c = QtGui.QColor(hexcol)
+            r.shade_color = (c.redF(), c.greenF(), c.blueF())
+        else:
+            r.shade_color = None
+        if save:
+            self.settings.setValue("shade_col3d", hexcol or "")
+        pm = QtGui.QPixmap(12, 12)
+        pm.fill(QtGui.QColor(hexcol) if hexcol else QtGui.QColor(225, 225, 225))
+        self.btn_shade3d.setIcon(QtGui.QIcon(pm))
+        self.btn_shade3d.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.viewer.update()
+
     def _fill_lines_menu(self):
         m = self.lines_menu
         m.clear()
@@ -3000,6 +3356,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_lines3d.setVisible(r.display in (1, 2, 4, 5, 6))  # Shaded + Wire, Wireframe, X-Ray, boxes
         self._update_lines_button()
         r.use_textures = self.act_tex3d.isChecked()
+        if r.grid_world != getattr(self, "grid_world", True):
+            r.grid_world = getattr(self, "grid_world", True)
+            r._grid_dirty = True
         data = self.cb_map3d.currentData()
         picked = self.cb_map3d.currentIndex() != getattr(self, "_map3d_prev", -1)   # a new choice in the list
         if data and data[0] == "__picture__":
@@ -3060,6 +3419,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.sel_meshes:
             return None
         return [(n, ix) for n, ix, _t in self.objects_panel.groups if set(ix) <= self.sel_meshes]
+
+    def _single_object(self):
+        """The name of the only object, when the model has just one (its pivot = the model's pivot)."""
+        g = getattr(self.objects_panel, "groups", None) or []
+        return g[0][0] if len(g) == 1 else None
 
     def _obj_pivot(self, name, ix):
         m = self.viewer.model
@@ -3129,7 +3493,7 @@ class MainWindow(QtWidgets.QMainWindow):
         menu.addSeparator()
         a = menu.addAction(f"Move to 0, 0, 0  ({who}: pivot to the origin)")
         a.triggered.connect(self.move_to_origin)
-        a = menu.addAction("Show pivots")
+        a = menu.addAction("Show pivots\tP")
         a.setCheckable(True)
         a.setChecked(self.show_pivots)
         a.toggled.connect(self._toggle_pivots)
@@ -3181,6 +3545,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.show_pivots = bool(on)
         self.settings.setValue("show_pivots", self.show_pivots)
         self._update_pivot_marks()
+        self.statusBar().showMessage("Pivots shown (P hides them)" if self.show_pivots else "Pivots hidden", 2500)
 
     def _update_pivot_marks(self):
         """The pivots drawn in the view: of the selected objects, else of the whole model."""
@@ -3201,16 +3566,22 @@ class MainWindow(QtWidgets.QMainWindow):
         r = self.viewer.r3d
         grp = self._edit_groups()
         self.edit_undo.append(("pivot", dict(self.obj_pivots), self.model_pivot.copy(), None))
+        single = self._single_object()
         if grp is None:
             meshes = [me for k, me in enumerate(m.meshes) if k not in r.hidden] or m.meshes
             self.model_pivot = np.zeros(3) if which == "origin" else (
+                model_export.original_pivot(m.meshes) if (which == "original" and single) else
                 model_export.original_pivot(m.meshes) * 0 if which == "original" else
                 model_export.anchor(meshes, which, r.z_up))
+            if single:                                # one object: the model's pivot is the object's
+                self.obj_pivots[single] = np.array(self.model_pivot, np.float64)
         else:
             for n, ix in grp:
                 ms = [m.meshes[i] for i in ix]
                 self.obj_pivots[n] = np.zeros(3) if which == "origin" else (
                     model_export.original_pivot(ms) if which == "original" else model_export.anchor(ms, which, r.z_up))
+            if single and single in self.obj_pivots:
+                self.model_pivot = np.array(self.obj_pivots[single], np.float64)
         if not self.show_pivots:
             self.show_pivots = True
         self._update_pivot_marks()
@@ -3297,6 +3668,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 for n, gix, _t in self.objects_panel.groups:
                     if set(gix) == set(ix) and n in self.obj_pivots:
                         self.obj_pivots[n] = self.obj_pivots[n] + sign * off
+                if self._single_object():             # one object: the model's pivot goes along
+                    self.model_pivot = self.model_pivot + sign * off
         self._model_geometry_changed(refit=whole)
 
     def _model_geometry_changed(self, refit=False):
@@ -3494,6 +3867,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if not on:
             self.toggle_check_panel(False)       # the side panels belong to the 3D view
             self.toggle_uv_panel(False)
+            if getattr(self, "_checker_dlg", None) is not None:
+                self._checker_dlg.close()        # so does the UV checker window
         self.tb_view.setVisible(not on)
         if on and hasattr(self, "tb_b"):
             self.tb_b.setVisible(False)
@@ -3508,7 +3883,7 @@ class MainWindow(QtWidgets.QMainWindow):
             elif a in only3d:
                 a.setVisible(on)                         # mouse hint and About (the 3D bar has no room)
             else:
-                a.setVisible(not on or a is maps_act or a is exp_act)   # Maps and Export stay (Export: the model)
+                a.setVisible(not on or a is maps_act or a is exp_act or a is getattr(self, "act_tile", None))   # Maps, Export, Tile stay
         if exp_act is not None:
             exp_act.setToolTip(self.EXPORT_TIP_3D if on else self.EXPORT_TIP_2D)
         self.transport.setVisible(not on)
@@ -3550,6 +3925,29 @@ class MainWindow(QtWidgets.QMainWindow):
 
         import threading
         threading.Thread(target=work, daemon=True).start()
+
+    def show_asset_preview(self):
+        import preview
+        preview.show(self)
+
+    def _set_grid_world(self, on):
+        self.grid_world = bool(on)
+        self.settings.setValue("grid_world", self.grid_world)
+        r = self.viewer.r3d
+        r.grid_world = self.grid_world
+        r._grid_dirty = True
+        if not self.act_grid3d.isChecked():
+            self.act_grid3d.setChecked(True)
+        self.viewer.update()
+
+    def show_turntable(self):
+        import turntable
+        turntable.show(self)
+
+    def show_model_now(self, model):
+        """Show an already loaded model (asset previews of a folder)."""
+        self.model_req += 1
+        self.on_model_loaded(model, "", self.model_req)
 
     def on_model_loaded(self, model, err, req):
         if req != self.model_req:
@@ -3619,6 +4017,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.obj_frames = {}
         self.viewer.r3d.pivot_marks = []
         self.objects_panel.load(model)
+        # every object's own pivot from the start, so moving the whole model carries them along
+        for n, gix, _t in self.objects_panel.groups:
+            self.obj_pivots[n] = model_export.original_pivot([model.meshes[i] for i in gix])
+        if self._single_object():                     # one object: its pivot is the model's pivot
+            self.model_pivot = np.array(self.obj_pivots[self._single_object()], np.float64)
+        self.viewer.r3d.length_fmt = self._length_text   # distances in the units in use
+        self._update_pivot_marks()                    # Show pivots on: the new model's pivot at once
         self._apply_3d()
         self._apply_units()
         self._set_model_mode(True)
@@ -4073,12 +4478,22 @@ class MainWindow(QtWidgets.QMainWindow):
     # ---------- colour adjust ----------
     # ---------- overlays, rulers, guides ----------
     def overlays_changed(self):
+        v = self.viewer
+        if v.fit_mode and not v.pano and v.model is None and v.frame:
+            want = overlays.RULER * v._dpr() / 2 if self.overlays.s.get("rulers") else 0.0
+            if abs(v.pan.x() - want) > 0.5 or abs(v.pan.y() - want) > 0.5:
+                v.fit()                                   # rulers shown / hidden: Fit makes room for them
         self.act_overlays.blockSignals(True)
         self.act_overlays.setChecked(bool(self.overlays.s["on"]))
         self.act_overlays.blockSignals(False)
         if getattr(self, "_overlay_panel", None) is not None and self._overlay_panel.isVisible():
             self._overlay_panel.load()
         self.viewer.update()
+
+    def toggle_guides_lock(self):
+        self._toggle_overlay("guides_locked")
+        on = self.overlays.s["guides_locked"]
+        self.statusBar().showMessage("Guides locked (Ctrl+L unlocks)" if on else "Guides unlocked", 3000)
 
     def _toggle_overlay(self, key):
         ov = self.overlays
@@ -4115,11 +4530,24 @@ class MainWindow(QtWidgets.QMainWindow):
             a.triggered.connect(lambda _=False, v=v: (ov.set(aspect=True, ratio=v, on=True), self.overlays_changed()))
         m.addSeparator()
         for key, text in (("rulers", "Rulers\tCtrl+R"), ("guides_on", "Show guides\tCtrl+;"),
-                          ("guides_locked", "Lock guides")):
+                          ("guides_locked", "Lock guides\tCtrl+L")):
             a = m.addAction(text)
             a.setCheckable(True)
             a.setChecked(bool(ov.s[key]))
             a.triggered.connect(lambda _=False, k=key: self._toggle_overlay(k))
+        um_menu = m.addMenu("Ruler units")
+        for k_, n_ in overlays.UNITS:
+            a = um_menu.addAction(n_)
+            a.setCheckable(True)
+            a.setChecked(ov.s.get("ruler_unit", "px") == k_)
+            a.triggered.connect(lambda _=False, k=k_: (ov.set(ruler_unit=k), self.overlays_changed()))
+        fd = self.viewer.file_dpi()
+        um_menu.addSeparator()
+        info = um_menu.addAction(f"DPI: {fd:g} (from the file)" if fd and ov.s.get("dpi_auto", True)
+                                 else f"DPI: {float(ov.s.get('dpi', 300)):g} (set in Overlays…)")
+        info.setEnabled(False)
+        gc = m.addMenu(overlays.swatch(ov.s.get("guide_colour", "#5fd7ff")), "Guide colour")
+        overlays.fill_guide_colour_menu(gc, ov, self.overlays_changed, self)
         m.addAction("New guide…").triggered.connect(lambda: self.viewer.new_guide_dialog())
         a = m.addAction(f"Clear guides  ({len(ov.guides)})")
         a.setEnabled(bool(ov.guides))
@@ -4343,27 +4771,42 @@ class MainWindow(QtWidgets.QMainWindow):
         html = f"""
         <h2 style="margin-bottom:0">{APP_NAME} {VERSION}</h2>
         <p><b>Fast viewer for render sequences, images and 3D models.</b><br>
-        EXR sequences with AOVs, OCIO and a 360° view · smooth playback from RAM ·
+        <b>Images:</b> EXR sequences with AOVs, OCIO and a 360° view · smooth playback from RAM ·
         missing / broken frame check · folder browsing · export to PNG, JPEG, TIFF, EXR and more ·
-        print and PDF · session files and per-sequence looks · sound for videos and sequences · video: open MP4 / MOV, export MP4 (H.264 / H.265, NVENC, 360°) and ProRes ·
-        colour adjust with .cube / .cdl · A|B compare (wipe, side by side, difference) · channel-packed maps (ORM, Unity Mask Map): view, extract, pack ·
-        quick 3D preview of OBJ, FBX, glTF and USD.</p>
+        print and PDF · session files and per-sequence looks · sound for videos and sequences ·
+        video: open MP4 / MOV, export MP4 (H.264 / H.265, NVENC, 360°) and ProRes ·
+        colour adjust with .cube / .cdl · A|B compare (wipe, side by side, difference) ·
+        overlays, rulers (px, %, UV, mm, cm, inch) and guides · batch rename ·
+        channel-packed maps (ORM, Unity Mask Map): view, extract, pack ·
+        tileable textures: repeat preview, offset, make seamless, split channels.<br>
+        <b>3D:</b> OBJ, FBX, glTF and USD · display modes, textures and maps, UV checker ·
+        objects list, select, hide · move / rotate / scale gizmo, pivots, drop to origin ·
+        model check, UV map, texel density · export to FBX, OBJ, glTF / GLB, USD / USDZ ·
+        asset previews and turntables (MP4, GIF, WebP, PNG sequence, sprite sheet).</p>
         <p>Python {sys.version.split()[0]}<br>
         OpenImageIO {oiio.VERSION_STRING}<br>
         OpenColorIO {ocio_v}<br>
         Qt / PySide6 {PySide6.__version__}<br>
         NumPy {np.__version__}<br>
         OpenCV {core.cv2.__version__ if core.cv2 is not None else "not installed (slower proxy)"}<br>
+        Pillow {_pkg_version("pillow")} (GIF / WebP) · ffmpeg via imageio-ffmpeg {_pkg_version("imageio-ffmpeg")}<br>
         assimp-py {_pkg_version("assimp-py")} · usd-core {_pkg_version("usd-core")} (3D models)</p>
         <p><b>Shortcuts:</b> Space play/pause · Shift+Space play backwards · ←/→ or , / . step ·
-        Home/End · F fit · 1/2 zoom 100%/200% · +/−/0 exposure · R G B A L channels ·
-        T checker · P 360 view · Q flip A/B · Shift+Q compare mode · Ctrl+G grade · M sound · Ctrl+S save session · F2 rename · Shift+F freeze · I / O in / out · Ctrl+M marker · Alt+←/→ markers · Ctrl+' overlays · Ctrl+R rulers · Ctrl+; guides · PgUp/PgDn layer · Ctrl+O open · Ctrl+E export · Ctrl+P print<br>
+        Home/End · F fit · 1/2 zoom 100%/200% · +/−/0 exposure · R G B A L C channels ·
+        T checker · P 360 view · Q flip A/B · Shift+Q compare mode · Shift+N A/B names · Ctrl+G grade ·
+        M sound · Ctrl+S save session · F2 rename · Shift+F freeze · I / O in / out · Alt+X clear in / out ·
+        Ctrl+M marker · Alt+←/→ markers · Ctrl+' overlays · Ctrl+R rulers · Ctrl+; guides · Ctrl+L lock guides ·
+        PgUp/PgDn layer · Ctrl+O open · Ctrl+Shift+O open B · Ctrl+E export · Ctrl+P print · Ctrl+T tileable texture<br>
         <b>Mouse:</b> left-drag scrub · middle-drag or Alt+left-drag pan · wheel zoom ·
-        double-click fit · right-click sequence info<br>
+        double-click fit · right-click sequence info · right-click a ruler: units<br>
+        <b>Guides:</b> drag from a ruler · Shift / Ctrl+Shift / Ctrl: 10 / 100 / 0.1 steps · Alt: centre ·
+        Ctrl+Alt: picture edge · drag from the ruler corner: move the 0 (double-click resets)<br>
         <b>360 view:</b> middle-drag or Alt+left-drag look around · wheel field of view ·
         double-click or F reset · left-drag scrubs frames<br>
-        <b>3D models:</b> left-drag orbit · middle / Alt / Shift + drag pan · wheel zoom ·
-        F fit · W display mode · T textures · G grid · X axes · U Z-up</p>
+        <b>3D models:</b> left-drag orbit · middle / Alt / Shift + drag pan · wheel zoom · F fit ·
+        D display mode · T textures · G grid · X axes · U Z-up · P pivots · Q / W / E / R select / move / rotate / scale ·
+        H / Shift+H / Alt+H hide / hide others / show all · Ctrl+B drop to origin · Ctrl+Z undo ·
+        Ctrl+Shift+E export model · Ctrl+E save view · Ctrl+Shift+P asset preview · Ctrl+Shift+T turntable</p>
         <p>Authors: cancelius and Claude (Anthropic)<br>License: MIT</p>
         """
         QtWidgets.QMessageBox.about(self, f"About {APP_NAME}", html)
@@ -4690,9 +5133,12 @@ class MainWindow(QtWidgets.QMainWindow):
         if error is not None:
             if affects and cur_path:
                 keep = list(self.markers)
+                keep_g = list(self.viewer.overlays.guides) if self.viewer.overlays is not None else []
                 self.open_path(cur_path)
                 self.markers = keep
                 self._markers_to_timeline()
+                if self.viewer.overlays is not None:
+                    self.viewer.overlays.guides = keep_g
             QtWidgets.QMessageBox.warning(self, "Rename files",
                                           f"Nothing was renamed:\n{error}\n\n"
                                           "Is one of the files open in another program?")
@@ -4739,7 +5185,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if affects and cur_path:
             keep = [dict(mk, frame=frame_map.get(mk["frame"], mk["frame"] + delta)) for mk in self.markers] \
                 if whole else list(self.markers)
+            keep_g = list(self.viewer.overlays.guides) if self.viewer.overlays is not None else []
             self.open_path(mapping.get(norm(cur_path), cur_path))
+            if self.viewer.overlays is not None:
+                self.viewer.overlays.guides = keep_g      # guides stay on the renamed sequence
             if keep and self.seq is not None:
                 self.markers = keep            # markers follow the renamed / renumbered frames
                 self._markers_to_timeline()
@@ -4844,6 +5293,61 @@ class MainWindow(QtWidgets.QMainWindow):
     def _model_dir(self):
         m = self.viewer.model
         return os.path.dirname(m.path) if m is not None else None
+
+    def show_tile_dialog(self):
+        import tiling
+        sources, current = [], 0
+        model = self.viewer.model
+        if model is not None:
+            want = None
+            uv = getattr(self, "uv_panel", None)
+            try:
+                if uv is not None and uv.isVisible():
+                    data = uv.cb_bg.currentData() or ""
+                    if data.startswith("map:"):
+                        want = (uv.cb_mat.currentText(), data[4:])
+            except Exception:                         # noqa: BLE001
+                want = None
+            seen = set()
+            for mat in model.materials:
+                maps = dict(mat.maps or {})
+                if not maps and mat.texture is not None:
+                    maps = {"Base colour": mat.texture}
+                for n, img in maps.items():
+                    if img is None or id(img) in seen:
+                        continue
+                    seen.add(id(img))
+                    if want == (mat.name, n):
+                        current = len(sources)
+                    src = model3d.texture_source(img)
+
+                    def loader(img=img, src=src):
+                        return tiling.load(src) if src else tiling.from_array(img)
+                    lab = f"{mat.name} – {n}" + (f"   ({os.path.basename(src)})" if src else "")
+                    slots, suf = None, None
+                    if n == "Roughness / Metallic":                     # glTF metallic-roughness
+                        slots = ["Occlusion", "Roughness", "Metallic", None]
+                    if src:
+                        lay = packing.layout_for_file(src)
+                        if lay:
+                            slots, suf = list(lay["slots"]), lay["suffix"]
+                    sources.append((lab, loader, slots, suf))
+            if not sources:
+                QtWidgets.QMessageBox.information(self, "Tileable texture", "This model has no textures.")
+                return
+        else:
+            path = self._current_image_path()
+            if not path:
+                QtWidgets.QMessageBox.information(self, "Tileable texture", "Open a picture first.")
+                return
+            lay = self.packing or packing.layout_for_file(path)
+            sources = [(os.path.basename(path), lambda: tiling.load(path), list(lay["slots"]) if lay else None,
+                        lay["suffix"] if lay else None)]
+        dlg = getattr(self, "_tile_dlg", None)
+        if dlg is not None:
+            dlg.close()
+        self._tile_dlg = tiling.TileDialog(self, sources, current, self.settings)
+        self._tile_dlg.show()
 
     def _current_image_path(self):
         if self.seq and 0 <= self.cur < len(self.seq):
@@ -5165,10 +5669,33 @@ class MainWindow(QtWidgets.QMainWindow):
     def _markers_key(self):
         return self._recent_key(self.seq.paths[0]) if self.seq else ""
 
+    def _current_dpi(self):
+        """Print resolution stored in the file on screen (the frozen one when frozen), or None."""
+        seq = self.seq
+        if seq is None or not getattr(seq, "paths", None):
+            return None
+        i = self.cur
+        fz = getattr(self, "freeze_a", None)
+        if isinstance(fz, tuple) and fz:
+            i = fz[0]                                   # (index, frame): the frozen picture
+        p = seq.paths[min(max(0, i), len(seq.paths) - 1)]
+        if core.is_video(p):
+            return None
+        return overlays.file_dpi(p)
+
+    def createPopupMenu(self):
+        """No right-click menu on the toolbars: it could hide them all with no way back."""
+        return None
+
     def _markers_load(self):
-        """A newly opened sequence starts without markers (they live in session files)."""
+        """A newly opened sequence starts without markers and guides (they live in session / look files)."""
         self.markers = []
         self._markers_to_timeline()
+        ov = self.viewer.overlays
+        if ov is not None and (ov.guides or ov.origin is not None):
+            ov.guides = []
+            ov.origin = None                              # the rulers' 0 belongs to the sequence too
+            self.viewer.update()
 
     def _markers_save(self):
         self._markers_to_timeline()
@@ -6003,6 +6530,8 @@ class MainWindow(QtWidgets.QMainWindow):
         d["marker_show"] = dict(self.timeline.marker_show)
         d["overlays"] = dict(self.overlays.s)
         d["guides"] = [list(g) for g in self.overlays.guides]
+        if self.overlays.origin is not None:
+            d["ruler_origin"] = list(self.overlays.origin)
         fz = {}
         if self.freeze_a is not None and self.freeze_a[0] < len(self.seq):
             fz["a"] = self.seq.frames[self.freeze_a[0]]
@@ -6385,6 +6914,13 @@ class MainWindow(QtWidgets.QMainWindow):
                 gl = [(o, round(v * (sx if o == "v" else sy), 1)) for o, v in gl]
                 notes.append(f"guides scaled from {old[0]}×{old[1]} to {new[0]}×{new[1]}")
             self.overlays.guides = gl
+        ro = d.get("ruler_origin")
+        if isinstance(ro, list) and len(ro) == 2:
+            ox, oy = float(ro[0]), float(ro[1])
+            old, new = d.get("size") or [0, 0], self._source_size(self.seq)
+            if adapt and old[0] and old[1] and new[0] and new[1] and tuple(old) != tuple(new):
+                ox, oy = ox * new[0] / old[0], oy * new[1] / old[1]
+            self.overlays.origin = (round(ox, 1), round(oy, 1))
         if "overlays" in d or "guides" in d:
             self.overlays.save()
             self.overlays_changed()

@@ -242,11 +242,11 @@ def _axis_fn(src_z_up, dst_z_up, scale):
     return lambda p: np.stack([p[..., 0], p[..., 2], -p[..., 1]], -1) * scale    # Z-up -> Y-up
 
 
-def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True):
+def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True, fbx_metres=False):
     """FBX 7.4 text, in centimetres with Z up (3ds Max, Unreal) or Y up (Maya, Blender, Unity): the points
     are converted here, so the importer has nothing to convert and every object comes in with no rotation
     and 100 % scale."""
-    cm = (mpu or 0.01) * 100.0
+    cm = (mpu or 0.01) * (1.0 if fbx_metres else 100.0)       # file units -> metres or centimetres
     conv = _axis_fn(z_up, fbx_z_up, cm)
     conv_n = _axis_fn(z_up, fbx_z_up, 1.0)
     folder = os.path.dirname(path)
@@ -329,7 +329,7 @@ def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True):
                         conns.append(f'\tC: "OO",{vid},{tid}')
                     conns.append(f'\tC: "OP",{tex_ids[id(img)]},{mid}, "{slot}"')
             conns.append(f'\tC: "OO",{mat_ids[mi]},{mo}')
-    unit_cm = 1.0                                   # the points are written in centimetres
+    unit_cm = 100.0 if fbx_metres else 1.0          # the points are written in metres or centimetres
     up = 2 if fbx_z_up else 1
     z_up = fbx_z_up
     head = ["; FBX 7.4.0 project file", "; Created by EXR View", "",
@@ -600,7 +600,8 @@ def write_usd(path, model, objs, offsets, nodes, z_up, mpu):
 
 
 # ------------------------------------------------------------------ one call for all formats
-def export(path, model, objs, z_up, mpu, keep_place=True, at_origin=False, pivots=None, fbx_z_up=True):
+def export(path, model, objs, z_up, mpu, keep_place=True, at_origin=False, pivots=None, fbx_z_up=True,
+           fbx_metres=False):
     """Write objs to path (the format comes from the extension).
     pivots: {object name: pivot}; at_origin: every object moved so its pivot is at 0, 0, 0;
     keep_place=False with nodes: vertices stay where they are (all nodes at 0)."""
@@ -616,7 +617,7 @@ def export(path, model, objs, z_up, mpu, keep_place=True, at_origin=False, pivot
     if ext == ".obj":
         write_obj(path, model, objs, offsets)
     elif ext == ".fbx":
-        write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up)
+        write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up, fbx_metres)
     elif ext in (".glb", ".gltf"):
         write_gltf(path, model, objs, offsets, nodes, z_up, mpu, binary=(ext == ".glb"))
     elif ext in (".usd", ".usdc", ".usda", ".usdz"):
