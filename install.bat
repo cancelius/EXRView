@@ -70,20 +70,21 @@ if "%HAVE_SAVED%"=="1" (
     echo.
 )
 
-echo The program itself is always installed ^(images, EXR sequences, export - about 105 MB download^).
+echo The program itself is always installed ^(images, EXR sequences, export - about 105 MB download, 315 MB on disk^).
+echo Sizes below: download / space on disk after installing. Everything together: about 770 MB on disk.
 echo Choose the optional parts - press Y for yes or N for no:
 echo.
-choice /c YN /n /m "  Video files - open MP4 / MOV / MKV and other videos (OpenCV, about 42 MB, shared with 3D models) [Y/N] "
+choice /c YN /n /m "  Video files - open MP4 / MOV / MKV and other videos (OpenCV, 42 MB / 120 MB, shared with 3D models) [Y/N] "
 if errorlevel 2 (set "OPT_VIDEOIN=0") else (set "OPT_VIDEOIN=1")
-choice /c YN /n /m "  Video export and sound - export MP4 / ProRes, play sound, turntable videos (about 31 MB) [Y/N] "
+choice /c YN /n /m "  Video export and sound - export MP4 / ProRes, play sound, turntable videos (31 MB / 90 MB) [Y/N] "
 if errorlevel 2 (set "OPT_VIDEO=0") else (set "OPT_VIDEO=1")
-choice /c YN /n /m "  OCIO colour management - ACES and other OCIO views (about 4 MB) [Y/N] "
+choice /c YN /n /m "  OCIO colour management - ACES and other OCIO views (4 MB / 12 MB) [Y/N] "
 if errorlevel 2 (set "OPT_OCIO=0") else (set "OPT_OCIO=1")
-choice /c YN /n /m "  3D models - OBJ, FBX, glTF / GLB, USD viewer, check, UV map and export (about 16 MB, plus OpenCV) [Y/N] "
+choice /c YN /n /m "  3D models - OBJ, FBX, glTF / GLB, USD viewer, check, UV map and export (16 MB / 55 MB, plus OpenCV) [Y/N] "
 if errorlevel 2 (set "OPT_3D=0") else (set "OPT_3D=1")
 set "OPT_LOD=0"
 if "%OPT_3D%"=="1" (
-    choice /c YN /n /m "  LODs for 3D models - fewer-triangle levels for Unreal / Unity (about 55 MB) [Y/N] "
+    choice /c YN /n /m "  LODs for 3D models - fewer-triangle levels for Unreal / Unity (55 MB / 180 MB) [Y/N] "
     if errorlevel 2 (set "OPT_LOD=0") else (set "OPT_LOD=1")
 )
 

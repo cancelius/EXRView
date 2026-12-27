@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.13.1
+- install.bat: each optional part shows its download and its space on disk after installing (e.g. LODs:
+  55 MB / 180 MB), and the total – about 315 MB for the program alone, about 770 MB with everything.
+
 ## 2.13.0
 - **Asset preview and Turntable: Look** – *PBR (all maps, lit by the HDRI)*, *Base colour, studio light* (as
   before) or *As in the viewport* – and **Ground shadow** (PBR): the soft contact shadow under the model, also on a

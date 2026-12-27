@@ -32,7 +32,7 @@ import model_export
 import gizmo
 
 APP_NAME = "EXR View"
-VERSION = "2.13.0"
+VERSION = "2.13.1"
 
 IMG_PATTERNS = " ".join("*" + x for x in sorted(core.IMAGE_EXTS)) + " *.EXR"
 VIDEO_PATTERNS = " ".join("*" + x for x in sorted(core.VIDEO_EXTS))
