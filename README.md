@@ -17,7 +17,7 @@ including very large 360° / VR stereo frames, and has grown into a small everyd
 - **Rename files:** rename or renumber a whole sequence, with a preview and Undo.
 - **Overlays, rulers and guides:** rulers in px, %, UV, mm, cm or inches with a movable 0; guides that snap to steps, the centre or picture edges.
 - **Tileable textures:** repeat preview, offset, make seamless, split ORM / packed maps into channels.
-- **3D models:** a quick look at OBJ, FBX, glTF / GLB and USD files – display modes incl. bounding box, objects, gizmo, pivots, model check and UV map, export, asset previews and turntables.
+- **3D models:** a quick look at OBJ, FBX, glTF / GLB and USD files – PBR view with all maps lit by an HDRI, display modes incl. bounding box, Outliner, gizmo, pivots, model check and UV map, LODs and collision, export, asset previews and turntables.
 
 ![EXR View with the sequence info popup (right-click)](docs/screenshots/view_02.jpg)
 
@@ -77,16 +77,17 @@ The main goal is fast, smooth review:
 - **3D model viewer:** OBJ, FBX, GLB / glTF, USD / USDA / USDC / USDZ, STL, PLY, DAE
   and 3DS – open a model the same way as an image. Display modes: shaded, shaded + wire,
   wireframe, normals, X-Ray, **bounding box** and shaded + bounding box (with the size along
-  X / Y / Z in the units in use); the model's textures and maps (base colour, normal, roughness /
-  metallic …), a UV checker or any picture; a colour for untextured models; a grid at the
+  X / Y / Z in the units in use); **PBR** (L) – all maps at once (base colour, normal, roughness,
+  metallic, occlusion / ORM, emissive, opacity) lit by an HDRI, with a ground shadow; or one map at a
+  time, a UV checker or any picture; a colour for untextured models; a grid at the
   world's 0 and the world axes; model info (vertices, triangles, materials, size).
   **Objects list** (show / hide, select, H / Shift+H / Alt+H), **move / rotate / scale gizmo**
   with snapping, **pivots** (bottom, centre, sides …), Move to 0, 0, 0 and **Drop to origin**
   (Ctrl+B). **Check model** (problems, UV map with UDIM tiles and UV sets, texel density).
   **Export** to FBX, OBJ, GLB / glTF, USD / USDZ (whole model, shown / selected objects or each
   object to its own file). **Asset previews** and **turntables** (MP4, GIF, WebP, PNG sequence,
-  sprite sheet), also for a whole folder. Animation, skinning and full PBR materials are not
-  shown: this is a quick look, not a renderer.
+  sprite sheet), also for a whole folder. Animation and skinning are not shown, and PBR has no
+  ray tracing (no sharp shadows): it is a fast look, not a final renderer.
   See [3D models](#3d-models).
 - Pixel values under the cursor (true linear values).
 - **NaN / fireflies** (top bar, Ctrl+Shift+N): looks through the whole sequence, In / Out or the frame
@@ -327,9 +328,12 @@ opening an image sequence switches back.
 | Q / W / E / R | Select / Move / Rotate / Scale (gizmo in the view) |
 | K | Measure lengths and areas; again: hide / show (Enter / Esc ends, Backspace takes a point back, Ctrl+C copies as text) |
 | D | Display mode: Shaded, Shaded + Wire, Wireframe, Normals, X-Ray (see-through faces with the model's edges), Bounding box, Shaded + Bounding box (with the size along X / Y / Z in the units in use) |
-| T / G | Textures / grid on or off. The grid lies at the world's 0 (Y = 0, with the axes) – Ctrl+B puts the model on it; the arrow of the Grid button switches it to *under the model* |
+| L | PBR on / off: all texture maps at once, lit by an HDRI (PBR button; its arrow: settings, HDRI, ground, normal map OpenGL / DirectX) |
+| Shift + L | The HDRI behind the model on / off (PBR) |
+| Shift + right-drag | Turn the HDRI around the model (PBR) |
+| T / G | Textures / grid on or off. The grid lies at the world's 0 (Y = 0, with the axes) – Ctrl+B puts the model on it; the arrow of the Grid button switches it to *under the model*; the arrow also sets the **grid colour** and strength |
 | Colour (button) | The model's colour where no texture is shown: material colour, greys, clay, blue-grey or any other |
-| Texture list (next to Textures) | Show the model with another of its maps: Base colour, Normal, Roughness / Metallic, Occlusion, Emissive ... The glTF Roughness / Metallic map can also be shown one channel at a time: Roughness (G), Metallic (B) |
+| Texture list (next to Textures, PBR off) | Show the model with another of its maps: Base colour, Normal, Roughness / Metallic, Occlusion, Emissive ... The glTF Roughness / Metallic map can also be shown one channel at a time: Roughness (G), Metallic (B) |
 | X | Coloured X / Y / Z world axes at 0, 0, 0 on or off (labelled *World 0, 0, 0*; the pivot has its own small axes, labelled *Pivot*, joined to 0, 0, 0 by a dashed line when apart, with its distance from 0, 0, 0 along X / Y / Z; the small axes in the bottom-left corner are always shown) |
 | U | Z-up: stand up models that use Z as up (e.g. from 3ds Max) |
 | P | Show / hide the pivots (in 3D; with images P is the 360° view) |
@@ -351,6 +355,19 @@ opening an image sequence switches back.
 | Right-click | Model info and warnings (e.g. textures that were not found) |
 | Ctrl + Shift + E | Save view: PNG / JPEG up to 4× the window size, optionally with a transparent background, with or without grid and axes |
 | Ctrl + P | Print the 3D view (PDF… button: save as PDF) |
+
+**PBR** (the PBR button next to Textures, or L): all the model's maps at once – base colour, normal map,
+roughness (or glossiness), metallic, occlusion or ORM (R = occlusion, G = roughness, B = metallic), emissive
+and opacity (cut-outs) – lit by an HDRI, like in a game engine. There is no ray tracing, so it is instant:
+diffuse light comes from the HDRI, reflections from its blurred levels (blurrier on rougher surfaces), and a
+filmic tone curve keeps bright highlights soft. The arrow next to the button: **PBR settings…** (light – the
+built-in soft studio or your own .hdr / .exr, a list of recent ones; turn the light; exposure; the HDRI behind
+the model with blur; normal map Auto (by the _GL / _DX name) / OpenGL / DirectX and its strength; occlusion
+on / off; *Show* one input on its own – base colour, normals, roughness, metallic, occlusion – to check the
+maps), **HDRI behind the model** (Shift+L) and **Ground**: a soft contact shadow under the model and a dark
+floor instead of the lower half of the HDRI, so nothing lights the model from below and it stands on the
+ground. Shift + right-drag turns the HDRI. Asset previews and turntables can use the PBR look too (with or
+without the ground shadow).
 
 FBX and OBJ files that also contain lines or splines (e.g. from 3ds Max) are loaded too:
 the lines are skipped, and binary FBX files that the main library cannot read are opened
@@ -479,8 +496,8 @@ origin, the original one from the file, or **any of 27 box points…** (Shift+P:
 three 3 × 3 grids – top, middle and bottom of the bounding box – for the 8 corners, 12 edge middles, 6
 face centres and the centre; it stays open, a click sets the pivot), or **by hand** (Insert: the Move gizmo then
 moves only the pivot – *PIVOT ONLY* next to it, grid snap works – and **Shift+click** on the model puts
-the pivot on that point, snapping to corners; Insert again ends it; with **Snap vertex** (V, next to
-Snap grid) the dragged pivot sticks to the vertex nearest the cursor; **Rotate** (E) turns the pivot's
+the pivot on that point, snapping to corners; Insert again ends it; with **Snap vertex** (V, in the
+Snap button's menu) the dragged pivot sticks to the vertex nearest the cursor; **Rotate** (E) turns the pivot's
 axes – the object's own axes: the gizmo's *Local* setting follows them, and FBX / glTF exports write
 the object with that rotation, its vertices in its own axes. Unreal bakes a node's rotation into the
 vertices on import unless *Transform Vertex to Absolute* is off) – for the selected objects (each its own) or, with nothing
@@ -502,8 +519,9 @@ to see them again – they are not deleted. They stay while you orbit and show i
 objects (or, with nothing selected, the whole model) – arrows and plane squares to move, the centre
 circle to move freely along the screen, rings to rotate,
 axis boxes and a centre box (uniform) to scale; rotation and scale turn around each object's pivot. Every
-change goes straight into the vertices; Ctrl+Z undoes. **World / Local** axes; **Snap grid** (ground grid
-steps), **Snap °** (1 – 90°) and **Snap %** (1 – 50 %), each on / off, the arrow picks the step.
+change goes straight into the vertices; Ctrl+Z undoes. **World / Local** axes; one **Snap** button (coloured
+while any is on) with grid steps, vertices (V), rotate steps (1 – 90°) and scale steps (1 – 50 %), each on / off with
+its step size.
 
 **Convert a folder of 3D models…** (Model menu, or the arrow next to Open – also without a model open):
 every model in a folder (and its subfolders, if you like) written in another format in one go – FBX, OBJ,
