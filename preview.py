@@ -47,8 +47,35 @@ def background(size, mode, c1, c2, height=None):
     return img
 
 
+LOOKS = [("PBR – all maps, lit by the HDRI", "pbr"), ("Base colour, studio light", "base"),
+         ("As in the viewport", "view")]
+
+
+def apply_look(r, model, look, shadow):
+    """Set the renderer for a picture: PBR (no HDRI behind – the picture has its own background, with or
+    without the ground shadow), the base colour, or as in the viewport. Returns what restore_look needs."""
+    import pbr
+    keep = (r.use_textures, r.map_name, r.tex_chan, r.pbr.show_bg, r.pbr.ground)
+    names = list(getattr(model, "map_names", []) or [])
+    if look == "pbr":
+        r.use_textures, r.map_name, r.tex_chan = True, pbr.PBR_KEY, -1
+        r.pbr.show_bg = False
+        if r.pbr.ground != bool(shadow):
+            r.pbr.set_ground(bool(shadow))
+    elif look == "base" and names:
+        r.use_textures, r.tex_chan = True, -1
+        r.map_name = "Base colour" if "Base colour" in names else names[0]
+    return keep
+
+
+def restore_look(r, keep):
+    r.use_textures, r.map_name, r.tex_chan, r.pbr.show_bg = keep[:4]
+    if r.pbr.ground != keep[4]:
+        r.pbr.set_ground(keep[4])
+
+
 def render(main, size, bg="none", c1="#3a3a3e", c2="#202024", angle="34", margin=0.06, fill=True,
-           textured=True):
+           textured=True, look=None, shadow=False):
     """The open model as a size × size QImage."""
     v = main.viewer
     r = v.r3d
@@ -56,13 +83,8 @@ def render(main, size, bg="none", c1="#3a3a3e", c2="#202024", angle="34", margin
         return None
     keep = (r.yaw, r.pitch, r.dist, np.array(r.target), r.radius, set(r.selected),
             getattr(r, "pivot_marks", []))
-    keep_tex = (r.use_textures, r.map_name, r.tex_chan)
+    keep_look = apply_look(r, v.model, look or ("base" if textured else "view"), shadow)
     try:
-        names = list(getattr(v.model, "map_names", []) or [])
-        if textured and names:                   # the model's own colour textures, whatever is shown now
-            r.use_textures = True
-            r.map_name = "Base colour" if "Base colour" in names else names[0]
-            r.tex_chan = -1
         r.selected = set()                       # no selection highlight in the picture
         r.pivot_marks = []
         if angle in CAMERA:
@@ -73,7 +95,7 @@ def render(main, size, bg="none", c1="#3a3a3e", c2="#202024", angle="34", margin
         shot = v.render_model_image(ss, ss, transparent=True, grid=False, axes=False)
     finally:
         r.yaw, r.pitch, r.dist, r.target, r.radius, r.selected, r.pivot_marks = keep
-        r.use_textures, r.map_name, r.tex_chan = keep_tex
+        restore_look(r, keep_look)
         v.update()
     if shot is None:
         return None
@@ -143,6 +165,30 @@ class ColourButton(QtWidgets.QToolButton):
             self.changed.emit()
 
 
+def look_controls(form, s, prefix):
+    """The Look row (PBR / base colour / as in the viewport) and the Ground shadow box, from the settings."""
+    cb = QtWidgets.QComboBox()
+    for n, k in LOOKS:
+        cb.addItem(n, k)
+    cb.setToolTip("PBR: all texture maps, lit by the HDRI of PBR settings (not shown behind – the picture has its\n"
+                  "own background). Base colour: the colour textures in the plain studio light.\n"
+                  "As in the viewport: whatever the 3D view shows now.")
+    cb.setCurrentIndex(max(0, cb.findData(s.value(prefix + "_look", "pbr"))))
+    ck = QtWidgets.QCheckBox("Ground shadow")
+    ck.setToolTip("PBR: a soft contact shadow under the model and no light from below – it stands on the ground")
+    ck.setChecked(s.value(prefix + "_shadow", "true") in (True, "true"))
+    row = QtWidgets.QHBoxLayout()
+    row.addWidget(cb, 1)
+    row.addWidget(ck)
+    form.addRow("Look", row)
+
+    def en(*_):
+        ck.setEnabled(cb.currentData() == "pbr")
+    cb.currentIndexChanged.connect(en)
+    en()
+    return cb, ck
+
+
 class PreviewDialog(QtWidgets.QDialog):
     def __init__(self, main):
         super().__init__(main)
@@ -194,11 +240,12 @@ class PreviewDialog(QtWidgets.QDialog):
         row.addStretch(1)
         form.addRow("", row)
 
+        self.cb_look, self.ck_shadow = look_controls(form, s, "pv")
         self.ck_tex = QtWidgets.QCheckBox("Model's base colour textures")
+        self.ck_tex.setVisible(False)
         self.ck_tex.setToolTip("On: the model's own colour textures, whatever map is shown in the viewport.\n"
                                "Off: exactly as in the viewport (textures on / off, map, colour)")
         self.ck_tex.setChecked(s.value("pv_tex", "true") in (True, "true"))
-        form.addRow("", self.ck_tex)
         note = QtWidgets.QLabel("Uses the display mode (Shaded, Wire …) set in the 3D toolbar.\n"
                                 "Grid, axes, selection and pivots are left out.")
         note.setStyleSheet("color:#999;")
@@ -253,6 +300,8 @@ class PreviewDialog(QtWidgets.QDialog):
             w.currentIndexChanged.connect(self._changed)
         self.ck_fill.toggled.connect(self._changed)
         self.ck_tex.toggled.connect(self._changed)
+        self.cb_look.currentIndexChanged.connect(self._changed)
+        self.ck_shadow.toggled.connect(self._changed)
         self.sp_margin.valueChanged.connect(self._changed)
         self.bt_c1.changed.connect(self._changed)
         self.bt_c2.changed.connect(self._changed)
@@ -264,7 +313,8 @@ class PreviewDialog(QtWidgets.QDialog):
     def opts(self):
         return dict(bg=self.cb_bg.currentData(), c1=self.bt_c1.colour, c2=self.bt_c2.colour,
                     angle=self.cb_angle.currentData(), margin=self.sp_margin.value() / 100.0,
-                    fill=self.ck_fill.isChecked(), textured=self.ck_tex.isChecked())
+                    fill=self.ck_fill.isChecked(), textured=self.ck_tex.isChecked(),
+                    look=self.cb_look.currentData(), shadow=self.ck_shadow.isChecked())
 
     def _remember(self):
         s = self.main.settings
@@ -279,6 +329,8 @@ class PreviewDialog(QtWidgets.QDialog):
         s.setValue("pv_over", self.ck_over.isChecked())
         s.setValue("pv_sub", self.ck_sub.isChecked())
         s.setValue("pv_tex", self.ck_tex.isChecked())
+        s.setValue("pv_look", self.cb_look.currentData())
+        s.setValue("pv_shadow", self.ck_shadow.isChecked())
 
     def _changed(self, *_):
         bg = self.cb_bg.currentData()

@@ -78,6 +78,11 @@ class ExportOptions:
         self.spherical = False
         self.stereo = "mono"
         self.sound = None          # (sound file, start seconds) for video export
+        self.sound_gain = 1.0      # sound level in the video (1.0 = as in the file)
+        self.flip_g = False        # normal map: green turned over (G -> 1 - G), OpenGL <-> DirectX
+        self.swap_gldx = False     # ... and _GL / _DX swapped in the written names
+        self.shapes = None         # drawn shapes (annotate) written on the frames, or None
+        self.burn = None           # burn-in: {"frame", "tc", "file", "seq", "date", "text", "custom", "pos", "size", "box"}
 
 
 def _safe(name):
@@ -151,6 +156,9 @@ def target_path(seq, i, opts, layer=None):
         stem = _insert_tag(stem, tag)
     if layer is not None:
         stem += "_" + _safe(layer.name)
+    if getattr(opts, "swap_gldx", False):
+        import packing
+        stem = packing.swap_gl_dx(stem) or stem
     return os.path.join(opts.out_dir, stem + opts.ext)
 
 
@@ -221,6 +229,9 @@ class _Processor:
         u0, v0, u1, v1 = o.eye
         if (u0, v0, u1, v1) != (0.0, 0.0, 1.0, 1.0):
             px = px[int(round(v0 * h)):int(round(v1 * h)), int(round(u0 * w)):int(round(u1 * w))]
+        if o.flip_g and px.shape[2] >= 3:              # normal map OpenGL <-> DirectX
+            px = np.array(px, np.float32, copy=True)
+            px[:, :, 1] = 1.0 - px[:, :, 1]
         if o.fmt == "OpenEXR" and not o.as_seen:
             names = [n.split(".")[-1] for n in (fd.channel_names or [])]
             if names and names[-1] == "(0)":            # padding added only for display
@@ -254,6 +265,12 @@ class _Processor:
                     safe = np.where(a > 1e-6, a, 1.0)[:, :, None]
                     rgb = np.where(a[:, :, None] > 1e-6, rgb / safe, 0.0)
                 rgb = self.view(rgb)
+                if o.shapes:                                    # drawn rectangles / arrows / texts
+                    import annotate
+                    rgb = annotate.apply(np.clip(rgb, 0.0, 1.0), o, i, fd.full_width, fd.full_height)
+                if o.burn:                                      # burn-in text on the display values
+                    import burnin
+                    rgb = burnin.apply(np.clip(rgb, 0.0, 1.0), o, i)
         # video has no alpha: premultiplied renders end up over black, like in most players
         out = np.concatenate([rgb, a[:, :, None]], axis=2) if keep_alpha else rgb
         if o.fmt != "OpenEXR" or for_video:
@@ -455,9 +472,67 @@ class ExportDialog(QtWidgets.QDialog):
         self.ck_sound.setText(f"Include sound ({t.name})" if has_sound else "Include sound (this sequence has none – ♪ attaches a file)")
         self.ck_sound.setEnabled(has_sound)
         self.ck_sound.setChecked(has_sound and s.value("exp_sound", "true") in (True, "true"))
-        vl.addWidget(self.ck_sound, 3, 0, 1, 4)
+        vl.addWidget(self.ck_sound, 3, 0, 1, 2)
+        gl = QtWidgets.QHBoxLayout()
+        gl.addWidget(QtWidgets.QLabel("Sound level"))
+        self.sp_gain = QtWidgets.QSpinBox()
+        self.sp_gain.setRange(0, 400)
+        self.sp_gain.setSuffix(" %")
+        self.sp_gain.setSingleStep(5)
+        self.sp_gain.setValue(int(s.value("exp_gain", 100)))
+        self.sp_gain.setToolTip("How loud the sound is in the video: 100 % = as in the sound file\n"
+                                "(the playback volume of EXR View does not change the video by itself)")
+        gl.addWidget(self.sp_gain)
+        self.bt_heard = QtWidgets.QPushButton("as heard")
+        vol = int(round(getattr(getattr(main, "audio", None), "volume", 1.0) * 100))
+        self.bt_heard.setToolTip(f"Use the playback volume ({vol} %)")
+        self.bt_heard.clicked.connect(lambda: self.sp_gain.setValue(vol))
+        gl.addWidget(self.bt_heard)
+        gl.addStretch(1)
+        vl.addLayout(gl, 3, 2, 1, 3)
+        self.ck_sound.toggled.connect(self.sp_gain.setEnabled)
+        self.ck_sound.toggled.connect(self.bt_heard.setEnabled)
+        self.sp_gain.setEnabled(self.ck_sound.isChecked())
+        self.bt_heard.setEnabled(self.ck_sound.isChecked())
         self.ck_360.toggled.connect(self.cb_stereo.setEnabled)
         self.cb_stereo.setEnabled(self.ck_360.isChecked())
+        # GIF / WebP: width, every n-th frame, loop, WebP quality, GIF dither
+        self.anim_box = QtWidgets.QWidget()
+        al = QtWidgets.QHBoxLayout(self.anim_box)
+        al.setContentsMargins(0, 0, 0, 0)
+        self.cb_aw = QtWidgets.QComboBox()
+        for name_, v_ in vx.ANIM_WIDTHS:
+            self.cb_aw.addItem(name_, v_)
+        self.cb_aw.setCurrentIndex(max(0, self.cb_aw.findData(int(s.value("exp_anim_w", 800)))))
+        self.cb_aw.setToolTip("Width of the animation (height follows). GIF / WebP files grow fast with size.")
+        self.cb_step = QtWidgets.QComboBox()
+        for name_, v_ in vx.ANIM_STEPS:
+            self.cb_step.addItem(name_, v_)
+        self.cb_step.setCurrentIndex(max(0, self.cb_step.findData(int(s.value("exp_anim_step", 1)))))
+        self.cb_step.setToolTip("Fewer frames: a smaller file; the animation keeps its length (each frame shows longer)")
+        self.ck_loop = QtWidgets.QCheckBox("Loop")
+        self.ck_loop.setChecked(s.value("exp_anim_loop", "true") in (True, "true"))
+        self.lbl_wq = QtWidgets.QLabel("Quality")
+        self.cb_wq = QtWidgets.QComboBox()
+        for name_, v_ in vx.WEBP_QUALITIES:
+            self.cb_wq.addItem(name_, v_)
+        self.cb_wq.setCurrentIndex(max(0, self.cb_wq.findData(int(s.value("exp_webp_q", 80)))))
+        self.ck_dither = QtWidgets.QCheckBox("Dither")
+        self.ck_dither.setToolTip("GIF has only 256 colours: dithering hides banding in gradients (skies, glows)\n"
+                                  "but makes the file bigger and adds fine noise")
+        self.ck_dither.setChecked(s.value("exp_gif_dither", "true") in (True, "true"))
+        for w_ in (QtWidgets.QLabel("Width"), self.cb_aw, self.cb_step, self.ck_loop, self.lbl_wq, self.cb_wq,
+                   self.ck_dither):
+            al.addWidget(w_)
+        al.addStretch(1)
+        vl.addWidget(self.anim_box, 4, 0, 1, 5)
+        for w_ in (self.cb_aw, self.cb_step, self.cb_wq):
+            w_.currentIndexChanged.connect(lambda _=None: hasattr(self, "ed_dir") and self._update())
+        for w_ in (self.ck_loop, self.ck_dither):
+            w_.toggled.connect(lambda _=None: hasattr(self, "ed_dir") and self._update())
+        self._vid_only = [self.cb_vq, self.ck_gpu, self.ck_360, self.cb_stereo, self.ck_sound, self.sp_gain,
+                          self.bt_heard] + [vl.itemAtPosition(0, 0).widget()] + \
+            [gl.itemAt(0).widget()]
         vl.setColumnStretch(4, 1)
         self.vid_row_label = QtWidgets.QLabel("Video")
         form.addRow(self.vid_row_label, self.vid_box)
@@ -478,6 +553,79 @@ class ExportDialog(QtWidgets.QDialog):
         for r in (self.r_seen, self.r_raw):
             r.toggled.connect(lambda _=None: setattr(self, "as_seen_touched", True))
         form.addRow("Colour", cw)
+
+        # burn-in: the same setting as the Burn-in button (shown over the picture while on)
+        import burnin
+        bw = QtWidgets.QWidget()
+        bv = QtWidgets.QVBoxLayout(bw)
+        bv.setContentsMargins(0, 0, 0, 0)
+        bv.setSpacing(2)
+        bl = QtWidgets.QHBoxLayout()
+        self.ck_burn = QtWidgets.QCheckBox("Write on the frames (the same as the Burn-in button)")
+        self.ck_burn.setChecked(burnin.is_on(s))
+        self.ck_burn.setToolTip("The same as the Burn-in button: shown over the picture while on, and burnt into\n"
+                                "the exported pictures / video (only 'As seen on screen')")
+        self.lbl_burn = QtWidgets.QLabel()
+        self.lbl_burn.setStyleSheet("color:#aaa;")
+        self.btn_burn = QtWidgets.QPushButton("Settings…")
+        self.btn_burn.setAutoDefault(False)
+        self.lbl_burn.setWordWrap(True)
+        bl.addWidget(self.ck_burn)
+        bl.addStretch(1)
+        bl.addWidget(self.btn_burn)
+        bv.addLayout(bl)
+        bv.addWidget(self.lbl_burn)
+
+        def burn_update(*_):
+            self.ck_burn.setEnabled(self.r_seen.isChecked())
+            self.ck_burn.blockSignals(True)
+            self.ck_burn.setChecked(burnin.is_on(s))
+            self.ck_burn.blockSignals(False)
+            txt = burnin.describe(s)
+            if not self.r_seen.isChecked():
+                txt = "only with 'As seen on screen'"
+            self.lbl_burn.setText(txt)
+            self.lbl_burn.setEnabled(self.ck_burn.isChecked() and self.r_seen.isChecked())
+        self._burn_update = burn_update
+        self.ck_burn.toggled.connect(lambda on: (main.set_burn(on), burn_update()))
+        self.btn_burn.clicked.connect(lambda: (main.show_burn_panel(self), burn_update()))
+        self.r_seen.toggled.connect(burn_update)
+        self.r_raw.toggled.connect(burn_update)
+        burn_update()
+        form.addRow("Burn-in", bw)
+
+        # drawn shapes (the Draw button) written on the frames
+        n_sh = len(getattr(main, "shapes", []) or [])
+        self.ck_shapes = QtWidgets.QCheckBox(f"Draw the shapes on the frames  ({n_sh} shape(s) – the Draw button)"
+                                             if n_sh else "Draw the shapes on the frames  (none drawn – the Draw button)")
+        self.ck_shapes.setToolTip("Rectangles, ellipses, arrows and texts from Draw, each on its own frames, written\n"
+                                  "into the exported pictures / video (only 'As seen on screen'). Line and text sizes\n"
+                                  "grow with the picture: as on a 1920 px wide screen.")
+        self.ck_shapes.setChecked(n_sh > 0 and s.value("exp_shapes", "true") in (True, "true"))
+
+        def shapes_enable(*_):
+            self.ck_shapes.setEnabled(n_sh > 0 and self.r_seen.isChecked())
+        self.r_seen.toggled.connect(shapes_enable)
+        self.r_raw.toggled.connect(shapes_enable)
+        shapes_enable()
+        form.addRow("Shapes", self.ck_shapes)
+
+        # normal map: green flipped in the view -> written so, and _GL / _DX swapped in the names
+        self.ck_swap = None
+        if main.viewer.flip_g:
+            nw = QtWidgets.QWidget()
+            nl = QtWidgets.QHBoxLayout(nw)
+            nl.setContentsMargins(0, 0, 0, 0)
+            lb = QtWidgets.QLabel("Green flipped (as on screen) – OpenGL ↔ DirectX")
+            lb.setStyleSheet("color:#6ec8ff;")
+            self.ck_swap = QtWidgets.QCheckBox("Swap _GL / _DX in the names")
+            self.ck_swap.setToolTip("Rock_Normal_GL.png → Rock_Normal_DX.png (and back); names without GL / DX stay")
+            self.ck_swap.setChecked(s.value("exp_swap_gldx", "true") in (True, "true"))
+            self.ck_swap.toggled.connect(lambda _=None: hasattr(self, "ed_dir") and self._update())
+            nl.addWidget(lb)
+            nl.addWidget(self.ck_swap)
+            nl.addStretch(1)
+            form.addRow("Normal map", nw)
 
         # alpha, size, eye
         self.ck_alpha = QtWidgets.QCheckBox("Include alpha (straight / un-premultiplied when 'as seen')")
@@ -558,7 +706,7 @@ class ExportDialog(QtWidgets.QDialog):
         self.ed_file.textChanged.connect(self._update)
         for w in (self.cb_bits, self.cb_exrt, self.cb_comp, self.cb_size, self.cb_tag, self.cb_vq, self.cb_stereo):
             w.currentIndexChanged.connect(self._update)
-        for w in (self.sp_q, self.sp_fps):
+        for w in (self.sp_q, self.sp_fps, self.sp_gain):
             w.valueChanged.connect(self._update)
         for w in (self.r_seen, self.ck_alpha, self.ck_eye, self.ck_gpu, self.ck_360, self.ck_sound):
             w.toggled.connect(self._update)
@@ -645,6 +793,27 @@ class ExportDialog(QtWidgets.QDialog):
             out = self.ed_file.text().strip()
             rows.append(("File", os.path.basename(out) or "–"))
             rows.append(("Folder", os.path.dirname(out) or "–"))
+            if vx.is_anim(vf[2]):
+                step = self.cb_step.currentData()
+                n = len(idx[::step])
+                fps = self.sp_fps.value()
+                tw = self.cb_aw.currentData()
+                if vf[2] == "gif":
+                    rows.append(("Format", "Animated GIF · 256 colours, one palette for all frames"
+                                 + (" · dithered" if self.ck_dither.isChecked() else "")))
+                else:
+                    q = self.cb_wq.currentData()
+                    rows.append(("Format", "Animated WebP · " + ("lossless" if q > 100 else f"quality {q}")))
+                if src:
+                    ow, oh = (w, h) if (not tw or w <= tw) else (tw, max(1, round(h * tw / w)))
+                    rows.append(("Size", f"{ow} × {oh} px" + ("" if (ow, oh) == (w, h) else f"  (from {w} × {h})")))
+                eff = fps / step if fps else 0
+                rows.append(("Length", f"{n} frames at {eff:g} fps = {n / eff:.2f} s" if eff else f"{n} frames"))
+                rows.append(("Plays", "in a loop" if self.ck_loop.isChecked() else "once"))
+                rows.append(("Colour", colour))
+                if n > 600:
+                    rows.append(("⚠", f"{n} frames – a big file; try every 2nd frame or a smaller width"))
+                return rows
             if vf[2] == "prores":
                 rows.append(("Format", "MOV · Apple ProRes 422 HQ · 10-bit 4:2:2 · Rec.709"))
             else:
@@ -691,7 +860,9 @@ class ExportDialog(QtWidgets.QDialog):
             t = getattr(m, "track", None)
             if self.ck_sound.isChecked() and self.ck_sound.isEnabled() and t is not None:
                 a = "PCM 16-bit" if vf[2] == "prores" else "AAC 256 kbit/s"
-                rows.append(("Sound", f"{t.name} → {a}, stereo 48 kHz, cut to the exported frames"))
+                lvl = self.sp_gain.value()
+                rows.append(("Sound", f"{t.name} → {a}, stereo 48 kHz, cut to the exported frames"
+                             + ("" if lvl == 100 else f", level {lvl} %")))
             else:
                 rows.append(("Sound", "none"))
             return rows
@@ -793,6 +964,16 @@ class ExportDialog(QtWidgets.QDialog):
         self.lbl_savefile.setVisible(video)
         self.file_row.setVisible(video)
         if video:
+            fam = next(v[2] for v in vx.VIDEO_FORMATS if v[0] == name)
+            anim = vx.is_anim(fam)
+            for w_ in self._vid_only:
+                if w_ is not None:
+                    w_.setVisible(not anim)
+            self.anim_box.setVisible(anim)
+            self.lbl_wq.setVisible(fam == "webp")
+            self.cb_wq.setVisible(fam == "webp")
+            self.ck_dither.setVisible(fam == "gif")
+            self.vid_row_label.setText("Animation" if anim else "Video")
             ext = next(v[1] for v in vx.VIDEO_FORMATS if v[0] == name)
             self.ed_file.setText(os.path.splitext(self.ed_file.text())[0] + ext)
             self.ck_alpha.setEnabled(False)
@@ -875,6 +1056,8 @@ class ExportDialog(QtWidgets.QDialog):
         o.size_tag = self.cb_tag.currentData()
         if self.ck_eye.isVisible() and self.ck_eye.isChecked():
             o.eye = self.main.viewer.eye
+        ck_swap = getattr(self, "ck_swap", None)
+        o.swap_gldx = bool(self.main.viewer.flip_g and ck_swap is not None and ck_swap.isChecked())
         targets = [t for _, t, _ in jobs_for(o)]
         srcs = {os.path.normcase(os.path.abspath(p)) for p in self.main.seq.paths}
         clash = [t for t in targets if os.path.normcase(os.path.abspath(t)) in srcs]
@@ -897,6 +1080,11 @@ class ExportDialog(QtWidgets.QDialog):
         o.paths = [m.seq.paths[i] for i in o.indices]
         o.out_dir = self.ed_dir.text().strip()
         o.fmt = self.cb_fmt.currentText()
+        o.flip_g = bool(m.viewer.flip_g)
+        ck_swap = getattr(self, "ck_swap", None)
+        o.swap_gldx = bool(o.flip_g and ck_swap is not None and ck_swap.isChecked())
+        if ck_swap is not None:
+            m.settings.setValue("exp_swap_gldx", ck_swap.isChecked())
         if vx.is_video_format(o.fmt):
             vf = next(v for v in vx.VIDEO_FORMATS if v[0] == o.fmt)
             o.ext, o.vfamily = vf[1], vf[2]
@@ -907,11 +1095,24 @@ class ExportDialog(QtWidgets.QDialog):
             o.spherical = self.ck_360.isChecked()
             o.stereo = self.cb_stereo.currentData()
             o.alpha = False
+            if vx.is_anim(o.vfamily):
+                o.spherical = False
+                o.anim_width = self.cb_aw.currentData()
+                o.anim_step = self.cb_step.currentData()
+                o.anim_loop = self.ck_loop.isChecked()
+                o.webp_q = self.cb_wq.currentData()
+                o.gif_dither = self.ck_dither.isChecked()
+                for k_, v_ in (("exp_anim_w", o.anim_width), ("exp_anim_step", o.anim_step),
+                               ("exp_anim_loop", o.anim_loop), ("exp_webp_q", o.webp_q),
+                               ("exp_gif_dither", o.gif_dither)):
+                    m.settings.setValue(k_, v_)
             t = getattr(m, "track", None)
             if self.ck_sound.isChecked() and t is not None and t.pcm is not None and o.indices:
                 # the sound time of the first exported frame, at the export frame rate
                 o.sound = (t.path, (m.seq.frames[o.indices[0]] - t.frame0) / o.fps)
+            o.sound_gain = self.sp_gain.value() / 100.0
             m.settings.setValue("exp_sound", self.ck_sound.isChecked())
+            m.settings.setValue("exp_gain", self.sp_gain.value())
             m.settings.setValue("exp_vq", self.cb_vq.currentIndex())
             m.settings.setValue("exp_gpu", o.use_gpu)
         else:
@@ -945,6 +1146,17 @@ class ExportDialog(QtWidgets.QDialog):
         s.setValue("exp_q", o.jpg_quality)
         s.setValue("exp_bits", self.cb_bits.currentText())
         s.setValue("exp_alpha", o.alpha)
+        ck_sh = getattr(self, "ck_shapes", None)
+        if ck_sh is not None and ck_sh.isEnabled():
+            s.setValue("exp_shapes", ck_sh.isChecked())
+            if ck_sh.isChecked() and o.as_seen:
+                import copy
+                o.shapes = copy.deepcopy(m.shapes)
+        import burnin
+        if burnin.is_on(s) and o.as_seen:
+            o.burn = burnin.load(s)
+            if not vx.is_video_format(o.fmt):
+                o.fps = float(m.sp_fps.value())               # timecode at the playback rate
         return o
 
 
@@ -1030,6 +1242,8 @@ def _run_video_export(main, opts, workers):
     t0 = time.time()
 
     def on_progress(done, tot):
+        if prog.maximum() != tot:
+            prog.setMaximum(tot)
         prog.setValue(done)
         el = time.time() - t0
         fps = done / el if el > 0 else 0

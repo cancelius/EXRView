@@ -1,5 +1,399 @@
 # Changelog
 
+## 2.13.0
+- **Asset preview and Turntable: Look** – *PBR (all maps, lit by the HDRI)*, *Base colour, studio light* (as
+  before) or *As in the viewport* – and **Ground shadow** (PBR): the soft contact shadow under the model, also on a
+  transparent background (PNG, sprite sheet, WebP). The HDRI itself is not drawn behind – the picture has its own
+  background. Batch previews and turntables use the same choices.
+
+## 2.12.3
+- PBR settings open in the top-left corner of the 3D view (not over the middle of the model); moved elsewhere,
+  they open there the next time.
+
+## 2.12.2
+- Fix: Measure stayed on (and coloured) after Esc. Esc ends the line, Esc again clears the measurements, and Esc
+  once more (nothing left) leaves Measure – back to Select.
+- PBR: its arrow menu starts with "PBR on  L"; the tooltip names L and Shift + right-drag.
+
+## 2.12.1
+- Fix: PBR – **black spots in bright reflections.** HDRIs with a very bright sun (above 65 504) became infinite
+  on the graphics card and turned black; the light is now kept within range and no NaN reaches the picture.
+- PBR: **glossiness / smoothness maps** (_Gloss, _Glossiness, _Smoothness) are used too (roughness = 1 − gloss),
+  when the model has no roughness map.
+- **Turn the HDRI with Shift + right-drag** in the 3D view (as in Substance Painter); remembered.
+
+## 2.12.0
+- **PBR button** in the 3D bar (next to Textures, key **L**): all maps at once, lit by an HDRI; the Textures list
+  shows one map again when it is off. Its arrow: PBR settings…, **HDRI behind the model (Shift+L)**, **Ground**,
+  the light (built-in studio, your recent HDRIs, Load HDRI…) and the normal map (Auto / OpenGL / DirectX).
+- **Ground** (PBR): a soft contact shadow under the model – darker where its parts are closer to the floor – and
+  the lower half of the HDRI turns into a dark floor, so nothing lights the model from below; it stands on the
+  ground. No ray tracing (no sharp sun shadows). Shadow strength in PBR settings; it follows moved parts.
+- **The 3D bar in two rows** (view / editing tools), so everything fits; the Textures list is narrower.
+- **One Snap button** for grid steps, vertices, rotate and scale steps (with their step sizes) – coloured while
+  any is on, "Snap (2)" tells how many.
+- **Grid colour** (Grid ▸ arrow ▸ Grid colour): grey, light, white, dark, black, yellow, cyan or any other, and
+  faint / normal / strong – for HDRIs where the grid disappeared.
+
+## 2.11.1
+- Fix: PBR – a loaded HDRI was upside down in reflections and in the background (the sky below). The light
+  itself (the diffuse part) was already the right way up.
+
+## 2.11.0
+- **3D: PBR – all maps at once, lit by an HDRI** (first entry of the Textures list): base colour, normal map,
+  roughness, metallic, occlusion or ORM (R = occlusion, G = roughness, B = metallic), emissive and opacity
+  (cut-outs) together, like in a game engine. No ray tracing: diffuse light from the HDRI (spherical harmonics),
+  reflections from its blurred levels (blurrier on rough surfaces), a filmic tone curve.
+- **PBR settings…** (second entry): light – the built-in soft studio or your own HDRI (.hdr / .exr, remembered in a
+  list), turn the light, exposure, show the HDRI behind the model (with blur); **normal map: Auto (by the
+  _GL / _DX name) / OpenGL / DirectX**, its strength; occlusion on / off; "Show" one input (base colour,
+  normals with the normal map, roughness, metallic, occlusion) to check the maps.
+- The PBR choice is remembered for the next model. Turntables and asset previews use it too.
+- About: **Print…** button (or save as PDF from the print window).
+
+## 2.10.2
+- Draw: **opacity of the outline and the arrow** (the % box next to the width), like the fill's; also in Export.
+
+## 2.10.1
+- **About** fits the screen: a smaller window with a scroll bar, and a Copy button (versions and shortcuts for a
+  bug report). The feature list names the newer tools too.
+- **Changes since opening** list the drawn shapes (drawn, deleted, moved, resized, ends moved, text, look, frames
+  shown on) and the notes (added, removed / edited, marked done).
+
+## 2.10.0
+- **Shapes in Export:** *Draw the shapes on the frames* (Export ▸ Shapes) writes the drawn rectangles, ellipses,
+  arrows and texts into the exported pictures, videos and GIF / WebP – each on its own frames (one, all or a range).
+  Only with *As seen on screen*. Line and text sizes grow with the picture (as on a 1920 px wide screen).
+- **Contact sheet:** *Shapes* tick box draws them on the small pictures too.
+
+## 2.9.1
+- Sound keys: **S** shows / hides the waveform under the timeline; **Alt+S** switches the sound on / off (M still
+  works too).
+
+## 2.9.0
+- **Draw on the picture** (Draw button in the top bar; Draw tools: the arrow or **Shift+D**): rectangles, ellipses,
+  arrows and texts that show exactly where a problem is.
+  - Draw by dragging; Shift: a square / a circle / arrows in 15° steps. After drawing, the shape is selected.
+  - **Select:** click a shape to change it, drag it to move it (Shift: straight), drag the blue handles to resize it
+    or to move an arrow's tail and point anywhere (that also turns its direction).
+  - **Snap to guides and image edges** (on / off): ends, edges and centres stick to them.
+  - **Look:** outline on / off, colour, width; fill on / off, colour, opacity; arrow with a point at the end, at both
+    ends or none; **a text next to each shape** (or a text on its own), its size.
+  - **Shown on:** each shape on this frame only, on all frames, or on frames from … to … (= In / Out fills them in).
+  - Delete, Undo (Ctrl+Z), Clear this frame. While the Draw tools are open the left button draws
+    (Alt+drag / the middle button still pans).
+  - The button is coloured while shapes are shown – a click (or Alt+D) hides / shows them, "Draw (5)" tells how
+    many. Kept with the notes beside the sequence (`<sequence>.notes.json`), so colleagues see them too.
+
+## 2.8.0
+- **Sound waveform on the timeline:** while a sound is attached (♪) or the video has its own, a strip under the
+  timeline shows its waveform, lined up with the frames – so you see where the beats, hits and words are and can
+  place cuts, In / Out and markers on them. It follows "Sound starts at frame…" and the frame rate; dimmed while
+  the sound is off (M); dashed lines where the sound starts and ends. ♪ ▸ Show waveform on the timeline turns it
+  off.
+- Timeline right-click menu in groups with headings – **Markers** (add / edit, previous / next, Marker labels ▸
+  frame numbers / colours / names, Delete all markers), **Notes**, **In / Out** (Trim) – so it is clear what
+  belongs to the markers.
+
+## 2.7.0
+- **Trim to In / Out** (Ctrl+Alt+T, or right-click on the timeline): keep only the frames between In and Out.
+  - Image sequences: **copy** the In / Out frames to a folder – the files untouched, with their numbers or
+    numbered anew (from 1 or from any number, e.g. 1001); or **move the other frames** into a `_trimmed`
+    subfolder next to them – nothing is deleted, and **Restore** in the same window puts them back.
+  - Videos: the In / Out part saved as a new video – **Fast** (no re-encoding, same quality, cut at the nearest
+    key frame) or **Exact frames** (encoded again, H.264 high quality). The original stays.
+
+## 2.6.0
+- **Animated GIF and WebP** (Export ▸ Format: GIF – animated / WebP – animated): a frame range or the whole
+  sequence as one animation – for a chat, a forum post, a README or a quick review.
+  - Width (full size, 1920 … 320 px), every frame or every 2nd / 3rd / 4th (smaller file, same length),
+    frame rate, loop or play once.
+  - GIF: one palette for all frames (no colour flicker), dithering on / off. WebP: High / Good / Small file /
+    Lossless – much smaller than GIF with full colour.
+  - As seen on screen (view, exposure, grade, burn-in …); the summary shows size, length and frame rate.
+- **Stereo** box is coloured while it shows one eye (not Full), like the buttons that are on.
+- Choosing another Stereo eye keeps the zoom and position (no jump to Fit).
+
+## 2.5.1
+- **Grade button works like Burn-in, Notes and Metadata:** a click switches the colour adjust off / on (like
+  Ctrl+G; "Grade (off)" while off); with nothing set yet it opens the settings. The arrow: Grade settings…,
+  Switch off / on, Reset (asks first).
+
+## 2.5.0
+- **Metadata** (button in the top bar; window: the arrow or **Ctrl+Shift+M**; also "All metadata…" in the info
+  popup): everything written in the file's header – Unreal camera position / rotation / FOV, level sequence, map,
+  frame time, engine version, compression, date … grouped (File, unreal, …), full values, matrices as 4 × 4.
+  - **Search** names and values.
+  - **Compare all frames:** reads every frame's header and marks the fields that change (blue) with their range,
+    e.g. "fov 75.5 … 80"; *Only fields that change* hides the rest.
+  - **Tick fields to show them over the picture** (top-left); they follow the frame while playing. The button is
+    coloured while they are shown – a click (or Alt+M) hides / shows them; with none ticked it opens the window.
+  - Copy all, Ctrl+C for selected rows, Save as .txt or .csv (after Compare all frames the .csv has one row per
+    frame – opens in LibreOffice / Excel).
+
+## 2.4.3
+- Fix: the Notes button stayed coloured after all notes were deleted. It is coloured only while there are notes
+  and they are shown; with no notes a click opens the Notes window to write the first one.
+
+## 2.4.2
+- Notes: **Author** box in the Notes window – write your name, initials or anything you like (remembered; empty:
+  no author). At first it holds the Windows user name. The author of an existing note can be changed with a
+  double-click in its Author column.
+
+## 2.4.1
+- **Notes button works like Burn-in:** a click hides / shows the notes (timeline marks and the note in the
+  picture; the notes themselves stay), shortcut **Alt+N**. The button is coloured while they are shown and tells
+  how many there are – "Notes (3)". The arrow: Notes window…, Add note at this frame (N), Previous / Next note,
+  Hide notes. Writing a note (N) shows them again.
+
+## 2.4.0
+- **Normal map: Flip green** (Maps ▸ Flip green – normal map OpenGL ↔ DirectX, **Ctrl+Alt+G**): the green channel
+  turned over (G → 1 − G). An OpenGL normal map (+Y: Blender, Substance, Unity) is shown as DirectX (−Y: Unreal,
+  3ds Max) and back. The Maps button is coloured and says "G flipped" while it is on.
+- **Export writes it so** – a quick converter, also for a whole folder of textures. With *Swap _GL / _DX in the
+  names* (on by default) Rock_Normal_GL.png is written as Rock_Normal_DX.png and back.
+- Normal maps are recognised by their names (_Normal, _Nrm, _Nor, _N …): a small note in the corner says whether
+  the name marks it OpenGL or DirectX, and how it is shown.
+
+## 2.3.0
+- **Notes on frames** (Notes button in the top bar; **N** writes one for the frame on screen): review comments
+  such as "shadow flickers on the left wall". Each note keeps its author (Windows user name) and time.
+  - Kept in a small file beside the frames (`<sequence>.notes.json`), saved at once – colleagues opening the same
+    sequence see the same notes. If the render folder cannot be written, they are kept in EXR View's own folder.
+  - Yellow marks under the timeline (grey when done) – hover to read, click to go there; Alt+Shift+← / → jumps
+    between notes; right-click on the timeline: Add note at this frame.
+  - A yellow note in the top-right corner of the picture on frames that have notes (can be turned off).
+  - Notes window: list of all notes – click to go to the frame, double-click to edit, tick Done when fixed,
+    show / hide done ones, Delete, Copy all (as text for a mail or chat), Save as .txt or .csv.
+  - Contact sheet: the notes in yellow under each picture (Notes tick box).
+- Contact sheet: the title is no longer remembered between sequences (empty = the sequence name).
+
+## 2.2.0
+- **Contact sheet** (Print ▸ Contact sheet…, Ctrl+Shift+K): the frames of the sequence as small pictures in a grid,
+  in one image – to see a whole shot at a glance or send it for review. Whole sequence or In / Out; a number of
+  frames spread evenly, every n-th or every frame; columns, picture width; frame number, timecode and file name
+  under each; a header with title, frame range, view settings and date; dark, black, grey or white background.
+  The frames look as on screen (view, exposure, gamma, grade, channel). The sheet is made again after every
+  change. Save as PNG / JPEG, or Copy and paste it into a mail or chat.
+
+## 2.1.2
+- Fix: the Burn-in settings window showed old choices after they were changed in Export; it now always
+  shows the current ones.
+
+## 2.1.1
+- The Burn-in button only shows / hides the burn-in; its settings are under the arrow. Default: frame number.
+
+## 2.1.0
+- **Burn-in has its own button and window.** Click **Burn-in** (next to Guides, or Ctrl+Shift+B) to show or hide it.
+  The arrow next to the button opens its settings – fields, your text, place, size, plate – every change shown over
+  the picture at once. By default only the frame number is written.
+- **One setting for the view and Export:** while the button is coloured, Export writes the burn-in on the frames.
+  Export shows the same switch with a short summary and a Settings… button (no second set of settings).
+
+## 2.0.1
+- **Burn-in button** next to Guides: coloured while the burn-in preview is drawn over the picture; one click
+  turns it off (or on again) without opening Export. Shortcut **Ctrl+Shift+B**. The orange tag over the
+  preview says so too.
+
+## 2.0.0
+- A milestone after many new tools (NaN / fireflies, flicker graph, scopes, burn-in, appearance settings, 3D measure / locks / pivots …); shortcuts changed in 1.88: Ctrl+E is Export everywhere, Save view is Ctrl+Shift+E
+- Burn-in preview: the burn-in text is drawn over the picture at once while you set it in Export, and stays after closing (play the sequence to see it change); Overlays ▸ Burn-in preview turns it on / off
+
+## 1.99.0
+- Export: Burn-in – write the frame number, timecode, file name, sequence name, date and / or your own text on the exported pictures or video (As seen on screen); six positions, three sizes, with or without a dark plate
+
+## 1.98.4
+- Maps stays for pictures too (packed textures can be opened and changed there); while a packed-maps layout is used, a note in the corner of the picture says which one and what each channel holds
+
+## 1.98.2
+- Compare is coloured while B is open, Maps while a packed-maps layout is used, Settings and About while open
+
+## 1.98.1
+- Export, Print, Rename and Save view are coloured while their window is open
+
+## 1.98.0
+- Scopes (top bar, Ctrl+Shift+S): histogram, waveform, RGB parade and vectorscope (75 % targets, skin tone line) of the frame as shown on screen (view, exposure, gamma, grade), one or all four; follow the frame; log scale; clipped white / pure black / file values above 1.0 in %
+
+## 1.97.0
+- NaN / fireflies and Flicker: a "Why and how to fix…" button – short notes on the usual causes and how to fix them (Unreal settings, re-rendering, compositing)
+
+## 1.96.1
+- Timeline: the marks explain themselves under the mouse – missing frames (which ones and how many), unreadable / empty and suspiciously small frames, NaN / firefly frames
+
+## 1.96.0
+- Flicker (top bar, Ctrl+Shift+G): brightness graph of every frame (and R / G / B), whole sequence or In / Out, whole frame or centre; flicker frames (orange) and jumps (red) over a threshold are marked; click / drag in the graph to go to a frame, previous / next mark, Copy as table; read in parallel at ¼ size
+
+## 1.95.0
+- Find NaN / fireflies (top bar, Ctrl+Shift+N): the whole sequence, In / Out or this frame is checked for NaN / Inf, negative values and fireflies (pixels many times brighter than their neighbours – ratio and minimum brightness can be set), read in parallel; a sortable list of the frames with counts and the brightest value (click to go there), magenta marks above the timeline, dots in the picture; Copy list, Clear marks
+
+## 1.94.1
+- 3D: while a LOD other than LOD0 is shown, a warning in the top-left corner of the view says which LOD and its triangles (also with the Outliner closed)
+
+## 1.94.0
+- Tile is coloured while the Tileable texture window is open; clicking it again (or Ctrl+T) closes the window
+
+## 1.93.2
+- Check model ▸ Fix: Remove unused vertices is greyed out ("– none") when the check finds no loose vertices, like the other fixes
+
+## 1.93.1
+- Tile moved next to Maps in the top bar
+
+## 1.93.0
+- Guides button next to Overlays: coloured while guides are shown, a click hides / shows them ("Guides (n)" when hidden); with no guides a click shows the rulers to drag them from; its arrow holds the rulers and guide commands (show, lock, rulers, ruler units, colour, new guide, clear), moved out of the Overlays menu
+
+## 1.92.6
+- Folder, Freeze, In and Out under the picture are filled with the accent colour when on (In / Out while a point is set) – the bar's own background had hidden it
+
+## 1.92.5
+- Ticked boxes in the toolbars (Grade on B, Names, Colour …) are filled with the accent colour; Settings ▸ Ticked boxes in the accent colour does it everywhere
+
+## 1.92.4
+- Freeze / Freeze A / Freeze B use the same accent colour as the other buttons that are on (they had their own darker blue)
+
+## 1.92.3
+- Fix: the / wipe button made a \ line – the diagonal wipe now leans the way its button shows
+
+## 1.92.2
+- Changes since opening is shown in B's info (right-click on B) too; it also lists showing A / B, B colour and the A / B labels
+
+## 1.92.1
+- Exposure and Gamma: the words are coloured while the value is changed (not 0 / 1.00); a click still resets it
+
+## 1.92.0
+- Grade: the button is coloured (like the other buttons that are on) while a colour adjust is on, instead of the ● / ○ dot; "Grade (off)" when one is set but switched off
+
+## 1.91.2
+- Layer: the tooltip (also on the word Layer, and when greyed out) says these are the EXR layers / AOVs inside one file, not compositing layers
+
+## 1.91.1
+- Fix: Back to the default look now also sets the choices in Settings back (theme, colour, buttons, frames, text size)
+
+## 1.91.0
+- Appearance (in Settings, for images and 3D): theme (dark, dark grey, black), accent colour (blue, orange, green, teal, purple, red, yellow or your own), how buttons that are on look (filled, accent frame, both), frames around toolbar buttons and lists, ticked boxes in the accent colour, text size; applied at once and remembered
+- New default look: buttons that are on are filled with the accent colour and toolbar buttons have a light frame, so it is easy to see what is on
+
+## 1.90.0
+- Outliner: a header row above the objects – its box shows / hides every object (shows "some" when only part is shown), its two locks lock / unlock every object against selecting or moving
+
+## 1.89.0
+- Convert a folder of 3D models (Model menu, or the arrow next to Open): every model in a folder (and subfolders) to FBX, OBJ, GLB, glTF or USD at once – file kinds to take, FBX axes / units, pivots (keep, drop to origin, each object's bottom / centre / top / origin), objects at 0, 0, 0, the files' units, the simple fixes; subfolders kept, existing files skipped or replaced; progress, a list of results and convert_report.txt; full-size textures
+
+## 1.88.0
+- Shortcuts: Ctrl+E is Export everywhere – images and sequences as before, the 3D model now too (was Save view); Save view is Ctrl+Shift+E
+
+## 1.87.1
+- Fix: turning the pivot with nothing selected in a model of several objects did nothing – it now turns every object's pivot axes (and the model's own)
+- Export 3D model: a note when turned pivots are exported – Unreal keeps their rotation only with Transform Vertex to Absolute off; OBJ / USD keep no rotation
+
+## 1.87.0
+- Move gizmo: a big centre circle to grab – drags freely along the screen (grid and vertex snap work); the pivot dot is bigger
+- Turn the pivot by hand: with Insert on, Rotate (E) turns only the pivot's axes (the object's own axes); Local gizmo axes follow, FBX and glTF exports write the object with that rotation (vertices in its own axes); Since opening says "Pivot turned …"; Ctrl+Z undoes
+
+## 1.86.1
+- Since opening shows a moved pivot ("Pivot moved by X …", per object; the model's own pivot too) and follows pivot changes at once
+
+## 1.86.0
+- Snap vertex (V, button next to Snap grid, remembered): dragging the Move gizmo, the pivot jumps onto the vertex nearest the cursor (a square marks it) – any vertex when moving the pivot by hand, the other objects' vertices when moving objects
+
+## 1.85.0
+- Move the pivot by hand (Insert, or Model ▸ Pivot ▸ Move the pivot by hand): the Move gizmo moves only the pivot (PIVOT ONLY shown, grid snap works), Shift+click on the model puts the pivot on that point (snaps to corners); one Undo step each; Insert again or another gizmo mode ends it
+
+## 1.84.1
+- Since opening: moving, rotating and scaling are worked out per object from its own vertices – e.g. "Z_kojos: moved by X 12 cm, rotated 35° around Z, scaled × 1.4" (also uneven scale and mirroring), so a turned or scaled object is no longer reported as moved only
+
+## 1.84.0
+- Model ▸ Pivot ▸ Any of 27 box points… (Shift+P): three 3 × 3 grids (top, middle, bottom) for the corners, edge middles, face centres and centre of the bounding box; stays open, one click sets the pivot (selected objects or the whole model)
+- Check model: volume (closed models, ≈ when nearly closed) and surface area next to the size, in the chosen units; the size itself in the chosen units too
+- Since opening: a moved model is reported as "Moved by …" (no more "Size changed" from float rounding on large coordinates); a real change says Rotated, Scaled × k or the old and new size
+- Saved check results from older versions are worked out again
+
+## 1.83.1
+- Measure: areas and lengths without the 2.127e+04 notation – big numbers with spaces (21 270 units²); metric areas in mm², cm² or m², whichever reads best
+
+## 1.83.0
+- Measure: every click goes on from the last point (a path with each part's length and the total); click the first point again to close it – the area (units², e.g. cm²) and perimeter are shown, "≈" when the outline is not flat; Enter / Esc ends, Backspace takes a point back
+- Measure again (button or K) hides the measurements, once more shows them – they are kept
+- Ctrl+C copies the lengths and areas as text (said in the status bar)
+
+## 1.82.0
+- 3D: Measure tool (K, button next to Scale) – click two points for the distance, with X / Y / Z, in the chosen units; snaps to corners (Alt: anywhere on the surface), Shift+click chains from the last point with a running total, Esc cancels / clears, Ctrl+C copies; measurements stay while orbiting and show in Save view images
+
+## 1.81.1
+- Open… and Open session… ask about an unexported changed model before the file dialog, not after
+
+## 1.81.0
+- 3D: opening another file, a session or quitting with a changed model that was not exported asks first, with the Since opening list – Export…, Close without exporting or Cancel; after an export (Model ▸ Export… or the LOD export) it does not ask until something else changes; pivot changes count too
+
+## 1.80.1
+- Check model keeps one width for the Problems and Budget tabs (no jumping when switching)
+
+## 1.80.0
+- Check model (Problems tab): "Since opening" under the list – what changed in the model and how the problem counts changed since the first check; included in Copy report
+- Problems are easier to see: brighter default colours, Lines Normal / Thick / Extra thick (thick also outlines marked faces), Dark edge around lines and dots, and your own colour per problem (double-click a line; right-click to reset) – remembered
+- Saved check results from older versions are worked out again
+- Small lengths are written as plain decimals (0.0001 m, not 8.079e-05 m); "Moved by" lists only the axes the model really moved along
+
+## 1.79.0
+- Check model: Fix button – remove degenerate faces, duplicate faces, tiny loose parts and unused vertices, turn flipped faces round (with their vertex normals), or fix all of these; on the selected objects or the whole model, with the counts shown; Ctrl+Z undoes, Model ▸ Export… saves the result
+
+## 1.78.1
+- Fix: "invalid index to scalar variable" when clicking in the 3D view in Move / Rotate / Scale mode while the object was locked against moving
+
+## 1.78.0
+- Outliner: two locks per object – orange: cannot be selected (clicks in the view go through it), red: cannot be moved (gizmo, Ctrl+B, Move to 0,0,0 leave it where it is); Lock selected and Unlock all buttons
+- Sequence info (right-click): "Changes since opening" – exposure, gamma, view / OCIO, frame rate, colour adjust, CDL / LUT, channel, layer, In / Out, sound and volume, markers, overlays, guides, freeze, B and compare; Copy changes button
+
+## 1.77.1
+- Fix: in 3D the mouse cursor could stay a "no" sign (or a guide arrow) left from the image view – when a model was opened with the mouse over a locked guide
+
+## 1.77.0
+- Check model: new Budget tab – what the model costs in Unreal for Desktop / console, Mobile or VR: triangles and GPU vertices per LOD, draw calls, texture memory as Unreal stores it (BC / ASTC compression, mips), collision and UVs, with "Worth a look" hints over the usual limits
+- "Since opening" in the Budget tab: what changed since the model was opened (triangles, LODs, draw calls, texture memory, maps, missing textures, collision, moved / scaled)
+- Copy as text for the budget; the panel is wider while the Budget tab is shown
+
+## 1.76.1
+- Video export: Sound level (0 – 400 %, 100 % = as in the sound file) next to Include sound, with an "as heard" button that takes the playback volume; shown in the summary
+
+## 1.76.0
+- Textures are found in more places: the same name with any picture extension (Wood_D.tga → Wood_D.png), in the model's folder tree and its parent, and in folders shown before; models that name no textures get the pictures beside them whose names say which map they are (…_BaseColor, _Normal, _ORM …); the status bar says when some are still missing
+- Model ▸ Textures… (Ctrl+Shift+X): every material with its maps – found (and how), embedded or missing; Look in folder…, Find by name…, Choose…, drag a picture onto a row, Add map, Remove; the view and exports follow
+- Fix: the collision stayed where it was after Ctrl+B or the gizmo; it is made again round the moved model
+
+## 1.75.0
+- Outliner: the collision is listed – a "Collision – …" row turns it on / off in the view, and each shape (UCX_01, UCX_02 …) can be unticked to leave it out of the view and of the exported FBX
+- The collision stays shown after the LODs and collision window is closed (until the model is moved or another one is opened)
+
+## 1.74.0
+- Collision for Unreal (Model ▸ LODs and collision…, Ctrl+Shift+L): box, sphere, capsule, convex hull per object or convex hulls per loose part (small parts skipped), at most N points per hull; shown as green wire in the view
+- Written into the FBX as UBX_ / USP_ / UCP_ / UCX_<mesh>_01 … meshes – with LODs beside the LOD Group, named after LOD0; without LODs Export writes the model with its collision
+- The window opens without PyMeshLab too (box, sphere and capsule collision); LODs and hulls say which part to install
+
+## 1.73.0
+- Outliner: a tree – each object's LOD levels are shown under it (with triangle counts; click one to see it); a file's Name_LOD0, _LOD1 … objects are one Name row
+- Outliner: a click on empty space selects nothing (also in the 3D view); buttons Show all, Hide all, Invert, Fit, Hide selected, Hide unselected
+- LODs: with Keep open borders, low shares stopped at the same count (LOD3 = LOD4); now the borders give way when needed – held but allowed to move – and the window says for which levels
+
+## 1.72.0
+- 3D: **Outliner** on the left (O or the Outliner button, remembered) – the objects (show / hide, filter, select) and the LOD levels; replaces the Objects drop-down
+- LODs: clear LOD0 … LODn buttons with triangle counts in the LODs window and the Outliner; made LODs stay while the model is open (reopening the window keeps them); edits and exports go back to LOD0 by themselves; moving the model drops them
+- An FBX with LODs (…_LODs.fbx, objects named …_LOD0, _LOD1 …) opens showing LOD0, the other levels one click away
+- Model menu: Drop to origin moved under Move to 0, 0, 0
+
+## 1.71.1
+- Volume easier to reach: mouse wheel over the ♪ button and Shift+↑ / Shift+↓ (5 % steps), the percentage next to the slider in the ♪ menu and in the ♪ tooltip, "Volume 60 %" in the status bar
+
+## 1.71.0
+- install.bat: OpenCV is optional too – new part "Video files" (open MP4 / MOV / MKV); 3D models bring it along (Check model, UV map). Images and sequences alone now take about 315 MB instead of about 770 MB for everything
+- Without OpenCV, resizing (proxies, packed maps, tileable textures, the UV checker preview) and PNG writing use NumPy / Pillow; Check model and the UV map say which part to install
+
+## 1.70.0
+- LODs (3D: Model ▸ LODs…, Ctrl+Shift+L): 2 – 8 levels with a share of triangles each, made with MeshLab's quadric edge collapse keeping UV seams, sharp edges and open borders; Show LOD0 … LODn in the view; export as one FBX with a LOD Group (Unreal: Import Mesh LODs → one Static Mesh) or one FBX per level, for Unreal / 3ds Max, Blender, Maya or Unity; Folder… for every model in a folder
+- install.bat asks which optional parts to install – video export and sound, OCIO, 3D models, LODs – remembers the choice, removes parts no longer wanted; `install.bat all` / `install.bat same`
+- New optional library: PyMeshLab (LODs, about 55 MB)
+
+## 1.69.4
+- README: feature lists brought up to date – 3D viewer (bounding box display modes, objects, gizmo, pivots, check, export, asset previews, turntables), rulers in other units with a movable 0, guide snapping, tileable textures and packed-map channels
+
 ## 1.69.3
 - 3D: P shows / hides the pivots (Model ▸ Show pivots); with images P stays the 360° view
 

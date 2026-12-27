@@ -65,6 +65,23 @@ class Track:
     def name(self):
         return os.path.basename(self.path)
 
+    PEAK_BIN = 240                     # samples per peak value (5 ms at 48 kHz)
+
+    def peaks(self):
+        """Loudest sample of every 5 ms (both channels), 0..1 – for drawing the waveform; cached."""
+        if self.pcm is None:
+            return None
+        pk = getattr(self, "_peaks", None)
+        if pk is None:
+            a = np.abs(self.pcm.astype(np.int32)).max(axis=1)
+            n = len(a) // self.PEAK_BIN * self.PEAK_BIN
+            pk = a[:n].reshape(-1, self.PEAK_BIN).max(axis=1)
+            if len(a) > n:
+                pk = np.append(pk, a[n:].max())
+            pk = (pk / 32768.0).astype(np.float32)
+            self._peaks = pk
+        return pk
+
 
 class _Source:
     """Samples from start on; with loop=(a, b) it jumps back to a at b (sample indices),

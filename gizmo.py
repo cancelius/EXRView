@@ -57,16 +57,20 @@ class Gizmo:
         m = mw.viewer.model
         if m is None:
             return []
-        grp = mw._edit_groups()
+        grp, _note = mw._move_groups()
+        if grp == []:                      # locked against moving
+            return []
         if grp is None:                    # nothing selected: the whole model around its pivot
             return [(None, list(range(len(m.meshes))), np.asarray(mw.model_pivot, np.float64), np.identity(3))]
         return [(n, list(ix), np.asarray(mw._obj_pivot(n, ix), np.float64), mw._obj_frame(n, ix)) for n, ix in grp]
 
     def active(self):
-        return self.mode != "select" and self.main.viewer.model is not None and bool(self.targets())
+        return self.mode not in ("select", "measure") and self.main.viewer.model is not None and bool(self.targets())
 
     def origin_axes(self):
         t = self.targets()
+        if not t:
+            return np.zeros(3), np.identity(3)
         o = np.mean([x[2] for x in t], axis=0)
         local = self.main.gizmo_local and len(t) >= 1
         A = t[0][3] if local else np.identity(3)
@@ -127,6 +131,9 @@ class Gizmo:
                 if e is not None:
                     out.append((k, "line", [po, e]))
             if self.mode == "move":
+                h = 10.0                              # the centre: move freely, along the screen
+                out.append(("c", "circle", [po + (h * math.cos(a_), h * math.sin(a_))
+                                            for a_ in np.linspace(0, 2 * math.pi, 25)]))
                 for k, (i, j) in (("xy", (0, 1)), ("yz", (1, 2)), ("xz", (0, 2))):
                     pts = [self._proj(o + (A[:, i] * a + A[:, j] * b) * S) for a, b in
                            ((0.25, 0.25), (0.5, 0.25), (0.5, 0.5), (0.25, 0.5))]
@@ -145,9 +152,15 @@ class Gizmo:
         return out
 
     def hit(self, x, y):
+        if not self.active():             # select mode, or nothing to move (e.g. locked against moving)
+            return None
         p = np.array([x, y], np.float64)
         best, bd = None, 8.0
         for key, kind, pts in self.handles():
+            if kind == "circle":                      # the centre wins when the cursor is on it
+                if float(np.linalg.norm(p - np.mean(pts, axis=0))) <= 12.0:
+                    return key
+                continue
             if kind == "poly":
                 if _inside(p, pts):
                     return key
@@ -165,11 +178,34 @@ class Gizmo:
             return
         from PySide6 import QtCore, QtGui
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        if self.pivot_only():                                 # say so next to the gizmo
+            o, _A = self.origin_axes()
+            po = self._proj(o)
+            if po is not None:
+                f = painter.font()
+                f.setBold(True)
+                painter.setFont(f)
+                r = QtCore.QRectF(po[0] - 150, po[1] - 36, 110, 18)
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(QtGui.QColor(20, 20, 24, 200))
+                painter.drawRoundedRect(r, 3, 3)
+                painter.setBrush(QtCore.Qt.NoBrush)
+                painter.setPen(QtGui.QColor(255, 190, 110))
+                painter.drawText(r, QtCore.Qt.AlignCenter, "PIVOT ONLY")
         active = self.drag["key"] if self.drag else self.hover
         for key, kind, pts in self.handles():
-            ax = "xyz".index(key[0]) if len(key) == 1 else None
+            ax = "xyz".index(key) if key in ("x", "y", "z") else None
             col = HOVER_RGB if key == active else (AXIS_RGB[ax] if ax is not None else (230, 230, 230))
             qc = QtGui.QColor(*col)
+            if kind == "circle":
+                c_ = np.mean(pts, axis=0)
+                painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 150), 4.0))
+                painter.setBrush(QtCore.Qt.NoBrush)
+                painter.drawEllipse(QtCore.QPointF(*c_), 10.0, 10.0)
+                painter.setPen(QtGui.QPen(QtGui.QColor(*(HOVER_RGB if key == active else (240, 240, 240))),
+                                          2.4 if key == active else 1.8))
+                painter.drawEllipse(QtCore.QPointF(*c_), 10.0, 10.0)
+                continue
             if kind == "line":
                 a, b = pts
                 painter.setPen(QtGui.QPen(qc, 3.0 if key == active else 2.2, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
@@ -197,6 +233,13 @@ class Gizmo:
             else:
                 painter.setPen(QtGui.QPen(qc, 3.0 if key == active else 2.0))
                 painter.drawPolyline(QtGui.QPolygonF([QtCore.QPointF(*p) for p in pts]))
+        if self.drag is not None and self.drag.get("snap_v") is not None:     # the vertex it sticks to
+            pv = self._proj(self.drag["snap_v"])
+            if pv is not None:
+                for pen in (QtGui.QPen(QtGui.QColor(0, 0, 0, 180), 4), QtGui.QPen(QtGui.QColor(255, 214, 60), 2)):
+                    painter.setPen(pen)
+                    painter.setBrush(QtCore.Qt.NoBrush)
+                    painter.drawRect(QtCore.QRectF(pv[0] - 7, pv[1] - 7, 14, 14))
         if self.drag and self.drag.get("text"):
             o, _A = self.origin_axes()
             po = self._proj(o)
@@ -222,7 +265,10 @@ class Gizmo:
                 for i in idx}
         ro, rd = self.ray(x, y)
         n = None
-        if self.mode == "move" and len(key) == 2:
+        if self.mode == "move" and key == "c":       # the centre: the plane facing the camera
+            po = self._proj(o)
+            n = -self.ray(po[0], po[1])[1] if po is not None else A[:, 2]
+        elif self.mode == "move" and len(key) == 2:
             n = A[:, 3 - "xyz".index(key[0]) - "xyz".index(key[1])]
         elif self.mode == "rotate":
             n = A[:, "xyz".index(key)]
@@ -230,7 +276,8 @@ class Gizmo:
         self.drag = {"key": key, "x": x, "y": y, "o": o, "A": A, "S": self.world_size(o), "targets": tg,
                      "snap": snap, "n": n, "hit0": start_hit, "text": "",
                      "pivots": (dict(self.main.obj_pivots), np.array(self.main.model_pivot)),
-                     "frames": dict(self.main.obj_frames)}
+                     "frames": dict(self.main.obj_frames),
+                     "model_frame": np.array(getattr(self.main, "model_frame", np.identity(3)))}
         self.r3d().set_check_highlights([])
         self.r3d().set_heat([])
         return True
@@ -248,7 +295,7 @@ class Gizmo:
         M = np.identity(3)
         t = np.zeros(3)
         if self.mode == "move":
-            if len(key) == 1:
+            if len(key) == 1 and key != "c":
                 a = A[:, "xyz".index(key)]
                 po, pe = self._proj(o), self._proj(o + a * d["S"])
                 if po is None or pe is None:
@@ -272,7 +319,19 @@ class Gizmo:
                     st = self._grid_step()
                     c = np.round(c / st) * st
                 t = A @ c
-                d["text"] = "  ".join(f"{k.upper()} {self._len(c['xyz'.index(k)])}" for k in key)
+                d["text"] = "  ".join(f"{k.upper()} {self._len(c['xyz'.index(k)])}" for k in
+                                      ("xyz" if key == "c" else key))
+            # Snap vertex: the pivot jumps onto a vertex near the cursor (any axis)
+            d["snap_v"] = None
+            if getattr(mw, "snap_vertex", False):
+                r = self.r3d()
+                dpr = mw.viewer.devicePixelRatioF()
+                skip = set() if self.pivot_only() else {i for _n, ix, _p, _f in d["targets"] for i in ix}
+                v = r.nearest_vertex(x * dpr, y * dpr, 14 * dpr, skip)
+                if v is not None:
+                    t = np.asarray(v, np.float64) - o
+                    d["snap_v"] = np.asarray(v, np.float64)
+                    d["text"] = "on a vertex"
         elif self.mode == "rotate":
             a = A[:, "xyz".index(key)]
             ro, rd = self.ray(x, y)
@@ -320,11 +379,46 @@ class Gizmo:
             d["text"] = f"{key.upper()} {f * 100:.0f} %"
         self._apply(M, t)
 
+    def _turn_names(self, d):
+        """The objects whose pivot axes a pivot turn changes: the selected ones, else all of them."""
+        names = [n for n, _ix, _pv, _fr in d["targets"] if n is not None]
+        if not names:
+            names = [g[0] for g in self.main.objects_panel.groups]
+        return names
+
+    def pivot_only(self):
+        return self.mode in ("move", "rotate") and getattr(self.main, "pivot_only", False)
+
     def _apply(self, M, t):
         """Set the vertices to (snapshot transformed by M around each target's pivot) + t."""
         d = self.drag
         m = self.main.viewer.model
         mw = self.main
+        if self.pivot_only() and self.mode == "rotate":       # turn the pivot (its axes) only
+            for nm in self._turn_names(d):
+                f0 = d["frames"].get(nm)
+                if f0 is None:
+                    f0 = mw._obj_frame(nm, [])
+                mw.obj_frames[nm] = orthonormal(M @ f0)
+            if d["targets"] and d["targets"][0][0] is None:   # the whole model: its own pivot axes too
+                mw.model_frame = orthonormal(M @ d.get("model_frame", np.identity(3)))
+            d["M"], d["t"] = M, np.zeros(3)
+            mw._update_pivot_marks()
+            return
+        if self.pivot_only():                                 # Move pivot only: the geometry stays
+            for name, ix, pv, _fr in d["targets"]:
+                if name is not None:
+                    mw.obj_pivots[name] = d["pivots"][0].get(name, pv) + t
+                else:
+                    mw.model_pivot = d["pivots"][1] + t
+                    single = mw._single_object()
+                    if single:
+                        mw.obj_pivots[single] = np.array(mw.model_pivot, np.float64)
+            if mw._single_object() and d["targets"] and d["targets"][0][0] is not None:
+                mw.model_pivot = np.array(mw.obj_pivots[d["targets"][0][0]], np.float64)
+            d["M"], d["t"] = M, t
+            mw._update_pivot_marks()
+            return
         try:
             Ninv = np.linalg.inv(M).T
         except np.linalg.LinAlgError:
@@ -366,6 +460,18 @@ class Gizmo:
             self.main.viewer.update()
             return
         mw = self.main
+        if self.pivot_only() and self.mode == "rotate":       # the pivot turned: its own Undo step
+            mw.edit_undo.append(("frames", d["frames"], set(mw.pivot_turned), d.get("model_frame")))
+            for nm in self._turn_names(d):
+                mw.pivot_turned.add(nm)
+            mw._update_pivot_marks()
+            mw.viewer.update()
+            return
+        if self.pivot_only():                                 # only the pivot moved: its own Undo step
+            mw.edit_undo.append(("pivot", d["pivots"][0], d["pivots"][1], None))
+            mw._update_pivot_marks()
+            mw.viewer.update()
+            return
         if self.mode == "rotate" and "R" in d:                # local axes turn with the object
             for name, ix, _pv, fr in d["targets"]:
                 if name is not None:

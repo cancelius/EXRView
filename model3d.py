@@ -42,6 +42,17 @@ MAX_TEXTURE = 4096
 UNIT_CHOICES = [("mm", 0.001), ("cm", 0.01), ("m", 1.0), ("inch", 0.0254), ("ft", 0.3048)]
 
 
+def plain_number(x):
+    """A number for people: no 2.1e+04 – big ones with spaces between thousands, small ones as decimals."""
+    a = abs(x)
+    if a >= 1000:
+        return f"{x:,.0f}".replace(",", " ")
+    if a >= 1:
+        return f"{x:.4g}"
+    s = f"{x:.4f}".rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0", "-") else s
+
+
 def unit_label(mpu):
     if mpu is None:
         return ""
@@ -120,6 +131,8 @@ class Material:
         self.texture = None          # uint8 (h, w, 4), first row = top of the image
         self.texture_name = ""
         self.maps = {}               # map name ("Base colour", "Normal", ...) -> uint8 (h, w, 4)
+        self.missing = {}            # map name -> the file the model asks for but that was not found
+        self.found_by = {}           # map name -> how it was found when not where the model said
 
 
 class Mesh:
@@ -309,8 +322,48 @@ def _load_image_file_raw(path):
         return None
 
 
-def _find_texture_file(model_dir, ref):
-    """Find a texture referenced by a model file (paths are often absolute or from another PC)."""
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff", ".exr", ".bmp", ".dds", ".webp", ".psd", ".hdr")
+EXTRA_TEXTURE_DIRS = []             # folders the user pointed to (Textures ▸ Look in folder…), remembered
+_DIR_INDEX = {}
+
+
+def _image_index(folder, depth=3, limit=20000):
+    """{lower-case file name without extension: [paths]} of the pictures in a folder and its subfolders."""
+    folder = os.path.normpath(folder)
+    if folder in _DIR_INDEX:
+        return _DIR_INDEX[folder]
+    idx, n = {}, 0
+    base_depth = folder.rstrip(os.sep).count(os.sep)
+    try:
+        for root, dirs, files in os.walk(folder):
+            if root.count(os.sep) - base_depth >= depth:
+                dirs[:] = []
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d.lower() not in ("venv", "node_modules", "__pycache__")]
+            for f in files:
+                stem, ext = os.path.splitext(f)
+                if ext.lower() in IMAGE_EXTS:
+                    idx.setdefault(stem.lower(), []).append(os.path.join(root, f))
+                    n += 1
+            if n > limit:
+                break
+    except OSError:
+        pass
+    _DIR_INDEX[folder] = idx
+    return idx
+
+
+def _TEXSRC(img):
+    s = TEXTURE_SOURCES.get(id(img))
+    return s[0] if s else None
+
+
+def forget_texture_index():
+    _DIR_INDEX.clear()
+
+
+def find_texture_file(model_dir, ref, how=None):
+    """Find a texture referenced by a model file (paths are often absolute, from another PC, or the
+    picture was converted to another format). how (a list) gets a word on how it was found."""
     ref = ref.replace("\\", "/").strip()
     if not ref:
         return None
@@ -322,10 +375,91 @@ def _find_texture_file(model_dir, ref):
         c = os.path.normpath(c)
         if os.path.isfile(c):
             return c
+    # the same name – with any picture extension, in the model's folder tree, its parent, or folders shown
+    stem = os.path.splitext(base)[0].lower()
+    ext = os.path.splitext(base)[1].lower()
+    where = [model_dir, os.path.dirname(model_dir)] + list(EXTRA_TEXTURE_DIRS)
+    for k, folder in enumerate(where):
+        if not folder or not os.path.isdir(folder):
+            continue
+        hits = _image_index(folder, depth=3 if k != 1 else 2).get(stem)
+        if hits:
+            hits = sorted(hits, key=lambda p: (os.path.splitext(p)[1].lower() != ext, len(p)))
+            if how is not None:
+                how.append("in a folder you chose" if k >= 2 else
+                           "other extension" if os.path.splitext(hits[0])[1].lower() != ext else "in a subfolder")
+            return hits[0]
     return None
 
 
-MAP_ORDER = ["Base colour", "Normal", "Roughness / Metallic", "Roughness", "Metallic", "Occlusion",
+_find_texture_file = find_texture_file
+
+
+# words in picture names that tell which map it is (the last word(s) of the name count)
+MAP_WORDS = [
+    ("Roughness / Metallic", ("orm", "arm", "occlusionroughnessmetallic", "aorm", "metallicroughness")),
+    ("Base colour", ("basecolor", "basecolour", "base_color", "albedo", "diffuse", "diff", "color", "colour",
+                     "col", "d", "bc", "alb")),
+    ("Normal", ("normal", "normalgl", "normaldx", "normalmap", "nrm", "nor", "norm", "n", "nml")),
+    ("Roughness", ("roughness", "rough", "rgh", "r")),
+    ("Glossiness", ("glossiness", "gloss", "smoothness", "smooth", "gls")),
+    ("Metallic", ("metallic", "metalness", "metal", "mtl", "m")),
+    ("Occlusion", ("ao", "ambientocclusion", "occlusion", "occ")),
+    ("Emissive", ("emissive", "emission", "emit", "glow", "e")),
+    ("Opacity", ("opacity", "alpha", "mask", "transparency")),
+    ("Bump / Height", ("height", "displacement", "disp", "bump", "h")),
+    ("Specular", ("specular", "spec", "s")),
+]
+
+
+def map_kind_of(filename):
+    """Which map a picture is by its name (T_Rock_Normal.png -> Normal), or None."""
+    import re
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    words = [w.lower() for w in re.split(r"[^A-Za-z0-9]+|(?<=[a-z])(?=[A-Z])", stem) if w]
+    if not words:
+        return None
+    last = words[-1]
+    if last.isdigit() and len(words) > 1:          # Wood_Normal_2k, …_4096
+        last = words[-2]
+    if last in ("1k", "2k", "4k", "8k", "16k") and len(words) > 1:
+        last = words[-2]
+    joined = "".join(words[-2:]) if len(words) > 1 else last
+    for name, keys in MAP_WORDS:
+        if last in keys or joined in keys:
+            return name
+    return None
+
+
+def guess_maps(folder, names, depth=2):
+    """Pictures in a folder that belong to a material, by name: {map name: path}. names: words the files
+    may start with (the material's or the model's name); with none matching, a folder of one set counts."""
+    idx = _image_index(folder, depth=depth)
+    files = [p for paths in idx.values() for p in paths]
+    want = [n.lower().replace(" ", "").replace("_", "").replace("-", "") for n in names if n]
+    out_named, out_any = {}, {}
+    for p in sorted(files, key=len):
+        kind = map_kind_of(p)
+        if not kind:
+            continue
+        flat = os.path.basename(p).lower().replace(" ", "").replace("_", "").replace("-", "")
+        if any(w and flat.startswith(w) for w in want):
+            out_named.setdefault(kind, p)
+        out_any.setdefault(kind, p)
+    if out_named:
+        return out_named
+    # one set of maps in the folder (one picture per kind): it is this material's
+    kinds = {}
+    for p in files:
+        k = map_kind_of(p)
+        if k:
+            kinds.setdefault(k, []).append(p)
+    if kinds and all(len(v) == 1 for v in kinds.values()):
+        return out_any
+    return {}
+
+
+MAP_ORDER = ["Base colour", "Normal", "Roughness / Metallic", "Roughness", "Glossiness", "Metallic", "Occlusion",
              "Emissive", "Specular", "Opacity", "Bump / Height"]
 # assimp texture types -> map names (for FBX, OBJ, DAE ...)
 _ASSIMP_MAPS = [((12, 1), "Base colour"), ((6,), "Normal"), ((16,), "Roughness"), ((15,), "Metallic"),
@@ -473,11 +607,14 @@ def _load_assimp(path, model):
     gltf_mats = _gltf_material_maps(path, gltf_imgs) if is_gltf else []
     tex_cache = {}
 
+    how_found = {}
+
     def load_ref(ref, mat_name):
         """A texture reference -> RGBA array (cached). glTF: image index or ("file", path)."""
         key = ref if not isinstance(ref, tuple) else ref[1]
         if key in tex_cache:
             return tex_cache[key]
+        how = []
         img = None
         if isinstance(ref, int):
             if 0 <= ref < len(gltf_imgs) and gltf_imgs[ref]:
@@ -485,17 +622,19 @@ def _load_assimp(path, model):
             if img is None:
                 model.warnings.append(f"Embedded texture {ref} of '{mat_name}' could not be read")
         elif isinstance(ref, tuple):
-            f = ref[1] if os.path.isfile(ref[1]) else _find_texture_file(model_dir, ref[1])
+            f = ref[1] if os.path.isfile(ref[1]) else _find_texture_file(model_dir, ref[1], how)
             img = _load_image_file(f) if f else None
             if img is None:
                 model.warnings.append(f"Texture not found: {os.path.basename(ref[1])}")
         elif ref.startswith("*"):
             model.warnings.append(f"Embedded texture {ref} of '{mat_name}' could not be read")
         else:
-            f = _find_texture_file(model_dir, ref)
+            f = _find_texture_file(model_dir, ref, how)
             img = _load_image_file(f) if f else None
             if img is None:
                 model.warnings.append(f"Texture not found: {ref}")
+        if how and img is not None:
+            how_found[key] = how[0]
         tex_cache[key] = img
         return img
 
@@ -534,6 +673,11 @@ def _load_assimp(path, model):
                 img = load_ref(refs[name], mat.name)
                 if img is not None:
                     mat.maps[name] = img
+                    key = refs[name] if not isinstance(refs[name], tuple) else refs[name][1]
+                    if key in how_found:
+                        mat.found_by[name] = how_found[key]
+                elif not isinstance(refs[name], int) and not str(refs[name]).startswith("*"):
+                    mat.missing[name] = ref_name(refs[name]) if not isinstance(refs[name], tuple) else refs[name][1]
         if "Base colour" in refs:
             mat.texture = mat.maps.get("Base colour")
             mat.texture_name = ref_name(refs["Base colour"])
@@ -542,6 +686,27 @@ def _load_assimp(path, model):
         model.materials.append(mat)
     if not model.materials:
         model.materials.append(Material("default"))
+    # materials that name no textures at all (OBJ without .mtl, downloads, AI models): pictures beside the
+    # model whose names say which map they are (Model_BaseColor.png, Model_Normal.png …)
+    if not any(m.maps or m.missing for m in model.materials):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        for mat in model.materials:
+            try:
+                got = guess_maps(model_dir, [mat.name, stem] + ([""] if len(model.materials) == 1 else []), depth=2)
+            except Exception:                    # noqa: BLE001
+                got = {}
+            for kind, f in got.items():
+                img = _load_image_file(f)
+                if img is not None:
+                    mat.maps[kind] = img
+                    mat.found_by[kind] = "by its name"
+            if "Base colour" in mat.maps:
+                mat.texture = mat.maps["Base colour"]
+                mat.texture_name = os.path.basename(_TEXSRC(mat.texture) or "")
+                if max(mat.color) < 0.05:
+                    mat.color = (1.0, 1.0, 1.0)
+        if any(m.maps for m in model.materials):
+            model.warnings.append("Textures found by their names beside the model (see Model ▸ Textures…)")
 
     for obj_name, M, mi in _node_meshes(sc):
         m = sc.meshes[mi]
@@ -849,6 +1014,7 @@ _NAME_MAPS = [
     ("Base colour", ["basecolor", "base_color", "albedo", "diffuse", "diff", "color", "colour", "col"]),
     ("Normal", ["normal", "nrm", "nor", "norm"]),
     ("Roughness", ["roughness", "rough"]),
+    ("Glossiness", ["glossiness", "gloss", "smoothness"]),
     ("Metallic", ["metallic", "metalness", "metal"]),
     ("Occlusion", ["ambientocclusion", "occlusion", "ao"]),
     ("Opacity", ["opacity", "alpha"]),

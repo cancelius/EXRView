@@ -293,11 +293,8 @@ def pick_channel(px, which="Auto"):
 
 
 def _resize(ch, w, h):
-    import cv2
-    if ch.shape[1] == w and ch.shape[0] == h:
-        return ch
-    interp = cv2.INTER_AREA if ch.shape[1] > w else cv2.INTER_LINEAR
-    return cv2.resize(ch, (w, h), interpolation=interp)
+    import imgutil
+    return imgutil.resize(ch, w, h)
 
 
 def write_png(path, arr, bits):
@@ -371,13 +368,12 @@ def extract(path, layout, which=None, bits=None, out_dir=None, scale=1, tag_mode
     """Write one greyscale PNG per slot of the layout (optionally at 1/2, 1/4, 1/8). Returns the written paths."""
     px, b, _ = read_raw(path)
     if scale > 1:
-        import cv2
+        import imgutil
         w, h = scaled(px.shape[1], px.shape[0], scale)
         if px.shape[2] <= 4:
-            px = cv2.resize(px, (w, h), interpolation=cv2.INTER_AREA)
+            px = imgutil.resize(px, w, h)
         else:
-            px = np.stack([cv2.resize(px[:, :, k], (w, h), interpolation=cv2.INTER_AREA)
-                           for k in range(px.shape[2])], axis=2)
+            px = np.stack([imgutil.resize(px[:, :, k], w, h) for k in range(px.shape[2])], axis=2)
         if px.ndim == 2:
             px = px[:, :, None]
     if bits is None:
@@ -1118,3 +1114,37 @@ class LayoutsDialog(QtWidgets.QDialog):
                 out.append({"name": name, "suffix": suf, "slots": slots})
         save_custom_layouts(out)
         self.accept()
+
+
+# ---- normal maps: OpenGL (+Y, green up) or DirectX (-Y, green down) -----------------------------------------------
+import re as _re
+
+_NORMAL_WORDS = ("normal", "normals", "nrm", "nor", "nrml", "normalmap", "nm")
+_GL_WORDS = ("gl", "opengl", "ogl", "yup")
+_DX_WORDS = ("dx", "directx", "d3d", "ydown")
+
+
+def normal_kind(path):
+    """('gl' | 'dx' | '', is_normal_map) from the file name: Rock_Normal_DX.png -> ('dx', True)."""
+    s = os.path.splitext(os.path.basename(path or ""))[0].lower()
+    tokens = [t for t in _re.split(r"[_\-. ]+", s) if t and not t.isdigit()]
+    is_n = any(t in _NORMAL_WORDS for t in tokens) or "normal" in s or (len(tokens) > 1 and tokens[-1] == "n")
+    kind = ""
+    for t in tokens:
+        if t in _GL_WORDS or _re.fullmatch(r"(normal|nrm|nor)(gl|opengl)", t):
+            kind = "gl"
+        elif t in _DX_WORDS or _re.fullmatch(r"(normal|nrm|nor)(dx|directx)", t):
+            kind = "dx"
+    return kind, is_n
+
+
+def swap_gl_dx(name):
+    """Rock_Normal_GL_0001 -> Rock_Normal_DX_0001 (and back); no tag: '' (nothing to swap)."""
+    pairs = {"gl": "dx", "dx": "gl", "opengl": "directx", "directx": "opengl", "ogl": "dx"}
+    out, n = _re.subn(r"(?i)([_\-. ]|normal|nrm|nor)(opengl|directx|ogl|gl|dx)(?=[_\-. ]|$)",
+                      lambda m: m.group(1) + _case_like(m.group(2), pairs[m.group(2).lower()]), name)
+    return out if n else ""
+
+
+def _case_like(src, word):
+    return word.upper() if src.isupper() else (word.capitalize() if src[:1].isupper() else word)

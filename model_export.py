@@ -46,6 +46,13 @@ def anchor(meshes, which, z_up):
     up = 2 if z_up else 1                  # the up axis of the data
     fwd = 1 if z_up else 2                 # front: -Y in Z-up (3ds Max), +Z in Y-up (glTF)
     p = c.copy()
+    if which.startswith("box:"):           # one of the 27 points: box:<x>,<up>,<front> with -1 / 0 / 1
+        sx, su, sf = (int(v) for v in which[4:].split(","))
+        p[0] = (lo[0], c[0], hi[0])[sx + 1]
+        p[up] = (lo[up], c[up], hi[up])[su + 1]
+        front, back = (lo[fwd], hi[fwd]) if z_up else (hi[fwd], lo[fwd])
+        p[fwd] = (back, c[fwd], front)[sf + 1]
+        return p
     if which == "bottom":
         p[up] = lo[up]
     elif which == "top":
@@ -59,6 +66,26 @@ def anchor(meshes, which, z_up):
     elif which == "back":
         p[fwd] = hi[fwd] if z_up else lo[fwd]
     return p
+
+
+def box_point_name(sx, su, sf):
+    """'Top front left corner', 'Centre of the bottom' … for one of the 27 points of the box."""
+    words = [w for w, s in ((("Bottom", "", "Top")[su + 1], su), (("Back", "", "Front")[sf + 1], sf),
+                            (("Left", "", "Right")[sx + 1], sx)) if s]
+    n = len(words)
+    if n == 0:
+        return "Centre"
+    if n == 1:
+        return f"Centre of the {words[0].lower()}"
+    if n == 2:
+        return f"Middle of the {words[0].lower()} {words[1].lower()} edge"
+    return f"{words[0]} {words[1].lower()} {words[2].lower()} corner"
+
+
+def pivot_name(which):
+    if which.startswith("box:"):
+        return box_point_name(*(int(v) for v in which[4:].split(",")))
+    return dict(PIVOTS).get(which, which)
 
 
 def original_pivot(meshes):
@@ -126,15 +153,13 @@ class Textures:
 
 
 def png_bytes(img):
-    import cv2
+    import imgutil
     a = np.asarray(img)
     if a.ndim == 2:
         a = a[:, :, None]
     if a.shape[2] == 4 and (a[:, :, 3] == 255).all():
         a = a[:, :, :3]
-    bgr = cv2.cvtColor(a, cv2.COLOR_RGBA2BGRA if a.shape[2] == 4 else cv2.COLOR_RGB2BGR) if a.shape[2] >= 3 else a
-    ok, buf = cv2.imencode(".png", bgr)
-    return buf.tobytes()
+    return imgutil.png_bytes(a)
 
 
 def image_bytes(img):
@@ -242,7 +267,48 @@ def _axis_fn(src_z_up, dst_z_up, scale):
     return lambda p: np.stack([p[..., 0], p[..., 2], -p[..., 1]], -1) * scale    # Z-up -> Y-up
 
 
-def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True, fbx_metres=False):
+def _file_rotation(conv_n, F):
+    """The object's axes F (columns, model space) as a rotation matrix in the file's axes."""
+    C = conv_n(np.identity(3)).T                     # model -> file axes
+    return C @ F @ C.T
+
+
+def _euler_xyz(R):
+    """FBX "Lcl Rotation" (degrees, order XYZ: R = Rz · Ry · Rx)."""
+    import math
+    sy = -R[2, 0]
+    sy = max(-1.0, min(1.0, sy))
+    b = math.asin(sy)
+    if abs(sy) < 0.999999:
+        a = math.atan2(R[2, 1], R[2, 2])
+        c = math.atan2(R[1, 0], R[0, 0])
+    else:                                            # gimbal lock
+        a = math.atan2(-R[1, 2], R[1, 1])
+        c = 0.0
+    return np.degrees([a, b, c])
+
+
+def _quat(R):
+    """glTF rotation [x, y, z, w] from a rotation matrix."""
+    import math
+    tr = R[0, 0] + R[1, 1] + R[2, 2]
+    if tr > 0:
+        s = math.sqrt(tr + 1.0) * 2
+        w, x, y, z = 0.25 * s, (R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = math.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2
+        w, x, y, z = (R[2, 1] - R[1, 2]) / s, 0.25 * s, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s
+    elif R[1, 1] > R[2, 2]:
+        s = math.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2
+        w, x, y, z = (R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s
+    else:
+        s = math.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2
+        w, x, y, z = (R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s
+    return [float(x), float(y), float(z), float(w)]
+
+
+def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True, fbx_metres=False, lod_group=None,
+              tex_dir=None, group_count=None, rots=None):
     """FBX 7.4 text, in centimetres with Z up (3ds Max, Unreal) or Y up (Maya, Blender, Unity): the points
     are converted here, so the importer has nothing to convert and every object comes in with no rotation
     and 100 % scale."""
@@ -251,7 +317,7 @@ def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True, fbx_m
     conv_n = _axis_fn(z_up, fbx_z_up, 1.0)
     folder = os.path.dirname(path)
     stem = os.path.splitext(os.path.basename(path))[0]
-    tex = Textures(os.path.join(folder, stem + "_textures"), folder)
+    tex = Textures(tex_dir or os.path.join(folder, stem + "_textures"), folder)
     uid = [100000]
 
     def new_id():
@@ -262,8 +328,16 @@ def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True, fbx_m
     geo_s, mod_s, mat_s, tex_s, vid_s = [], [], [], [], []
     mat_ids = {}
     tex_ids = {}
-    for obj, off, node in zip(objs, offsets, nodes):
+    grp_id = grp_attr = None
+    if lod_group:                                   # the objects are the levels of one LOD Group
+        grp_id, grp_attr = new_id(), new_id()
+    n_in_group = len(objs) if group_count is None else int(group_count)
+    rots = rots or [None] * len(objs)
+    for oi, (obj, off, node) in enumerate(zip(objs, offsets, nodes)):
         P, N, U, T, M, mats = merged(obj, off - node)     # vertices around the node (the pivot)
+        F = rots[oi] if oi < len(rots) else None
+        if F is not None:                                  # a turned pivot: vertices in the object's own axes
+            P, N = P @ F, N @ F
         P, N = conv(P), conv_n(N)
         g, mo = new_id(), new_id()
         pvi = T.copy()
@@ -296,10 +370,15 @@ def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True, fbx_m
         geo_s += s
         mod_s += [f'\tModel: {mo}, "Model::{nm}", "Mesh" {{', "\t\tVersion: 232", "\t\tProperties70:  {",
                   '\t\t\tP: "Lcl Translation", "Lcl Translation", "", "A",%s' % _fmt(conv(np.asarray(node))),
+                  ] + (['\t\t\tP: "Lcl Rotation", "Lcl Rotation", "", "A",%s'
+                        % _fmt(_euler_xyz(_file_rotation(conv_n, F)))] if F is not None else []) + [
                   '\t\t\tP: "DefaultAttributeIndex", "int", "Integer", "",0', "\t\t}",
                   "\t\tShading: T", '\t\tCulling: "CullingOff"', "\t}"]
-        conns += [f'\tC: "OO",{mo},0', f'\tC: "OO",{g},{mo}']
+        parent = grp_id if (grp_id and oi < n_in_group) else 0     # collision meshes sit beside the group
+        conns += [f'\tC: "OO",{mo},{parent}', f'\tC: "OO",{g},{mo}']
         for mi in mats:
+            if mi is None:                          # no material (collision shapes)
+                continue
             if mi not in mat_ids:
                 mat = model.materials[mi]
                 mid = mat_ids[mi] = new_id()
@@ -329,6 +408,15 @@ def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True, fbx_m
                         conns.append(f'\tC: "OO",{vid},{tid}')
                     conns.append(f'\tC: "OP",{tex_ids[id(img)]},{mid}, "{slot}"')
             conns.append(f'\tC: "OO",{mat_ids[mi]},{mo}')
+    attr_s = []
+    if lod_group:
+        gname = str(lod_group).replace('"', "'")
+        attr_s = [f'\tNodeAttribute: {grp_attr}, "NodeAttribute::{gname}", "LodGroup" {{', "\t\tProperties70:  {",
+                  '\t\t\tP: "ThresholdsUsedAsPercentage", "bool", "", "",1', "\t\t}", '\t\tTypeFlags: "LodGroup"', "\t}"]
+        mod_s = [f'\tModel: {grp_id}, "Model::{gname}", "LodGroup" {{', "\t\tVersion: 232", "\t\tProperties70:  {",
+                 '\t\t\tP: "Lcl Translation", "Lcl Translation", "", "A",0,0,0', "\t\t}",
+                 "\t\tShading: T", '\t\tCulling: "CullingOff"', "\t}"] + mod_s
+        conns = [f'\tC: "OO",{grp_id},0', f'\tC: "OO",{grp_attr},{grp_id}'] + conns
     unit_cm = 100.0 if fbx_metres else 1.0          # the points are written in metres or centimetres
     up = 2 if fbx_z_up else 1
     z_up = fbx_z_up
@@ -342,22 +430,26 @@ def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True, fbx_m
             f'\t\tP: "OriginalUpAxis", "int", "Integer", "",{up}', '\t\tP: "OriginalUpAxisSign", "int", "Integer", "",1',
             f'\t\tP: "UnitScaleFactor", "double", "Number", "",{unit_cm:.9g}',
             f'\t\tP: "OriginalUnitScaleFactor", "double", "Number", "",{unit_cm:.9g}', "\t}", "}"]
-    n_m, n_g, n_mat, n_t = len(objs), len(objs), len(mat_ids), len(tex_ids)
-    defs = ["Definitions:  {", "\tVersion: 100", f"\tCount: {1 + n_m + n_g + n_mat + 2 * n_t}",
+    n_m, n_g, n_mat, n_t = len(objs) + (1 if lod_group else 0), len(objs), len(mat_ids), len(tex_ids)
+    n_a = 1 if lod_group else 0
+    defs = ["Definitions:  {", "\tVersion: 100", f"\tCount: {1 + n_m + n_g + n_mat + 2 * n_t + n_a}",
             '\tObjectType: "GlobalSettings" {\n\t\tCount: 1\n\t}',
             f'\tObjectType: "Model" {{\n\t\tCount: {n_m}\n\t}}', f'\tObjectType: "Geometry" {{\n\t\tCount: {n_g}\n\t}}',
             f'\tObjectType: "Material" {{\n\t\tCount: {n_mat}\n\t}}', f'\tObjectType: "Texture" {{\n\t\tCount: {n_t}\n\t}}',
-            f'\tObjectType: "Video" {{\n\t\tCount: {n_t}\n\t}}', "}"]
+            f'\tObjectType: "Video" {{\n\t\tCount: {n_t}\n\t}}']
+    if n_a:
+        defs.append(f'\tObjectType: "NodeAttribute" {{\n\t\tCount: {n_a}\n\t}}')
+    defs.append("}")
     docs = ["Documents:  {", "\tCount: 1", '\tDocument: 1000000, "Scene", "Scene" {', "\t\tProperties70:  {",
             '\t\t\tP: "SourceObject", "object", "", ""', '\t\t\tP: "ActiveAnimStackName", "KString", "", "", ""',
             "\t\t}", "\t\tRootNode: 0", "\t}", "}", "References:  {", "}"]
-    out = head + docs + defs + ["Objects:  {"] + geo_s + mod_s + mat_s + vid_s + tex_s + ["}", "Connections:  {"] + conns + ["}"]
+    out = head + docs + defs + ["Objects:  {"] + attr_s + geo_s + mod_s + mat_s + vid_s + tex_s + ["}", "Connections:  {"] + conns + ["}"]
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
 
 
 # ------------------------------------------------------------------ glTF / GLB
-def write_gltf(path, model, objs, offsets, nodes, z_up, mpu, binary):
+def write_gltf(path, model, objs, offsets, nodes, z_up, mpu, binary, rots=None):
     """glTF 2.0 (Y up, metres). GLB embeds everything; .gltf writes a .bin and the textures next to it."""
     folder = os.path.dirname(path)
     stem = os.path.splitext(os.path.basename(path))[0]
@@ -433,11 +525,17 @@ def write_gltf(path, model, objs, offsets, nodes, z_up, mpu, binary):
         return mat_index[mi]
 
     meshes, gnodes = [], []
-    for obj, off, node in zip(objs, offsets, nodes):
+    rots = rots or [None] * len(objs)
+    for oi, (obj, off, node) in enumerate(zip(objs, offsets, nodes)):
         prims = []
+        F = rots[oi] if oi < len(rots) else None
         for me in obj.meshes:
-            pos = conv(me.positions.astype(np.float64) + off - node).astype(np.float32)
-            nrm = conv_n(me.normals).astype(np.float32)
+            lp = me.positions.astype(np.float64) + off - node
+            ln = me.normals.astype(np.float64)
+            if F is not None:                              # a turned pivot: vertices in the object's own axes
+                lp, ln = lp @ F, ln @ F
+            pos = conv(lp).astype(np.float32)
+            nrm = conv_n(ln).astype(np.float32)
             attrs = {"POSITION": add_acc(pos, "VEC3", 5126, 34962, True),
                      "NORMAL": add_acc(nrm, "VEC3", 5126, 34962)}
             for k, uv in enumerate(getattr(me, "uv_list", []) or []):
@@ -445,8 +543,10 @@ def write_gltf(path, model, objs, offsets, nodes, z_up, mpu, binary):
             prims.append({"attributes": attrs, "indices": add_acc(me.indices.astype(np.uint32), "SCALAR", 5125, 34963),
                           "material": material(me.material)})
         meshes.append({"name": obj.name, "primitives": prims})
-        gnodes.append({"name": obj.name, "mesh": len(meshes) - 1,
-                       "translation": conv(node).astype(float).tolist()})
+        gn = {"name": obj.name, "mesh": len(meshes) - 1, "translation": conv(node).astype(float).tolist()}
+        if F is not None:
+            gn["rotation"] = _quat(_file_rotation(conv_n, F))
+        gnodes.append(gn)
     g = {"asset": {"version": "2.0", "generator": "EXR View"}, "scene": 0,
          "scenes": [{"nodes": list(range(len(gnodes)))}], "nodes": gnodes, "meshes": meshes,
          "materials": materials, "accessors": accs, "bufferViews": views}
@@ -601,7 +701,7 @@ def write_usd(path, model, objs, offsets, nodes, z_up, mpu):
 
 # ------------------------------------------------------------------ one call for all formats
 def export(path, model, objs, z_up, mpu, keep_place=True, at_origin=False, pivots=None, fbx_z_up=True,
-           fbx_metres=False):
+           fbx_metres=False, rotations=None):
     """Write objs to path (the format comes from the extension).
     pivots: {object name: pivot}; at_origin: every object moved so its pivot is at 0, 0, 0;
     keep_place=False with nodes: vertices stay where they are (all nodes at 0)."""
@@ -616,10 +716,15 @@ def export(path, model, objs, z_up, mpu, keep_place=True, at_origin=False, pivot
         nodes.append(node)
     if ext == ".obj":
         write_obj(path, model, objs, offsets)
+    rots = [None if not rotations or o.name not in rotations else np.asarray(rotations[o.name], np.float64)
+            for o in objs]
+    rots = [None if r is None or np.allclose(r, np.identity(3), atol=1e-9) else r for r in rots]
+    if ext == ".obj":
+        pass
     elif ext == ".fbx":
-        write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up, fbx_metres)
+        write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up, fbx_metres, rots=rots)
     elif ext in (".glb", ".gltf"):
-        write_gltf(path, model, objs, offsets, nodes, z_up, mpu, binary=(ext == ".glb"))
+        write_gltf(path, model, objs, offsets, nodes, z_up, mpu, binary=(ext == ".glb"), rots=rots)
     elif ext in (".usd", ".usdc", ".usda", ".usdz"):
         write_usd(path, model, objs, offsets, nodes, z_up, mpu)
     else:

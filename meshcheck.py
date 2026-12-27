@@ -69,7 +69,7 @@ def analyze(model, progress=None, whole=True):
     diag = float(np.linalg.norm(hi - lo)) or 1.0
     tol = diag * 1e-6
 
-    totals = dict(tris=0, verts=0)
+    totals = dict(tris=0, verts=0, vol=0.0, area=0.0, edges=0)
     open_e, nonman_e, flip_e = [], [], []
     degen_t, dup_t = [], []
     parts_total, small_parts_t, small_parts_n = 0, [], 0
@@ -93,6 +93,11 @@ def analyze(model, progress=None, whole=True):
         e1, e2 = pos[tri[:, 1]] - pos[tri[:, 0]], pos[tri[:, 2]] - pos[tri[:, 0]]
         area2 = np.linalg.norm(np.cross(e1, e2), axis=1)
         degen = (T[:, 0] == T[:, 1]) | (T[:, 1] == T[:, 2]) | (T[:, 0] == T[:, 2]) | (area2 <= (tol * tol))
+        totals["area"] += float(area2.sum()) / 2.0
+        if len(tri):                                 # signed volume (closed meshes): sum of tetrahedra to 0, 0, 0
+            c0 = pos.mean(0)
+            a0, b0, d0 = pos[tri[:, 0]] - c0, pos[tri[:, 1]] - c0, pos[tri[:, 2]] - c0
+            totals["vol"] += float(np.einsum("ij,ij->i", a0, np.cross(b0, d0)).sum()) / 6.0
         if degen.any():
             degen_t.append(pos[tri[degen]].reshape(-1, 3))
         good = ~degen
@@ -114,6 +119,7 @@ def analyze(model, progress=None, whole=True):
             key = lo_e * nv + hi_e
             sign = np.where(a < b, 1, -1)
             uk, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+            totals["edges"] += len(uk)
             ssum = np.bincount(inv, weights=sign, minlength=len(uk))
             ek_lo, ek_hi = uk // nv, uk % nv
             seg = lambda sel: np.stack([rep[ek_lo[sel]], rep[ek_hi[sel]]], 1).reshape(-1, 3)
@@ -221,10 +227,16 @@ def analyze(model, progress=None, whole=True):
     # from the file itself: polygons and loose vertices
     if whole:
         checks.extend(polygon_info(model))
+        if getattr(model, "loose_removed", False):     # Check model ▸ Fix removed them in the loaded model
+            checks = [Check("loosev", "Loose vertices", 0, OK, "Removed by Fix – the file still has them; "
+                            "Model ▸ Export… writes the model without them.") if c.key == "loosev" else c
+                      for c in checks]
     else:                              # one object: n-gons and loose vertices come from the whole file
         checks.append(Check("ngons", "N-gons / loose vertices", "–", INFO,
                             "Read from the file for the whole model – select nothing to see them."))
     stats = {"tris": totals["tris"], "verts": totals["verts"], "meshes": len(meshes),
+             "volume": abs(totals["vol"]), "area": totals["area"], "open_edges": n_open,
+             "edges": totals["edges"],
              "materials": len(model.materials) if whole else len({m.material for m in meshes}),
              "size": (hi - lo).tolist(), "diag": diag}
     sets = sorted(set(uv_sets))
@@ -856,8 +868,8 @@ def report_text(model, checks, stats):
 
 
 # ------------------------------------------------------------------ window
-HL_COLOURS = {"open": (1.0, 0.35, 0.30), "nonmanifold": (1.0, 0.20, 0.85), "flipped": (1.0, 0.60, 0.15),
-              "degenerate": (1.0, 0.85, 0.20), "duplicate": (0.65, 0.35, 1.0), "smallparts": (0.30, 0.85, 1.0),
+HL_COLOURS = {"open": (1.0, 0.15, 0.15), "nonmanifold": (1.0, 0.10, 0.95), "flipped": (1.0, 0.55, 0.0),
+              "degenerate": (1.0, 0.95, 0.0), "duplicate": (0.70, 0.35, 1.0), "smallparts": (0.0, 0.90, 1.0),
               "uvoverlap": (1.0, 0.30, 0.25), "uvflipped": (0.40, 0.60, 1.0), "uvout": (1.0, 0.70, 0.30),
               "uvzero": (1.0, 0.95, 0.35), "uvseams": (0.30, 1.0, 0.55), "ngons": (1.0, 0.55, 0.0),
               "loosev": (1.0, 1.0, 1.0)}
@@ -874,7 +886,7 @@ def _qt():
 _CACHE = {}
 
 
-CACHE_VERSION = 4                 # raise when the check changes, so old saved results are not used
+CACHE_VERSION = 6                 # raise when the check changes, so old saved results are not used
 CACHE_LIMIT = 1024 ** 3           # saved results kept on disk (oldest removed first)
 
 
@@ -1081,6 +1093,20 @@ def make_widgets(main):
             lay.addLayout(header("Check model", lambda: main.toggle_check_panel(False)))
             self.sel_row = selection_row()
             lay.addWidget(self.sel_row)
+            # two tabs: the problems found, and what the model costs in Unreal
+            self.tabs = QtWidgets.QTabWidget()
+            outer = lay
+            page = QtWidgets.QWidget()
+            lay = QtWidgets.QVBoxLayout(page)
+            lay.setContentsMargins(0, 4, 0, 0)
+            self.tabs.addTab(page, "Problems")
+            import budget
+            self.budget = budget.make_page(main, QtCore, QtWidgets)
+            self.tabs.addTab(self.budget, "Budget")
+            self.tabs.setTabToolTip(1, "What the model costs in Unreal: triangles and vertices per LOD, draw calls,\n"
+                                       "texture memory, collision, UVs – with hints for the chosen target")
+            self.tabs.currentChanged.connect(lambda k: self.budget.refresh() if k == 1 else None)
+            outer.addWidget(self.tabs, 1)
             self.lbl_stats = QtWidgets.QLabel()
             self.lbl_stats.setWordWrap(True)
             lay.addWidget(self.lbl_stats)
@@ -1099,6 +1125,12 @@ def make_widgets(main):
             self.tree.itemChanged.connect(lambda *_: self.apply_hl())
             self.tree.currentItemChanged.connect(self._show_desc)
             lay.addWidget(self.tree, 1)
+            self.lbl_since = QtWidgets.QLabel()
+            self.lbl_since.setWordWrap(True)
+            self.lbl_since.setTextFormat(QtCore.Qt.RichText)
+            self.lbl_since.setStyleSheet("QLabel { border-top: 1px solid #555; padding-top: 4px; }")
+            self.lbl_since.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            lay.addWidget(self.lbl_since)
             self.lbl_desc = QtWidgets.QLabel("Click a line for an explanation; tick it to see where it is.")
             self.lbl_desc.setWordWrap(True)
             self.lbl_desc.setStyleSheet("color:#aaa;")
@@ -1109,6 +1141,32 @@ def make_widgets(main):
             self.ck_xray.setChecked(True)
             self.ck_xray.toggled.connect(lambda *_: self.apply_hl())
             lay.addWidget(self.ck_xray)
+            row = QtWidgets.QHBoxLayout()
+            row.addWidget(QtWidgets.QLabel("Lines:"))
+            self.cb_size = QtWidgets.QComboBox()
+            self.cb_size.addItems(["Normal", "Thick", "Extra thick"])
+            self.cb_size.setToolTip("How thick the problem lines and dots are drawn in the 3D view;\n"
+                                    "Thick and Extra thick also outline marked faces")
+            try:
+                self.cb_size.setCurrentIndex(int(main.settings.value("hl_size", 1)))
+            except (TypeError, ValueError):
+                self.cb_size.setCurrentIndex(1)
+            self.cb_size.currentIndexChanged.connect(self._size_changed)
+            row.addWidget(self.cb_size, 1)
+            self.ck_halo = QtWidgets.QCheckBox("Dark edge")
+            self.ck_halo.setToolTip("Draw a dark edge around the lines and dots so they stand out on any colour")
+            self.ck_halo.setChecked(main.settings.value("hl_halo", "true") in (True, "true"))
+            self.ck_halo.toggled.connect(self._size_changed)
+            row.addWidget(self.ck_halo)
+            lay.addLayout(row)
+            tip = QtWidgets.QLabel("Double-click a line to change its colour (right-click: reset).")
+            tip.setWordWrap(True)
+            tip.setStyleSheet("color:#999;")
+            lay.addWidget(tip)
+            self.tree.itemDoubleClicked.connect(self._pick_colour)
+            self.tree.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+            self.tree.customContextMenuRequested.connect(self._colour_menu)
+            self._size_changed()
             g = QtWidgets.QGridLayout()
             for k, (txt, fn, tip) in enumerate((
                     ("Check again", lambda *_: self.run(fresh=True), "Work the check out again (not from the saved results)"),
@@ -1118,12 +1176,61 @@ def make_widgets(main):
                 b.setToolTip(tip)
                 b.clicked.connect(fn)
                 g.addWidget(b, k // 2, k % 2)
+            self.btn_fix = QtWidgets.QPushButton("Fix")
+            self.btn_fix.setToolTip("Simple repairs: remove degenerate / duplicate faces and tiny loose parts, turn\n"
+                                    "flipped faces round, remove unused vertices – on the selected objects, else\n"
+                                    "the whole model. Ctrl+Z undoes; Model ▸ Export… saves the result.")
+            self.fix_menu = QtWidgets.QMenu(self.btn_fix)
+            self.fix_menu.aboutToShow.connect(self._fill_fix_menu)
+            self.btn_fix.setMenu(self.fix_menu)
+            g.addWidget(self.btn_fix, 1, 1)
             lay.addLayout(g)
+
+        def _fill_fix_menu(self):
+            import meshfix
+            m = self.fix_menu
+            m.clear()
+            cnt = {c.key: c.count for c in self.checks}
+            sel = bool(getattr(main, "sel_meshes", set()))
+            hd = m.addAction("On the selected object(s)" if sel else "On the whole model")
+            hd.setEnabled(False)
+            todo = []
+            for key, label in meshfix.FIXES:
+                n = cnt.get(key)
+                if key == "unused":
+                    n = cnt.get("loosev")
+                    ok = isinstance(n, int) and n > 0
+                    a = m.addAction(f"{label}  ({n})" if ok else f"{label}  – none")
+                    a.setEnabled(ok)
+                    a.setToolTip("Vertices that no face uses (they also go with the other fixes)")
+                    a.triggered.connect(lambda *_: main.fix_model(["unused"]))
+                    if ok:
+                        todo.append("unused")
+                    continue
+                ok = isinstance(n, int) and n > 0
+                a = m.addAction(f"{label}  ({n})" if ok else f"{label}  – none")
+                a.setEnabled(ok)
+                if key == "flipped" and ok:
+                    a.setToolTip("Neighbouring faces are made to agree; in each piece the way most faces\n"
+                                 "already face wins. The count above is edges, not faces.")
+                a.triggered.connect(lambda *_, k=key: main.fix_model([k]))
+                if ok:
+                    todo.append(key)
+            m.addSeparator()
+            a = m.addAction("Fix all of these")
+            a.setEnabled(bool(todo))
+            a.triggered.connect(lambda *_: main.fix_model(list(dict.fromkeys(todo + ["unused"]))))
+            m.addSeparator()
+            n_open = cnt.get("open")
+            info = m.addAction("Open edges, non-manifold edges and UV problems need a 3D program")
+            info.setEnabled(False)
 
         def run(self, fresh=True):
             model = main.viewer.model
             if model is None:
                 return
+            if self.tabs.currentIndex() == 1:
+                self.budget.refresh()            # the Budget tab follows the model too
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
             try:
                 sel = getattr(main, "sel_meshes", set())
@@ -1145,7 +1252,7 @@ def make_widgets(main):
             self.lbl_stats.setText(
                 f"{s['meshes']} mesh(es), {s['materials']} material(s)<br>"
                 f"{s['tris']:,} triangles, {s['verts']:,} vertices<br>".replace(",", " ")
-                + f"{sx:.4g} × {sy:.4g} × {sz:.4g} {getattr(model, 'units', '') or 'units'}<br>"
+                + self._size_line(model, s) + "<br>"
                 + (f"<span style='color:#e6aa3c'>{n_warn} thing(s) to look at</span>" if n_warn
                    else "<span style='color:#7bd88f'>No problems found</span>")
                 + self._saved_note())
@@ -1166,12 +1273,62 @@ def make_widgets(main):
                     it.setCheckState(0, QtCore.Qt.Checked if c.level == WARN and c.key in
                                      ("open", "nonmanifold", "flipped", "degenerate", "duplicate", "smallparts",
                                       "ngons", "loosev", "uvzero") else QtCore.Qt.Unchecked)
-                    pm = QtGui.QPixmap(10, 10)
-                    pm.fill(QtGui.QColor.fromRgbF(*HL_COLOURS.get(c.key, (1, 0.3, 0.3))))
-                    it.setIcon(1, QtGui.QIcon(pm))
+                    self._set_icon(it)
                 self.tree.addTopLevelItem(it)
             self.tree.blockSignals(False)
+            self._show_since(model, sel)
             self.apply_hl()
+
+        def _size_line(self, model, s):
+            lt = getattr(main, "_length_text", None)
+            sx, sy, sz = s["size"]
+            if lt:
+                size = " × ".join(lt(float(v)) for v in (sx, sy, sz))
+            else:
+                size = f"{sx:.4g} × {sy:.4g} × {sz:.4g} {getattr(model, 'units', '') or 'units'}"
+            if "volume" not in s:                        # saved by an older version
+                return size
+            at = getattr(main, "_area_text", lambda a: f"{a:.4g} units²")
+            vt = getattr(main, "_volume_text", lambda v: f"{v:.4g} units³")
+            surf = "surface " + at(s["area"])
+            n_open, n_e = s.get("open_edges", 0), max(1, s.get("edges", 1))
+            if n_open == 0:
+                more = f"volume {vt(s['volume'])} · {surf}"
+            elif n_open <= 0.02 * n_e and s["volume"] > 0:
+                more = f"volume ≈ {vt(s['volume'])} (not quite closed) · {surf}"
+            else:
+                more = f"{surf} (open – no volume)"
+            return f"{size}<br>{more}"
+
+        def _show_since(self, model, sel):
+            """Under the list: what changed since the model was opened – the model itself, and how many
+            problems there are now compared with the first check."""
+            import budget
+            import html as _h
+            base = getattr(main, "check_open", None)
+            if not sel and (base is None or base[0] is not model):
+                base = (model, {c.key: c.count for c in self.checks}, bool(getattr(model, "edited", False)))
+                main.check_open = base
+            lines = list(budget.since_opening(main) or [])
+            if not sel and base is not None and base[0] is model:
+                titles = {c.key: c.title for c in self.checks}
+                for c in self.checks:
+                    was = base[1].get(c.key)
+                    if was is None or was == c.count or not isinstance(c.count, (int, float)) \
+                            or not isinstance(was, (int, float)):
+                        continue
+                    lines.append(f"{titles[c.key]}: {was:g} → {c.count:g}")
+            head = "Since the first check" if base is not None and base[2] else "Since opening"
+            if getattr(main, "budget_open", None) is None and base is None:
+                self.lbl_since.hide()
+                return
+            self.lbl_since.show()
+            body = ("".join(f"• {_h.escape(x)}<br>" for x in lines[:12])
+                    + (f"<span style='color:#999'>… and {len(lines) - 12} more</span>" if len(lines) > 12 else "")
+                    if lines else "<span style='color:#999'>No changes.</span>")
+            note = "<br><span style='color:#999'>(problem counts: select nothing to compare)</span>" if sel else ""
+            self.lbl_since.setText(f"<b style='color:#9ad0ff'>{head}</b><br>{body}{note}")
+            self.since_lines = lines
 
         def _hl_items(self):
             return [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())
@@ -1219,7 +1376,16 @@ def make_widgets(main):
             m = main.viewer.model
             if m is None or not self.checks:
                 return
-            QtGui.QGuiApplication.clipboard().setText(report_text(m, self.checks, self.stats) + uv_text(self.stats))
+            since = getattr(self, "since_lines", None)
+            extra = ("\n\nSince opening:\n" + ("\n".join("- " + x for x in since) if since else "No changes.")
+                     if since is not None and self.lbl_since.isVisible() else "")
+            txt = report_text(m, self.checks, self.stats)
+            import re
+            size = self._size_line(m, self.stats).split("<br>")
+            txt = re.sub(r"^Size: .*$", lambda _m: "Size: " + size[0] + ("\n" + size[1][:1].upper() + size[1][1:]
+                                                                        if len(size) > 1 else ""),
+                         txt, count=1, flags=re.M)
+            QtGui.QGuiApplication.clipboard().setText(txt + uv_text(self.stats) + extra)
 
         def _show_desc(self, cur, _prev=None):
             if cur is None:
@@ -1235,6 +1401,60 @@ def make_widgets(main):
             self.tree.blockSignals(False)
             self.apply_hl()
 
+        def colour(self, key):
+            v = main.settings.value("hl_col_" + key, "")
+            if v:
+                c = QtGui.QColor(str(v))
+                if c.isValid():
+                    return (c.redF(), c.greenF(), c.blueF())
+            return HL_COLOURS.get(key, (1, 0.3, 0.3))
+
+        def _size_changed(self, *_):
+            main.settings.setValue("hl_size", self.cb_size.currentIndex())
+            main.settings.setValue("hl_halo", self.ck_halo.isChecked())
+            r = main.viewer.r3d
+            r.check_size = (1.0, 1.8, 2.8)[self.cb_size.currentIndex()]
+            r.check_halo = self.ck_halo.isChecked()
+            main.viewer.update()
+
+        def _set_icon(self, it):
+            pm = QtGui.QPixmap(12, 12)
+            pm.fill(QtGui.QColor.fromRgbF(*self.colour(it.data(0, QtCore.Qt.UserRole))))
+            it.setIcon(1, QtGui.QIcon(pm))
+
+        def _pick_colour(self, it, _col=0):
+            if not it.data(0, QtCore.Qt.UserRole + 1):
+                return
+            key = it.data(0, QtCore.Qt.UserRole)
+            c = QtWidgets.QColorDialog.getColor(QtGui.QColor.fromRgbF(*self.colour(key)), self,
+                                                f"Colour for {it.text(0)[2:]}")
+            if not c.isValid():
+                return
+            main.settings.setValue("hl_col_" + key, c.name())
+            self._set_icon(it)
+            if it.checkState(0) != QtCore.Qt.Checked:
+                it.setCheckState(0, QtCore.Qt.Checked)        # show it in the new colour
+            self.apply_hl()
+
+        def _colour_menu(self, pos):
+            it = self.tree.itemAt(pos)
+            m = QtWidgets.QMenu(self)
+            if it is not None and it.data(0, QtCore.Qt.UserRole + 1):
+                key = it.data(0, QtCore.Qt.UserRole)
+                m.addAction("Change colour…", lambda: self._pick_colour(it))
+                a = m.addAction("Reset colour", lambda: (main.settings.remove("hl_col_" + key), self._set_icon(it),
+                                                         self.apply_hl()))
+                a.setEnabled(bool(main.settings.value("hl_col_" + key, "")))
+            m.addAction("Reset all colours", self._reset_colours)
+            m.exec(self.tree.viewport().mapToGlobal(pos))
+
+        def _reset_colours(self):
+            for k in list(HL_COLOURS):
+                main.settings.remove("hl_col_" + k)
+            for it in self._hl_items():
+                self._set_icon(it)
+            self.apply_hl()
+
         def apply_hl(self):
             items = []
             self._sync_all_box()
@@ -1245,7 +1465,7 @@ def make_widgets(main):
                     c = next((x for x in self.checks if x.key == it.data(0, QtCore.Qt.UserRole)), None)
                     if c is None:
                         continue
-                    rgb = HL_COLOURS.get(c.key, (1, 0.3, 0.3))
+                    rgb = self.colour(c.key)
                     for kind, arr in (("tris", c.tris), ("lines", c.lines), ("points", c.points)):
                         if arr is not None and len(arr):
                             items.append((kind, arr, rgb))

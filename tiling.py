@@ -182,11 +182,8 @@ def _shrink(px, long_side):
     if f <= 1.0:
         return px
     nw, nh = max(1, int(round(w / f))), max(1, int(round(h / f)))
-    if cv2 is not None:
-        r = cv2.resize(px, (nw, nh), interpolation=cv2.INTER_AREA)
-        return r[:, :, None] if r.ndim == 2 else r
-    step = int(np.ceil(f))
-    return px[::step, ::step]
+    import imgutil
+    return imgutil.resize(px, nw, nh)
 
 
 class TileView(QtWidgets.QWidget):

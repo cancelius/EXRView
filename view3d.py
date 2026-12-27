@@ -163,6 +163,7 @@ class ModelRenderer:
         self.overlay_cb = None          # extra 2D drawing over the view (the gizmo)
         self.light_view = None          # key light in view space; None: the usual one fixed to the camera
         self.grid_world = True          # True: the grid lies at the world's 0 (Y = 0); False: under the model
+        self.collision_lines = None     # (n, 2, 3) float32 edges of the collision shapes (model space) or None
         self.grid_label = ""
         self.z_up = False
         self.yaw, self.pitch, self.dist = math.radians(35), math.radians(20), 5.0
@@ -170,13 +171,22 @@ class ModelRenderer:
         self.radius = 1.0
         self.line_color = (0.85, 0.87, 0.91)   # X-Ray edges and Wireframe lines
         self.shaded_wire_color = (0.08, 0.08, 0.09)   # lines of Shaded + Wire
+        # tape measures (model space): finished paths {"pts", "closed"}, the one being drawn, the cursor
+        self.measures, self.measure_path, self.measure_hover, self.measures_shown = [], None, None, True
         self.check_hl = []           # model check highlights: [(kind "lines"/"tris"/"points", float32 array, rgb)]
         self.check_xray = True       # also show (faintly) the problems hidden behind the model
         self._check_gpu = []         # [(kind, vbo, count, rgb)]
         self._check_dirty = False
+        import pbr as _pbr
+        self.pbr = _pbr.PBR()                # all maps + HDRI light, when map_name is pbr.PBR_KEY
+
+    def pbr_on(self):
+        import pbr as _pbr
+        return self.use_textures and self.map_name == _pbr.PBR_KEY
 
     # ---------- model ----------
     def set_model(self, model):
+        self.pbr.shadow_dirty = True
         self._release()
         self.model = model
         self.hidden = set()
@@ -260,24 +270,51 @@ class ModelRenderer:
         GL.glDepthMask(GL.GL_FALSE)
         GL.glEnable(GL.GL_POLYGON_OFFSET_FILL)
         GL.glPolygonOffset(-1.0, -2.0)
-        passes = ((False, 0.28), (True, 1.0)) if self.check_xray else ((True, 1.0),)
+        size = float(getattr(self, "check_size", 1.0))          # 1 normal, 1.8 thick, 2.8 extra thick
+        halo = getattr(self, "check_halo", True)               # a dark edge around lines and points
+        lw, ps = 2.5 * size, 7.0 * size
+        passes = ((False, 0.35 if size > 1 else 0.28), (True, 1.0)) if self.check_xray else ((True, 1.0),)
         for depth, a in passes:
             (GL.glEnable if depth else GL.glDisable)(GL.GL_DEPTH_TEST)
             GL.glDepthFunc(GL.GL_LEQUAL)
             for kind, vbo, n, rgb in self._check_gpu:
-                GL.glUniform3f(loc("color"), *rgb)
                 GL.glBindBuffer(GL.GL_ARRAY_BUFFER, vbo)
                 GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, False, 0, ctypes.c_void_p(0))
                 if kind == "tris":
-                    GL.glUniform1f(loc("alpha"), 0.55 * a)
+                    GL.glUniform3f(loc("color"), *rgb)
+                    GL.glUniform1f(loc("alpha"), min(0.9, 0.55 * size) * a)
                     GL.glDrawArrays(GL.GL_TRIANGLES, 0, n)
+                    if size > 1:                                # thick: outline the faces too
+                        GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_LINE)
+                        if halo:
+                            GL.glUniform3f(loc("color"), 0.0, 0.0, 0.0)
+                            GL.glUniform1f(loc("alpha"), 0.7 * a)
+                            GL.glLineWidth(lw * 0.6 + 3.0)
+                            GL.glDrawArrays(GL.GL_TRIANGLES, 0, n)
+                        GL.glUniform3f(loc("color"), *rgb)
+                        GL.glUniform1f(loc("alpha"), a)
+                        GL.glLineWidth(lw * 0.6)
+                        GL.glDrawArrays(GL.GL_TRIANGLES, 0, n)
+                        GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
                 elif kind == "lines":
+                    if halo:
+                        GL.glUniform3f(loc("color"), 0.0, 0.0, 0.0)
+                        GL.glUniform1f(loc("alpha"), 0.7 * a)
+                        GL.glLineWidth(lw + 3.0)
+                        GL.glDrawArrays(GL.GL_LINES, 0, n)
+                    GL.glUniform3f(loc("color"), *rgb)
                     GL.glUniform1f(loc("alpha"), a)
-                    GL.glLineWidth(2.5)
+                    GL.glLineWidth(lw)
                     GL.glDrawArrays(GL.GL_LINES, 0, n)
                 else:
+                    if halo:
+                        GL.glUniform3f(loc("color"), 0.0, 0.0, 0.0)
+                        GL.glUniform1f(loc("alpha"), 0.7 * a)
+                        GL.glPointSize(ps + 4.0)
+                        GL.glDrawArrays(GL.GL_POINTS, 0, n)
+                    GL.glUniform3f(loc("color"), *rgb)
                     GL.glUniform1f(loc("alpha"), a)
-                    GL.glPointSize(7.0)
+                    GL.glPointSize(ps)
                     GL.glDrawArrays(GL.GL_POINTS, 0, n)
         GL.glLineWidth(1.0)
         GL.glPointSize(1.0)
@@ -331,6 +368,32 @@ class ModelRenderer:
         GL.glUniform1f(loc("alpha"), 1.0)
         GL.glEnableVertexAttribArray(0)
 
+    def _draw_collision(self, loc):
+        """The collision shapes as green wire, faint where behind the model (Unreal's collision colour)."""
+        GL.glUniform1i(loc("mode"), 2)
+        GL.glUniform1i(loc("hasTex"), 0)
+        GL.glDisableVertexAttribArray(1)
+        GL.glDisableVertexAttribArray(2)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
+        GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, 0)
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glLineWidth(1.5)
+        seg = np.ascontiguousarray(self.collision_lines.reshape(-1, 3), np.float32)
+        GL.glUniform3f(loc("color"), 0.35, 1.0, 0.45)
+        for depth, a in ((False, 0.35), (True, 1.0)):
+            (GL.glEnable if depth else GL.glDisable)(GL.GL_DEPTH_TEST)
+            GL.glDepthFunc(GL.GL_LEQUAL)
+            GL.glUniform1f(loc("alpha"), a)
+            GL.glEnableVertexAttribArray(0)
+            GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, False, 0, seg)
+            GL.glDrawArrays(GL.GL_LINES, 0, len(seg))
+        GL.glLineWidth(1.0)
+        GL.glDepthFunc(GL.GL_LESS)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glDisable(GL.GL_BLEND)
+        GL.glUniform1f(loc("alpha"), 1.0)
+
     def _draw_selection(self, loc, groups, bind_mesh):
         """The selected object: an orange tint on its faces and its outline, faint where hidden."""
         if not groups:
@@ -373,6 +436,12 @@ class ModelRenderer:
 
     def pick(self, x, y):
         """Index of the nearest shown mesh under the pixel (x, y) (physical pixels), or None."""
+        h = self.ray_hit(x, y)
+        return h[0] if h else None
+
+    def ray_hit(self, x, y, skip_locked=True):
+        """What is under the pixel (x, y) (physical pixels): (mesh index, point, the hit triangle's
+        three corners) in model space, or None."""
         if self.model is None or not getattr(self, "_last", None):
             return None
         proj, view, W, H = self._last
@@ -388,7 +457,7 @@ class ModelRenderer:
         d /= np.linalg.norm(d) or 1.0
         best, best_t = None, np.inf
         for k, me in enumerate(self.model.meshes):
-            if k in self.hidden or not len(me.indices):
+            if k in self.hidden or (skip_locked and k in getattr(self, "pick_skip", ())) or not len(me.indices):
                 continue
             P = me.positions
             lo, hi = P.min(0), P.max(0)
@@ -417,8 +486,12 @@ class ModelRenderer:
                 if hit.any():
                     tmin = float(tt[hit].min())
                     if tmin < best_t:
+                        j = int(np.flatnonzero(hit)[np.argmin(tt[hit])])
                         best, best_t = k, tmin
-        return best
+                        best_tri = P[T[j]].astype(np.float64)
+        if best is None:
+            return None
+        return best, o + d * best_t, best_tri
 
     def _release(self):
         bufs, texs = self.to_delete
@@ -509,8 +582,9 @@ class ModelRenderer:
             return self._checker_tex(), (1.0, 1.0, 1.0)
         if self.map_name.startswith(PICTURE_PREFIX):
             return (self._picture_tex(self.map_name[len(PICTURE_PREFIX):]) or None), (1.0, 1.0, 1.0)
-        tex = self.textures.get(mi, {}).get(self.map_name)
-        if self.map_name != "Base colour":
+        name = "Base colour" if self.map_name.startswith("__pbr") else self.map_name
+        tex = self.textures.get(mi, {}).get(name)
+        if name != "Base colour":
             return tex, ((1.0, 1.0, 1.0) if tex else (0.5, 0.5, 0.5))   # data maps: no colour tint
         return tex, (mat.color if tex else base)
 
@@ -643,6 +717,156 @@ class ModelRenderer:
         painter.setBrush(QtCore.Qt.NoBrush)
         painter.setFont(f)
 
+    MEASURE_COLOR = (255, 214, 60)
+
+    def nearest_vertex(self, x, y, max_px, skip=()):
+        """The shown vertex nearest to the pixel (x, y) on screen, within max_px (physical pixels), or None.
+        Used at the model's outline, where the cursor is just off the surface."""
+        if self.model is None or not getattr(self, "_last", None):
+            return None
+        proj, view, W, H = self._last
+        M = proj @ view @ self.model_matrix()
+        best, bd = None, max_px * max_px
+        for k, me in enumerate(self.model.meshes):
+            if k in self.hidden or k in skip or not len(me.positions):
+                continue
+            P = me.positions.astype(np.float64)
+            c = P @ M[:3, :3].T + M[:3, 3]
+            w = P @ M[3, :3] + M[3, 3]
+            ok = w > 1e-9
+            if not ok.any():
+                continue
+            sx = (c[:, 0] / np.where(ok, w, 1) * 0.5 + 0.5) * W
+            sy = (1 - (c[:, 1] / np.where(ok, w, 1) * 0.5 + 0.5)) * H
+            d2 = np.where(ok, (sx - x) ** 2 + (sy - y) ** 2, np.inf)
+            j = int(np.argmin(d2))
+            if d2[j] < bd:
+                best, bd = P[j].copy(), float(d2[j])
+        return best
+
+    def measure_text(self, a, b):
+        fmt = getattr(self, "length_fmt", None) or (lambda v: f"{v:.4g}")
+        d = np.asarray(b, np.float64) - np.asarray(a, np.float64)
+        return fmt(float(np.linalg.norm(d))), "   ".join(f"{ax} {fmt(abs(float(v)))}" for ax, v in zip("XYZ", d))
+
+    def path_info(self, pth):
+        """Lengths of a measured path; for a closed one also its area (and whether it is flat)."""
+        fmt = getattr(self, "length_fmt", None) or (lambda v: f"{v:.4g}")
+        afmt = getattr(self, "area_fmt", None) or (lambda v: f"{v:.4g} units²")
+        P = np.asarray(pth["pts"], np.float64)
+        Q = np.vstack([P, P[:1]]) if pth["closed"] else P
+        L = np.linalg.norm(np.diff(Q, axis=0), axis=1)
+        out = {"segs": [fmt(float(v)) for v in L], "total": fmt(float(L.sum())), "flat": True,
+               "axes": self.measure_text(P[0], P[-1])[1] if len(P) > 1 else ""}
+        if pth["closed"] and len(P) >= 3:
+            c = P.mean(0)
+            va = 0.5 * np.cross(P - c, np.roll(P, -1, axis=0) - c).sum(0)     # vector area
+            A = float(np.linalg.norm(va))
+            out["area"] = afmt(A)
+            out["area_value"] = A
+            n = va / A if A > 0 else np.array([0, 1.0, 0])
+            off = np.abs((P - c) @ n).max() if A > 0 else 0.0
+            out["flat"] = bool(off <= 0.02 * max(float(L.sum()), 1e-12))
+            out["centre"] = c
+        return out
+
+    def _paint_measures(self, painter, dpr, scale=1.0, live=True):
+        """Tape measures: lines between the points with their lengths; closed ones with their area."""
+        from PySide6 import QtCore, QtGui
+        if not getattr(self, "measures_shown", True):
+            return
+        paths = [(p_, False) for p_ in (getattr(self, "measures", []) or [])]
+        cur = getattr(self, "measure_path", None) if live else None
+        hov = getattr(self, "measure_hover", None) if live else None
+        if cur is not None:
+            paths.append((cur, True))
+        if not paths and hov is None:
+            return
+        col = QtGui.QColor(*self.MEASURE_COLOR)
+        dark = QtGui.QColor(0, 0, 0, 170)
+        grey = QtGui.QColor(215, 217, 222)
+        f0 = painter.font()
+        f = QtGui.QFont(f0)
+        f.setBold(True)
+        f.setPointSizeF(9.5 * scale)
+        f2 = QtGui.QFont(f0)
+        f2.setBold(False)
+        f2.setPointSizeF(8 * scale)
+
+        def scr(p):
+            s = self._project(p)
+            return QtCore.QPointF(s[0] / dpr, s[1] / dpr) if s else None
+
+        def dot(c, r=4.0):
+            painter.setPen(QtGui.QPen(dark, 2))
+            painter.setBrush(col)
+            painter.drawEllipse(c, r * scale, r * scale)
+
+        def line(a, b, dashed=False):
+            painter.setPen(QtGui.QPen(dark, 5 * scale, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+            painter.drawLine(a, b)
+            painter.setPen(QtGui.QPen(col, 2 * scale, QtCore.Qt.DashLine if dashed else QtCore.Qt.SolidLine,
+                                      QtCore.Qt.RoundCap))
+            painter.drawLine(a, b)
+        for pth, drawing in paths:
+            pts = list(pth["pts"])
+            S = [scr(p) for p in pts]
+            if any(s is None for s in S):
+                continue
+            closed = pth["closed"]
+            info = self.path_info(pth) if len(pts) > 1 else None
+            if closed and len(S) >= 3:                     # the area: lightly filled
+                poly = QtGui.QPolygonF(S)
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(QtGui.QColor(col.red(), col.green(), col.blue(), 45))
+                painter.drawPolygon(poly)
+            n = len(S)
+            pairs = [(k, (k + 1) % n) for k in range(n if closed else n - 1)]
+            for i, j in pairs:
+                line(S[i], S[j])
+            for c in S:
+                dot(c)
+            # labels: each part's length (the X / Y / Z split only for a single line)
+            for idx, (i, j) in enumerate(pairs):
+                mid = (S[i] + S[j]) / 2
+                painter.setFont(f if len(pairs) == 1 else f2)
+                _tag(painter, mid.x() + 8 * scale, mid.y() - 10 * scale, info["segs"][idx],
+                     col if len(pairs) == 1 else grey)
+                if len(pairs) == 1:
+                    painter.setFont(f2)
+                    _tag(painter, mid.x() + 8 * scale, mid.y() + 8 * scale, info["axes"], grey)
+            if closed and info and "area" in info:
+                c = scr(info["centre"])
+                if c:
+                    painter.setFont(f)
+                    txt = ("≈ " if not info["flat"] else "") + info["area"]
+                    _tag(painter, c.x() - 30 * scale, c.y() - 10 * scale, txt, col)
+                    painter.setFont(f2)
+                    _tag(painter, c.x() - 30 * scale, c.y() + 8 * scale, "perimeter " + info["total"], grey)
+            elif len(pairs) > 1:
+                painter.setFont(f)
+                _tag(painter, S[-1].x() + 10 * scale, S[-1].y() + 6 * scale, "total " + info["total"], col)
+            if drawing and hov is not None:              # the next part, from the last point to the cursor
+                h = scr(hov[0])
+                if h is not None:
+                    line(S[-1], h, dashed=True)
+                    a_t, _ax = self.measure_text(pts[-1], hov[0])
+                    painter.setFont(f2)
+                    mid = (S[-1] + h) / 2
+                    _tag(painter, mid.x() + 8 * scale, mid.y() - 10 * scale, a_t, col)
+        if hov is not None:                       # where the next click lands
+            c = scr(hov[0])
+            if c is not None:
+                painter.setBrush(QtCore.Qt.NoBrush)
+                for pen in (QtGui.QPen(dark, 4), QtGui.QPen(col, 2)):
+                    painter.setPen(pen)
+                    if hov[1]:                    # on a corner: a square
+                        painter.drawRect(QtCore.QRectF(c.x() - 6 * scale, c.y() - 6 * scale, 12 * scale, 12 * scale))
+                    else:
+                        painter.drawEllipse(c, 6 * scale, 6 * scale)
+        painter.setBrush(QtCore.Qt.NoBrush)
+        painter.setFont(f0)
+
     def _paint_pivots(self, painter, dpr):
         """Small X / Y / Z tripods at the pivots (model space points)."""
         from PySide6 import QtCore, QtGui
@@ -655,7 +879,9 @@ class ModelRenderer:
         f.setBold(False)
         f.setPointSizeF(8.5)
         painter.setFont(f)
-        for p, label in marks:
+        for mk in marks:
+            p, label = mk[0], mk[1]
+            F = mk[2] if len(mk) > 2 and mk[2] is not None else None     # turned pivot: its own axes
             o = self._project(p)
             if not o:
                 continue
@@ -677,7 +903,10 @@ class ModelRenderer:
             step = self.radius * 0.05
             for i, col in enumerate(AXIS_COLORS):
                 e = np.array(p, np.float64).copy()
-                e[i] += step
+                if F is not None:
+                    e += np.asarray(F, np.float64)[:, i] * step
+                else:
+                    e[i] += step
                 q = self._project(e)
                 if not q:
                     continue
@@ -689,7 +918,7 @@ class ModelRenderer:
                 painter.drawLine(QtCore.QPointF(ox, oy), QtCore.QPointF(ox + dx / ln * L, oy + dy / ln * L))
             painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255), 1.5))
             painter.setBrush(QtGui.QColor(255, 158, 38))
-            painter.drawEllipse(QtCore.QPointF(ox, oy), 4.0, 4.0)
+            painter.drawEllipse(QtCore.QPointF(ox, oy), 6.0, 6.0)
             painter.setBrush(QtCore.Qt.NoBrush)
             if label and label != "pivot":
                 painter.setPen(QtGui.QColor(230, 230, 230))
@@ -755,7 +984,7 @@ class ModelRenderer:
             o0 = self._project([0.0, 0.0, 0.0])
             marks = getattr(self, "pivot_marks", None) or []
             piv_here = any(float(np.linalg.norm(np.asarray(mp, np.float64))) <= max(1e-9, self.radius * 1e-4)
-                           for mp, _l in marks)
+                           for mp, *_r in marks)
             if o0 and not piv_here:          # the long axes are the world's: say so where they meet
                 f0 = painter.font()
                 f0.setBold(False)
@@ -764,6 +993,7 @@ class ModelRenderer:
                 _tag(painter, o0[0] / dpr + 6 * scale, o0[1] / dpr - 22 * scale, "World 0, 0, 0",
                      QtGui.QColor(215, 217, 222))
                 painter.setFont(f)
+        self._paint_measures(painter, dpr, scale, live=gizmo)
         if not gizmo:
             return
         self._paint_box_sizes(painter, dpr)
@@ -776,7 +1006,11 @@ class ModelRenderer:
             import os
             notes.append(f"TEMPORARY PICTURE: {os.path.basename(self.map_name[len(PICTURE_PREFIX):])}"
                          "  –  not one of the model's maps")
-        if self.hidden and getattr(self, "hidden_note", ""):
+        fn = getattr(self, "lod_note_fn", None)      # a LOD other than LOD0 is shown
+        lod_note = fn() if fn else ""
+        if lod_note:
+            notes.insert(0, lod_note)
+        if self.hidden and getattr(self, "hidden_note", "") and not lod_note:
             notes.append(self.hidden_note)  # not every object is shown
         if notes:
             f3 = painter.font()
@@ -958,6 +1192,8 @@ class ModelRenderer:
             if texs:
                 GL.glDeleteTextures(texs)
             self.to_delete = ([], [])
+        if self.dirty_meshes:
+            self.pbr.shadow_dirty = True                 # the ground's contact shadow follows the moved parts
         if self.dirty_meshes and not self.pending_upload:   # vertices moved by the gizmo: refill their buffers
             for k in sorted(self.dirty_meshes):
                 if k < len(self.gpu) and k < len(self.model.meshes):
@@ -1013,6 +1249,13 @@ class ModelRenderer:
 
         hid = self.hidden
         vis = [g for k, g in enumerate(self.gpu) if k not in hid] if hid else self.gpu
+        use_pbr = self.pbr_on() and self.display in (0, 1, 6)
+        if use_pbr and self.pbr.show_bg:
+            try:
+                self.pbr.draw_background(proj, view)
+            except Exception as ex:                       # noqa: BLE001
+                self.pbr.error = str(ex)
+            GL.glUseProgram(p)
 
         def bind_mesh(g):
             GL.glBindBuffer(GL.GL_ARRAY_BUFFER, g["pos"])
@@ -1037,7 +1280,17 @@ class ModelRenderer:
                 GL.glEnable(GL.GL_POLYGON_OFFSET_FILL)
                 GL.glPolygonOffset(1.0, 1.0)
             GL.glUniform1i(loc("mode"), 1 if disp == 3 else 0)
-            for g in vis:
+            done_pbr = False
+            if use_pbr:
+                try:
+                    self.pbr.draw_model(self, vis, bind_mesh, mvp, mv, view)
+                    self.pbr.error = ""
+                    done_pbr = True
+                except Exception as ex:                   # noqa: BLE001 – fall back to the usual look
+                    self.pbr.error = str(ex)
+                    GL.glUseProgram(p)
+                    GL.glActiveTexture(GL.GL_TEXTURE0)
+            for g in ([] if done_pbr else vis):
                 tex, col = self._material_texture(g["mat"])
                 GL.glUniform3f(loc("color"), *col)
                 if tex and g["uv"]:
@@ -1097,10 +1350,17 @@ class ModelRenderer:
 
         if disp in (5, 6):
             self._draw_boxes(loc)
+        if self.collision_lines is not None and len(self.collision_lines):
+            self._draw_collision(loc)
 
         if self.selected:
             self._draw_selection(loc, [g for k, g in enumerate(self.gpu) if k in self.selected and k not in hid],
                                  bind_mesh)
+
+        if use_pbr and self.pbr.ground:
+            import pbr as _pbr
+            _pbr.draw_ground(self.pbr, self, mvp_grid)
+            GL.glUseProgram(p)
 
         if self.check_hl or self._check_gpu:
             self._draw_check(loc)
@@ -1108,8 +1368,8 @@ class ModelRenderer:
         if self.show_grid and self.grid:
             GL.glUniformMatrix4fv(loc("mvp"), 1, GL.GL_TRUE, mvp_grid)
             GL.glUniform1i(loc("mode"), 2)
-            GL.glUniform3f(loc("color"), 0.42, 0.42, 0.45)
-            GL.glUniform1f(loc("alpha"), 0.6)
+            GL.glUniform3f(loc("color"), *[float(c) for c in getattr(self, "grid_color", (0.42, 0.42, 0.45))])
+            GL.glUniform1f(loc("alpha"), float(getattr(self, "grid_alpha", 0.6)))
             GL.glEnable(GL.GL_BLEND)
             GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
             GL.glDisableVertexAttribArray(1)

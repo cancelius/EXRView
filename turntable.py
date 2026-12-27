@@ -111,12 +111,10 @@ class Renderer:
         keep = (r.yaw, r.pitch, r.dist, np.array(r.target), r.radius, set(r.selected),
                 getattr(r, "pivot_marks", []), r.use_textures, r.map_name, r.tex_chan, r.light_view)
         written, procs = [], []
+        keep_look = preview.apply_look(r, v.model, o.get("look") or ("base" if o["textured"] else "view"),
+                                       o.get("shadow", False))
         try:
             r.selected, r.pivot_marks = set(), []
-            names = list(getattr(v.model, "map_names", []) or [])
-            if o["textured"] and names:
-                r.use_textures, r.map_name, r.tex_chan = True, ("Base colour" if "Base colour" in names
-                                                               else names[0]), -1
             r.fit()
             cams = frame_cameras(r, n, o["start"], o["pitch"], o["clockwise"])
             # the light of the first frame, in world space (camera mode keeps it on the object)
@@ -221,6 +219,7 @@ class Renderer:
                     pr.kill()
             (r.yaw, r.pitch, r.dist, r.target, r.radius, r.selected, r.pivot_marks, r.use_textures, r.map_name,
              r.tex_chan, r.light_view) = keep
+            preview.restore_look(r, keep_look)
             r.light_world = None
             v.update()
         return written
@@ -416,9 +415,10 @@ class TurntableDialog(QtWidgets.QDialog):
         row.addWidget(self.sp_margin)
         row.addStretch(1)
         form.addRow("", row)
+        self.cb_look, self.ck_shadow = preview.look_controls(form, s, "tt")
         self.ck_tex = QtWidgets.QCheckBox("Model's base colour textures")
         self.ck_tex.setChecked(s.value("tt_tex", "true") in (True, "true"))
-        form.addRow("", self.ck_tex)
+        self.ck_tex.setVisible(False)
 
         box = QtWidgets.QGroupBox("Save as")
         g = QtWidgets.QGridLayout(box)
@@ -512,8 +512,9 @@ class TurntableDialog(QtWidgets.QDialog):
         for w in (self.sp_frames, self.sp_pitch, self.sp_start, self.sp_margin):
             w.valueChanged.connect(self._changed)
         for w in (self.ck_fill, self.ck_tex, self.ck_mp4, self.ck_gif, self.ck_webp, self.ck_png, self.ck_sheet,
-                  self.ck_over, self.ck_sub, self.rb_next):
+                  self.ck_over, self.ck_sub, self.rb_next, self.ck_shadow):
             w.toggled.connect(self._changed)
+        self.cb_look.currentIndexChanged.connect(self._changed)
         self.bt_c1.changed.connect(self._changed)
         self.bt_c2.changed.connect(self._changed)
         self.sl_prev.valueChanged.connect(lambda *_: self._timer.start())
@@ -529,13 +530,14 @@ class TurntableDialog(QtWidgets.QDialog):
                     fill=self.ck_fill.isChecked(), margin=self.sp_margin.value() / 100.0,
                     textured=self.ck_tex.isChecked(), mp4=self.ck_mp4.isChecked(), gif=self.ck_gif.isChecked(),
                     webp=self.ck_webp.isChecked(), png=self.ck_png.isChecked(), sheet=self.ck_sheet.isChecked(),
-                    anim=self.cb_anim.currentData())
+                    anim=self.cb_anim.currentData(), look=self.cb_look.currentData(),
+                    shadow=self.ck_shadow.isChecked())
 
     def _changed(self, *_):
         s = self.main.settings
         o = self.opts()
         for k in ("frames", "fps", "pitch", "start", "bg", "c1", "c2", "fill", "textured", "mp4", "gif", "webp",
-                  "png", "sheet", "anim"):
+                  "png", "sheet", "anim", "look", "shadow"):
             s.setValue("tt_" + {"textured": "tex"}.get(k, k), o[k])
         s.setValue("tt_margin", self.sp_margin.value())
         s.setValue("tt_rot", o["rotate"])
@@ -570,7 +572,8 @@ class TurntableDialog(QtWidgets.QDialog):
             rd = Renderer(self.main, o)
             rd._camera(cams[self.sl_prev.value()], cams[0])
             img = preview.render(self.main, 280, bg=o["bg"], c1=o["c1"], c2=o["c2"], angle="current",
-                                 margin=o["margin"], fill=o["fill"], textured=o["textured"])
+                                 margin=o["margin"], fill=o["fill"], textured=o["textured"], look=o["look"],
+                                 shadow=o["shadow"])
         finally:
             r.yaw, r.pitch, r.dist, r.target, r.radius, r.light_view = keep
             r.light_world = None

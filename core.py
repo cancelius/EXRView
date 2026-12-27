@@ -348,7 +348,7 @@ class VideoSource:
 
     def __init__(self, path):
         if cv2 is None:
-            raise IOError("OpenCV is needed to read video files")
+            raise IOError("Video files need the optional part “Video files” – run install.bat in the EXR View folder and choose it")
         self.path = path
         cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG)
         if not cap.isOpened():

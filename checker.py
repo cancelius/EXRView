@@ -250,8 +250,8 @@ def make_dialog(parent, on_change):
                                  f"{o['size'] / o['cells']:g} px"
                                  + (f"<br><span style='color:#e6aa3c'>Cells too small for {', '.join(left)} – "
                                     "pick a bigger size or fewer cells</span>" if left else ""))
-            import cv2
-            img = cv2.resize(image(o, min(o["size"], 4096)), (600, 600), interpolation=cv2.INTER_AREA)
+            import imgutil
+            img = np.ascontiguousarray(imgutil.resize(image(o, min(o["size"], 4096)), 600, 600))
             q = QtGui.QImage(img.data, 600, 600, 600 * 4,
                              QtGui.QImage.Format_RGBA8888).copy()
             self.preview.setPixmap(QtGui.QPixmap.fromImage(q).scaled(300, 300, QtCore.Qt.KeepAspectRatio,
