@@ -81,6 +81,7 @@ def summary(model, lod_state=None, coll_state=None, target="desktop"):
     return dict(tris=sum(len(me.indices) // 3 for me in base.meshes), verts=sum(len(me.positions) for me in base.meshes),
                 calls=len([me for me in base.meshes if len(me.indices)]), tex=tex, maps=maps, lods=n_lods,
                 coll=coll, lo=np.asarray(lo, np.float64), hi=np.asarray(hi, np.float64),
+                uvsets=max((len(getattr(me, "uv_list", []) or []) for me in base.meshes), default=0),
                 missing=sum(len(getattr(mt, "missing", {})) for mt in base.materials))
 
 
@@ -264,6 +265,15 @@ def since_opening(main, target="desktop"):
         ch.append(f"Missing textures {was['missing']} → {now['missing']}")
     if now["coll"] != was["coll"]:
         ch.append(f"Collision shapes {was['coll'] or 'none'} → {now['coll'] or 'none'}")
+    if "uvsets" in was and now["uvsets"] != was["uvsets"]:
+        ch.append(f"UV sets {was['uvsets']} → {now['uvsets']}")
+    ch += list(getattr(m, "uv_changes", []) or [])    # Auto UV runs (each one undone with its Undo)
+    if now["verts"] != was["verts"] and now["tris"] == was["tris"]:
+        ch.append(f"Vertices {fmtn(was['verts'])} → {fmtn(now['verts'])} (split on UV seams)")
+    if getattr(m, "skeleton", None) is not None:
+        # an animated model: its points are the pose on the animation bar, and it cannot be moved, turned or
+        # scaled here – comparing them would only report the animation as "moved" / "size changed"
+        return ch
     base = st["base"] if (st and st["mode"] == "made") else m
     per_obj = object_changes(main, base)
     if per_obj is not None:
@@ -336,7 +346,7 @@ def report(main, target="desktop"):
         warn.append(f"{tris[0]:,} triangles is a lot for {dict(TARGETS_R)[target]} – make LODs or reduce it".replace(",", " "))
     if calls > lim["calls"]:
         warn.append(f"{calls} draw calls – merging objects / materials makes it cheaper")
-    if len(levels) == 1 and tris[0] > 5000:
+    if len(levels) == 1 and tris[0] > 5000 and getattr(main.viewer.model, "skeleton", None) is None:
         warn.append("No LODs – Model ▸ LODs and collision… makes them (or let Unreal make them)")
 
     # ---- textures

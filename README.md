@@ -9,7 +9,7 @@ including very large 360° / VR stereo frames, and has grown into a small everyd
 - **Checking renders:** missing, empty and broken frames are flagged clearly.
 - **Browsing:** all images of a folder, like Windows Photos.
 - **Export, print, PDF:** convert frames or whole sequences to other formats, print or save as PDF.
-- **Colour adjust (Grade):** temperature, tint, contrast, saturation, lift / gamma / gain – on screen, in exports, and as a LUT or CDL.
+- **Colour adjust (Grade):** temperature, tint, contrast, saturation, lift / gamma / gain, sepia – on screen, in exports, and as a LUT or CDL.
 - **A|B compare:** two renders side by side, with a wipe, as a difference, or flipping between them.
 - **Channel-packed maps:** view, extract and pack ORM / ARM / RMA / MRA / Unity Mask Map textures.
 - **Video and sound:** open MP4 / MOV and other videos, attach a sound to a sequence, export to MP4 or ProRes.
@@ -328,6 +328,7 @@ opening an image sequence switches back.
 | Q / W / E / R | Select / Move / Rotate / Scale (gizmo in the view) |
 | K | Measure lengths and areas; again: hide / show (Enter / Esc ends, Backspace takes a point back, Ctrl+C copies as text) |
 | D | Display mode: Shaded, Shaded + Wire, Wireframe, Normals, X-Ray (see-through faces with the model's edges), Bounding box, Shaded + Bounding box (with the size along X / Y / Z in the units in use) |
+| Space | Animated models (characters with a skeleton, moving parts): play / pause the animation – the animation bar under the 3D view |
 | L | PBR on / off: all texture maps at once, lit by an HDRI (PBR button; its arrow: settings, HDRI, ground, normal map OpenGL / DirectX) |
 | Shift + L | The HDRI behind the model on / off (PBR) |
 | Shift + right-drag | Turn the HDRI around the model (PBR) |
@@ -346,10 +347,16 @@ opening an image sequence switches back.
 | Ctrl + B | Drop to origin: pivot to the bottom, move to 0, 0, 0, reset transforms (selected objects, or the whole model) |
 | Ctrl + E | Export the model (FBX, OBJ, GLB / glTF, USD / USDZ) – Export everywhere, as with images |
 | Ctrl + Shift + E | Save the 3D view as an image |
-| Ctrl + Shift + P | Asset preview (thumbnail next to the model) |
+| Ctrl + Shift + U | Performance panel: RAM, CPU, GPU, disk (📊 in the status bar) |
+| Ctrl + Alt + P | Purge memory: empty the frame caches |
+| ⏱ (status bar) | Work time per sequence / model – carries on when reopened; projects, CSV |
+| Ctrl + Shift + R | Record the 3D view: an animation → video (MP4, ProRes) or PNG / JPEG sequence, with burn-in |
+| Ctrl + Shift + P | Asset preview (thumbnail next to the model; Turn / Tilt or drag in the picture) |
 | Ctrl + Shift + T | Turntable (MP4, GIF, WebP, PNG sequence, sprite sheet) |
 | Ctrl + Shift + X | Textures: find missing ones, set maps by hand |
 | Ctrl + Shift + L | LODs and collision (fewer-triangle levels, UCX / UBX collision, FBX for Unreal) |
+| Ctrl + Shift + W | Auto UV – unwrap the model or the selected objects (smart projection / xatlas) |
+| Ctrl + Shift + J | Bake – move the textures from one UV set to another |
 | Ctrl + T | Tileable texture: any texture of the model |
 | H / Shift + H / Alt + H | Hide the selected objects / hide all but the selected / show all objects |
 | Right-click | Model info and warnings (e.g. textures that were not found) |
@@ -363,11 +370,34 @@ diffuse light comes from the HDRI, reflections from its blurred levels (blurrier
 filmic tone curve keeps bright highlights soft. The arrow next to the button: **PBR settings…** (light – the
 built-in soft studio or your own .hdr / .exr, a list of recent ones; turn the light; exposure; the HDRI behind
 the model with blur; normal map Auto (by the _GL / _DX name) / OpenGL / DirectX and its strength; occlusion
-on / off; *Show* one input on its own – base colour, normals, roughness, metallic, occlusion – to check the
+on / off; *Show* one input on its own – base colour, normals, roughness, metallic, occlusion, emissive, opacity – to check the
 maps), **HDRI behind the model** (Shift+L) and **Ground**: a soft contact shadow under the model and a dark
 floor instead of the lower half of the HDRI, so nothing lights the model from below and it stands on the
-ground. Shift + right-drag turns the HDRI. Asset previews and turntables can use the PBR look too (with or
+ground. **Floor seen** (next to Ground, and in the PBR menu) switches the dark floor in the background on / off –
+off keeps only the shadow over the HDRI as it is (a shadow catcher). Shift + right-drag turns the HDRI. Asset previews and turntables can use the PBR look too (with or
 without the ground shadow).
+
+**Animated models** (FBX, GLB / glTF – characters with a skeleton, e.g. from Mixamo, Blender, 3ds Max, Unreal,
+or objects that move): an animation bar appears under the 3D view – play / pause (Space), the take (when the
+file has several, e.g. Idle, Walk, Run), a time slider with the time and frame, speed (×0.1 – ×2), frame rate
+(the file's, or 24 – 60 fps with a warning that the speed is then not natural), Loop, Ping-Pong,
+**Root motion / In place**, **Follow**, **Bones** (draws the skeleton over the model) and **Rest pose**.
+The animation has the same timeline as sequences: In (I) / Out (Alt+O), markers (Ctrl+M, Alt+← / →), click
+or drag to scrub – and **Shift + left-drag** in the 3D view scrubs too. Record, Turntable and Asset preview use
+In – Out and the markers.
+For a walk or run that moves the character (e.g. Mixamo without *In Place*): **Root motion** – it really
+walks, and each loop goes on from where the last one ended, so you can see whether the feet slide; **In
+place** – it walks on the spot (the side sway stays), like Mixamo's *In Place*, from the same file. **Follow**
+moves the camera along with the character; the grid stays put and grows with the walk. The moving bone
+(Hips, root …) is found by itself; for takes that do not move the character these choices are greyed out.
+To open animated models without their animation – in the rest pose, as plain still models – choose **Still**
+in the arrow of Open… (*Animated 3D models open as*) or in 3D settings; an open model is opened again the new
+way. The model info (right-click) lists the takes. The pose is only shown – exports, checks and
+*Changes since opening* use the model in its rest pose. Not supported yet: blend shapes / morph targets
+(facial expressions). Move / Rotate / Scale are off for animated models (the animation places the parts on
+every frame); export asks for the pose – Rest pose or the frame shown (still meshes, any format) – or writes the model
+**animated** as FBX, GLB or glTF: skeleton, skin and all takes (or the take shown, In – Out). Animated FBX
+keys every frame and writes one take (Animation Stack) each, in the axes / units chosen for the program.
 
 FBX and OBJ files that also contain lines or splines (e.g. from 3ds Max) are loaded too:
 the lines are skipped, and binary FBX files that the main library cannot read are opened
@@ -445,10 +475,29 @@ and Metallic = B of a glTF metallic-roughness map, or the channels of an ORM pic
 checkerboard. Buttons switch **Wire**, **Solid** (every island in
 its own colour), **Overlaps** (tinted red) and the **0–1 frame**; the colour square sets the wire colour. Wheel zooms, dragging pans, double-click
 fits. Below: Islands, Seams, Space used, Overlap, Mirrored faces, Outside 0–1 and UV sets.
-With several materials a list picks which UVs are shown.
+With several materials a list picks which UVs are shown – **All materials** (first) shows every UV of the model in one picture.
 **Save…** writes the UV map as an image – PNG, TGA, TIFF or EXR with a transparent background
 (alpha), or JPEG – at 512 to 8192 px, for the 0–1 tile (to paint textures over) or all tiles,
 with the wire (colour and width), solid islands, overlaps, background and frame as you choose.
+
+**Auto UV** (next to UV map, Ctrl+Shift+W) unwraps the model – or the selected objects – automatically:
+**Smart projection** (built in, like Blender's *Smart UV Project*: faces within an angle limit become one island,
+projected flat) or **xatlas** (fewer seams, comes with the 3D models part of install.bat, Python 3.10 – 3.13).
+All islands keep the surface's real size (the same texel density everywhere), none is mirrored or overlaps, and
+they are packed by their real shapes (small ones in the gaps of big ones) into the UV square with a padding in pixels for the chosen texture size – all objects in one
+square, or each object in its own. The result goes to **UV 1** (replacing it – the old textures will not fit) or
+to a **new UV set** (e.g. lightmap UVs for Unreal). Every triangle stays; vertices on the seams are split.
+Animated models are unwrapped in the rest pose and keep their skin weights. The view keeps the textures you had
+(a model without textures gets the UV checker). Ctrl+Z undoes; Export writes the UVs.
+
+**Bake** (next to Auto UV, Ctrl+Shift+J) moves the model's textures from one UV set to another – e.g. after
+Auto UV added a UV 2: every map (base colour, normal, ORM / roughness / metallic, AO, emissive …) is redrawn
+for the new UVs. Each texel is traced back through its triangle to the old UVs, so the result is exact; tangent-
+space normal maps are turned into the new UVs' tangent frame (OpenGL or DirectX as set in PBR settings). The
+islands get a padding in pixels, the size is each texture's own or one you choose, and the new textures are
+saved as PNG (`Model_Material_BaseColor.png` …) and put on the model; optionally the new UVs become UV 1, so
+model, textures and exports fit together at once. Ctrl+Z undoes. (Baking from a separate high-poly model comes
+next.)
 
 ![UV map with the base colour map behind the UVs, texel density, and the model in Shaded + Bounding box](docs/screenshots/EXRView_03.jpg)
 
@@ -533,7 +582,7 @@ the output folder (by default *<folder>_converted*); files already there are ski
 progress bar and a list show each file (✓ converted, ✗ failed with the reason, – skipped); the list is
 also saved as *convert_report.txt* in the output folder. Textures go along at full size.
 
-**Export…** (in the top bar next to Open, Ctrl+E) writes **FBX** (7.4 text), **OBJ + MTL**, **GLB**, **glTF**, **USD**, **USDA** or
+**Export…** (in the top bar next to Open, Ctrl+E) writes **FBX** (7.4 binary – or text, if you tick it), **OBJ + MTL**, **GLB**, **glTF**, **USD**, **USDA** or
 **USDZ**: the whole model, only the objects shown, the selected objects, or every object to its own file
 (named after the object). Each object is written at its pivot (OBJ has no pivots: vertices stay where they
 are); optionally every object is put at 0, 0, 0. Textures go along when the model has them – the original
@@ -643,6 +692,8 @@ library (Connecter and others pick up `Chair.png` next to `Chair.fbx`):
   about 80 such frames fit.
 - **Proxy 1/2** uses 4× less RAM, **Proxy 1/4** uses 16× less and **Proxy 1/8** uses 64×
   less (an 8K frame becomes about 1K – 8 MB). This is usually enough for review.
+- **Full when paused** (next to Proxy, off by default): play at the proxy size, and when you stop or rest on
+  a frame it is read again at full resolution – smooth playback and full detail for checking.
 - Compression affects playback speed. Uncompressed and ZIP (1 scanline) EXRs decode
   fastest. PIZ and DWAA files are smaller on disk but need more CPU to decode.
 - The status bar shows the average read time per frame. Use it to compare compression
@@ -743,7 +794,8 @@ Exporting **from** a video to images (PNG, EXR …) works too: one file per fram
 
 **Grade** (next to Gamma) opens a small panel for a quick look at a different colour:
 **Temperature**, **Tint**, **Contrast** (around 18 % grey), **Saturation**, **Lift** (darks),
-**Gamma** (mid-tones) and **Gain** (highlights). Click a name to reset it.
+**Gamma** (mid-tones), **Gain** (highlights) and **Sepia** (brown-toned black and white; quick on / off
+in the arrow of the Grade button). Click a name to reset it. Sepia goes into .cube files but not into CDL.
 
 - It works on the linear image, after exposure and before the view transform (sRGB, OCIO …).
 - **Ctrl+G** or **Enabled** switches it off and on, to compare before and after. The button

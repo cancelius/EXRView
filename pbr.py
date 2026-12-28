@@ -93,7 +93,7 @@ uniform vec3 color;          // material colour (no base colour map)
 uniform float roughDefault;
 uniform float metalDefault;
 uniform mat3 viewToWorld;
-uniform int debug;           // 0 lit, 1 base, 2 normal, 3 rough, 4 metal, 5 ao
+uniform int debug;           // 0 lit, 1 base, 2 normal, 3 rough, 4 metal, 5 ao, 6 emissive, 7 opacity
 varying vec3 vN;
 varying vec2 vUV;
 varying vec3 vPos;
@@ -108,6 +108,7 @@ void main() {
     float alpha = 1.0;
     if (hasOpac == 1) alpha = texture2D(tOpac, vUV).r;
     else if (hasBase == 1) alpha = texture2D(tBase, vUV).a;
+    if (debug == 7) { gl_FragColor = vec4(vec3(alpha), 1.0); return; }
     if (alpha < 0.35) discard;                       // cut-out (leaves, fences)
     float rough = roughDefault, metal = metalDefault, ao = 1.0;
     if (hasORM == 1) {
@@ -140,6 +141,7 @@ void main() {
     if (debug == 3) { gl_FragColor = vec4(vec3(rough), 1.0); return; }
     if (debug == 4) { gl_FragColor = vec4(vec3(metal), 1.0); return; }
     if (debug == 5) { gl_FragColor = vec4(vec3(ao), 1.0); return; }
+    if (debug == 6) { gl_FragColor = vec4(hasEmis == 1 ? texture2D(tEmis, vUV).rgb : vec3(0.0), 1.0); return; }
     vec3 Nw = normalize(viewToWorld * n);
     vec3 Vw = normalize(viewToWorld * V);
     float NoV = clamp(dot(Nw, Vw), 0.0, 1.0);
@@ -203,7 +205,7 @@ void main() {
 """
 
 DEBUG_VIEWS = [("Lit (PBR)", 0), ("Base colour only", 1), ("Normals with the normal map", 2), ("Roughness", 3),
-               ("Metallic", 4), ("Occlusion", 5)]
+               ("Metallic", 4), ("Occlusion", 5), ("Emissive", 6), ("Opacity", 7)]
 
 
 # ---------------------------------------------------------------- environments
@@ -344,6 +346,9 @@ class PBR:
         self.bg_vbo = 0
         self.ground = False           # a ground: soft contact shadow under the model, no light from below
         self.ground_strength = 1.0
+        self.ground_floor = True      # False: shadow only – the HDRI behind stays as it is (no dark floor seen)
+        self.bg_tex = None            # the un-grounded HDRI for the background (ground on, floor hidden)
+        self.bg_dirty = True
         self.ground_prog = None
         self.shadow_tex = None
         self.shadow_dirty = True
@@ -361,6 +366,7 @@ class PBR:
         self.env_name = os.path.basename(path) if path else "Studio (built in)"
         self.sh = sh9(img)
         self.env_dirty = True
+        self.bg_dirty = True
 
     def _grounded(self, img):
         """With the ground on: the lower half of the light becomes a dark floor (nothing lights from below)."""
@@ -415,6 +421,23 @@ class PBR:
             GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
             self.max_lod = max(1.0, math.log2(max(w, h)) - 2.0)
             self.env_dirty = False
+        if self.ground and not self.ground_floor and self.env_orig is not None and (self.bg_dirty or
+                                                                                    self.bg_tex is None):
+            if self.bg_tex is None:
+                self.bg_tex = GL.glGenTextures(1)
+            img = np.ascontiguousarray(self.env_orig, np.float32)
+            h, w = img.shape[:2]
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self.bg_tex)
+            GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGB16F, w, h, 0, GL.GL_RGB, GL.GL_FLOAT,
+                            ctypes.c_void_p(img.ctypes.data))
+            GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_REPEAT)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
+            self.bg_dirty = False
 
     def _common(self, p):
         loc = lambda n: GL.glGetUniformLocation(p, n)
@@ -432,6 +455,9 @@ class PBR:
         p = self.bg_prog
         GL.glUseProgram(p)
         loc = self._common(p)
+        if self.ground and not self.ground_floor and self.bg_tex is not None:
+            GL.glActiveTexture(GL.GL_TEXTURE0 + ENV_UNIT)      # shadow only: the HDRI behind without the floor
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self.bg_tex)
         rot = np.identity(4, np.float32)
         rot[:3, :3] = view[:3, :3]
         inv = np.linalg.inv(proj @ rot).astype(np.float32)
@@ -484,8 +510,18 @@ class PBR:
             mat = model.materials[mi]
             texs = r.textures.get(mi, {})
             has_uv = bool(r._uv_buffer(g))
+            override = getattr(r, "pbr_base_map", None)       # the UV checker / a picture as the base colour
+            ov_tex = None
+            if getattr(r, "pbr_maps_off", False):              # Textures off: PBR light, plain colours
+                has_uv = False
+            if override and has_uv:
+                import view3d as _v3
+                ov_tex = r._checker_tex() if override.startswith(_v3.CHECKER_PREFIX) else \
+                    (r._picture_tex(override[len(_v3.PICTURE_PREFIX):]) or None)
             for k, (_samp, flag, names) in enumerate(MAP_SLOTS):
                 t = next((texs.get(n) for n in names if texs.get(n)), None) if has_uv else None
+                if k == 0 and ov_tex:
+                    t = ov_tex
                 GL.glActiveTexture(GL.GL_TEXTURE0 + k)
                 GL.glBindTexture(GL.GL_TEXTURE_2D, t or 0)
                 GL.glUniform1i(loc(flag), 1 if t else 0)
@@ -494,6 +530,8 @@ class PBR:
             GL.glUniform1i(loc("ormAO"), 1 if (orm and (texs.get("Occlusion") in (None, orm))) else 0)
             base_tex = texs.get("Base colour") if has_uv else None
             col = mat.color if base_tex else (getattr(r, "shade_color", None) or mat.color)
+            if ov_tex:
+                col = (1.0, 1.0, 1.0)
             GL.glUniform3f(loc("color"), *[float(c) for c in col[:3]])
             GL.glUniform1f(loc("roughDefault"), 0.55)
             GL.glUniform1f(loc("metalDefault"), 0.0)
@@ -510,7 +548,7 @@ class PBR:
 # ---------------------------------------------------------------- settings (QSettings) and the window
 FIELDS = [("rotation", float, 0.0), ("exposure", float, 0.0), ("show_bg", bool, False), ("bg_blur", float, 2.5),
           ("normal_mode", str, "auto"), ("normal_strength", float, 1.0), ("use_ao", bool, True),
-          ("ground", bool, False), ("ground_strength", float, 1.0)]
+          ("ground", bool, False), ("ground_strength", float, 1.0), ("ground_floor", bool, True)]
 
 
 def load_settings(pb, s):
@@ -630,6 +668,12 @@ def make_window(main, QtCore, QtWidgets, QtGui):
             self.sp_gs.setSingleStep(0.1)
             self.sp_gs.setValue(pb.ground_strength)
             gr.addWidget(self.sp_gs)
+            self.ck_floor = QtWidgets.QCheckBox("floor seen")
+            self.ck_floor.setChecked(pb.ground_floor)
+            self.ck_floor.setToolTip("On: the dark floor shows in the HDRI behind the model.\n"
+                                     "Off: shadow only – the HDRI behind stays as it is (a shadow catcher);\n"
+                                     "the model is still not lit from below.")
+            gr.addWidget(self.ck_floor)
             gr.addStretch(1)
             form.addRow("Ground", gr)
             self.cb_dbg = QtWidgets.QComboBox()
@@ -652,6 +696,7 @@ def make_window(main, QtCore, QtWidgets, QtGui):
             for w in (self.ck_bg, self.ck_ao):
                 w.toggled.connect(self.apply)
             self.ck_ground.toggled.connect(lambda on: (pb.set_ground(on), self.apply()))
+            self.ck_floor.toggled.connect(self.apply)
             for w in (self.sp_blur, self.sp_ns, self.sp_gs):
                 w.valueChanged.connect(self.apply)
             for w in (self.cb_norm, self.cb_dbg):
@@ -736,6 +781,7 @@ def make_window(main, QtCore, QtWidgets, QtGui):
             pb.normal_strength = self.sp_ns.value()
             pb.use_ao = self.ck_ao.isChecked()
             pb.ground_strength = self.sp_gs.value()
+            pb.ground_floor = self.ck_floor.isChecked()
             pb.debug = int(self.cb_dbg.currentData())
             save_settings(pb, s)
             self._note()
@@ -747,7 +793,8 @@ def make_window(main, QtCore, QtWidgets, QtGui):
 
         def sync(self):
             """Show the current values (changed from the PBR button's menu or the keys)."""
-            for w, v in ((self.ck_bg, pb.show_bg), (self.ck_ground, pb.ground), (self.ck_ao, pb.use_ao)):
+            for w, v in ((self.ck_bg, pb.show_bg), (self.ck_ground, pb.ground), (self.ck_ao, pb.use_ao),
+                         (self.ck_floor, pb.ground_floor)):
                 w.blockSignals(True)
                 w.setChecked(bool(v))
                 w.blockSignals(False)
@@ -767,6 +814,7 @@ def make_window(main, QtCore, QtWidgets, QtGui):
             self.ck_ao.setChecked(True)
             self.ck_ground.setChecked(False)
             self.sp_gs.setValue(1.0)
+            self.ck_floor.setChecked(True)
             self.cb_dbg.setCurrentIndex(0)
             self.apply()
 
@@ -841,8 +889,11 @@ def _ground_update(pb, r):
     if not pb.shadow_dirty and sig == pb.shadow_sig and pb.shadow_tex is not None:
         return True
     now = time.monotonic()
-    if pb.shadow_tex is not None and sig == pb.shadow_sig and now - getattr(pb, "_shadow_t", 0) < 0.25:
-        return True                                   # while dragging with the gizmo: at most 4 times a second
+    every = 0.08 if getattr(r, "pose_bounds", None) is not None else 0.25   # a playing animation: ~12 a second
+    if pb.shadow_tex is not None and sig == pb.shadow_sig and now - getattr(pb, "_shadow_t", 0) < every:
+        pb._shadow_waiting = True                     # the view asks for one more frame, so the last pose
+        return True                                   # gets its shadow too (it stayed behind after stopping)
+    pb._shadow_waiting = False
     pb._shadow_t = now
     res = contact_shadow(r.model, r.model_matrix(), r.hidden)
     pb.shadow_sig, pb.shadow_dirty = sig, False

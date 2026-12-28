@@ -22,9 +22,9 @@ LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
 
 class Grade:
-    FIELDS = ("temp", "tint", "contrast", "saturation", "lift", "gamma", "gain")
+    FIELDS = ("temp", "tint", "contrast", "saturation", "lift", "gamma", "gain", "sepia")
     DEFAULT = {"temp": 0.0, "tint": 0.0, "contrast": 1.0, "saturation": 1.0,
-               "lift": 0.0, "gamma": 1.0, "gain": 1.0}
+               "lift": 0.0, "gamma": 1.0, "gain": 1.0, "sepia": 0.0}
 
     def __init__(self):
         self.on = True
@@ -114,7 +114,7 @@ class Grade:
 
     def shader_values(self):
         s, o, p, sat = self.cdl()
-        return tuple(map(float, s)), tuple(map(float, o)), tuple(map(float, p)), float(sat)
+        return tuple(map(float, s)), tuple(map(float, o)), tuple(map(float, p)), float(sat), float(self.sepia)
 
     def look_values(self):
         """The opened CDL for the shader, or None."""
@@ -137,7 +137,11 @@ class Grade:
         if self.cdl_in is not None:
             rgb = self._apply_cdl(rgb, *self.look_values())
         s, o, p, sat = self.cdl()
-        return self._apply_cdl(rgb, s, o, p, sat).astype(np.float32)
+        c = self._apply_cdl(rgb, s, o, p, sat)
+        if self.sepia > 0:
+            l = (c @ LUMA)[..., None]
+            c = c + (l * SEPIA - c) * float(self.sepia)
+        return c.astype(np.float32)
 
     def apply_cube_np(self, rgb):
         """The opened .cube on display values (after the view transform)."""
@@ -161,6 +165,8 @@ class Grade:
             parts.append(f"gamma {self.gamma:.2f}")
         if self.gain != 1:
             parts.append(f"gain {self.gain:.2f}")
+        if self.sepia:
+            parts.append(f"sepia {self.sepia * 100:.0f}%")
         if self.cdl_in is not None:
             parts.append(f"CDL {self.cdl_in['name']}")
         if self.cube_in is not None:
@@ -168,13 +174,20 @@ class Grade:
         return ", ".join(parts) or "no change"
 
 
+# sepia tone (scene-linear), scaled so its brightness (luma) is 1: a warm brown on black and white
+_SEP = np.array([1.0, 0.70, 0.42], np.float32)
+SEPIA = _SEP / float(_SEP @ np.array([0.2126, 0.7152, 0.0722], np.float32))
+
+
 # ---------------------------------------------------------------- GLSL
 GLSL = """
+const vec3 SEPIA_TONE = vec3(%.4f, %.4f, %.4f);
 uniform int gradeOn;
 uniform vec3 gSlope;
 uniform vec3 gOffset;
 uniform vec3 gPower;
 uniform float gSat;
+uniform float gSepia;      // 0 – 1: towards a brown-toned black and white
 uniform int lookOn;        // opened CDL (applied before the sliders)
 uniform vec3 lSlope;
 uniform vec3 lOffset;
@@ -192,14 +205,19 @@ vec3 grade(vec3 c) {
     }
     c = pow(max(c * gSlope + gOffset, vec3(0.0)), gPower);
     float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    return vec3(l) + (c - vec3(l)) * gSat;
+    c = vec3(l) + (c - vec3(l)) * gSat;
+    if (gSepia > 0.0) {
+        float ls = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        c = mix(c, ls * SEPIA_TONE, gSepia);
+    }
+    return c;
 }
 vec3 lookCube(vec3 o) {
     if (gradeOn == 0 || cubeOn == 0) return o;
     vec3 x = clamp(o, 0.0, 1.0) * ((cubeN - 1.0) / cubeN) + 0.5 / cubeN;
     return texture3D(cubeLut, x).rgb;
 }
-"""
+""" % tuple(float(x) for x in SEPIA)
 
 
 # ---------------------------------------------------------------- files
@@ -313,6 +331,9 @@ def write_cube(path, grade, exposure_gain=1.0, size=33):
 
 
 def write_cdl(path, grade, exposure_gain=1.0):
+    if grade.sepia > 0:
+        raise ValueError("Sepia cannot be written into a CDL (slope, offset, power, saturation).\n"
+                         "Save a .cube instead, or set Sepia to 0.")
     s, o, p, sat = grade.cdl(exposure_gain)
     if grade.cdl_in is not None:
         if not grade.sliders_identity():
@@ -442,6 +463,8 @@ class GradePanel(QtWidgets.QDialog):
             ("lift", "Lift", -0.1, 0.1, 0.001, 3, (lambda v: v * 10, lambda s: s / 10), "Raises or lowers the darks"),
             ("gamma", "Gamma", 0.2, 5, 0.01, 2, (g_to, g_from), "Brightens or darkens the mid-tones"),
             ("gain", "Gain", 0.25, 4, 0.01, 2, (c_to, c_from), "Brightness of the highlights (multiplier)"),
+            ("sepia", "Sepia", 0, 1, 0.01, 2, (lambda v: v * 2 - 1, lambda s: (s + 1) / 2),
+             "0 = off, 1 = brown-toned black and white (quick on / off: the arrow of the Grade button)"),
         ]
         for r, (key, text, lo, hi, step, dec, (ts, fs), tip) in enumerate(spec):
             self.rows[key] = _Row(self, grid, r, key, text, lo, hi, step, dec, ts, fs, tip)

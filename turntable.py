@@ -76,6 +76,7 @@ class Renderer:
         lo, hi = [1.0, 1.0], [0.0, 0.0]
         found = False
         for i in np.linspace(0, len(cams), 16, endpoint=False).astype(int):
+            self._pose(i, len(cams))
             self._camera(cams[i], cams[0])
             img = v.render_model_image(sw, sh, transparent=True, grid=False, axes=False)
             box = preview._qimage_alpha_box(img) if img is not None else None
@@ -94,6 +95,20 @@ class Renderer:
         s = max(bw / (W * m), bh / (H * m), 1e-3)                    # part of the frame the crop takes
         return (cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2)
 
+    def _pose(self, i, n):
+        """Animated models: the pose of turntable frame i of n (Animation choice)."""
+        ab = getattr(self.main, "anim_bar", None)
+        mo = self.o.get("motion")
+        if ab is None or ab.sk is None or mo not in ("once", "loop") or ab.anim() is None:
+            return
+        lo, hi = ab.play_bounds()
+        span = max(hi - lo, 1e-6)
+        if mo == "once":
+            ab.set_time(lo + span * (i / max(1, n - 1)))
+        else:
+            rate = float(ab.cb_speed.currentData() or 1.0) * ab.fps()[1]
+            ab.set_time(lo + (i / float(self.o["fps"]) * rate) % span)
+
     def _camera(self, cam, first=None):
         r = self.main.viewer.r3d
         r.yaw, r.pitch = cam
@@ -111,8 +126,15 @@ class Renderer:
         keep = (r.yaw, r.pitch, r.dist, np.array(r.target), r.radius, set(r.selected),
                 getattr(r, "pivot_marks", []), r.use_textures, r.map_name, r.tex_chan, r.light_view)
         written, procs = [], []
-        keep_look = preview.apply_look(r, v.model, o.get("look") or ("base" if o["textured"] else "view"),
-                                       o.get("shadow", False))
+        look = o.get("look") or ("base" if o["textured"] else "view")
+        hdri = o["bg"] == "hdri" and look == "pbr"
+        if o["bg"] == "hdri" and not hdri:
+            o = dict(o, bg="gradient")
+        keep_look = preview.apply_look(r, v.model, look, o.get("shadow", False))
+        ab = getattr(self.main, "anim_bar", None)
+        keep_pose = None
+        if ab is not None and ab.sk is not None and o.get("motion"):
+            keep_pose = ab.push_pose("rest" if o["motion"] == "rest" else "shown")
         try:
             r.selected, r.pivot_marks = set(), []
             r.fit()
@@ -120,13 +142,15 @@ class Renderer:
             # the light of the first frame, in world space (camera mode keeps it on the object)
             r.yaw, r.pitch = cams[0]
             r.light_world = tuple(_start_angle_view(r).T @ np.array(_light_default()))
-            x0, y0, x1, y1 = self._framing(cams)
+            x0, y0, x1, y1 = self._framing(cams)             # (without the HDRI: the model's own outline)
+            if hdri:
+                r.pbr.show_bg = True                          # then the frames with the HDRI behind
             cw, ch = x1 - x0, y1 - y0
             # render so big that the cropped part has at least the output size
             k = min(1.0 / max(cw, 1e-3), 4096.0 / max(W, H))
             k = max(k, 1.0)
             RW, RH = int(W * k), int(H * k)
-            solid = o["bg"] if o["bg"] != "none" else "solid"          # MP4 / GIF cannot be transparent
+            solid = o["bg"] if o["bg"] not in ("none", "hdri") else "solid"   # MP4 / GIF cannot be transparent
             mp4 = None
             if "mp4" in outs:
                 import video_export as vx
@@ -157,6 +181,7 @@ class Renderer:
             for i, cam in enumerate(cams):
                 if progress is not None and progress(i, n) is False:
                     raise InterruptedError
+                self._pose(i, n)
                 self._camera(cam, cams[0])
                 shot = v.render_model_image(RW, RH, transparent=True, grid=False, axes=False)
                 src = QtCore.QRectF(x0 * RW, y0 * RH, cw * RW, ch * RH)
@@ -166,13 +191,16 @@ class Renderer:
                 p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
                 p.drawImage(QtCore.QRectF(0, 0, W, H), shot, src)
                 p.end()
-                frame = preview.background(W, o["bg"], o["c1"], o["c2"], H) if o["bg"] != "none" else None
+                frame = (preview.background(W, o["bg"], o["c1"], o["c2"], H)
+                         if o["bg"] not in ("none", "hdri") else None)
                 if frame is not None:
                     p = QtGui.QPainter(frame)
                     p.drawImage(0, 0, fg)
                     p.end()
                 full = frame if frame is not None else fg                    # with alpha when transparent
-                if mp4 is not None or "gif" in outs:
+                if hdri:
+                    flat = fg                                 # the HDRI is already behind: no colour needed
+                elif mp4 is not None or "gif" in outs:
                     flat = preview.background(W, solid, o["c1"], o["c2"], H)
                     p = QtGui.QPainter(flat)
                     p.drawImage(0, 0, fg)
@@ -220,6 +248,8 @@ class Renderer:
             (r.yaw, r.pitch, r.dist, r.target, r.radius, r.selected, r.pivot_marks, r.use_textures, r.map_name,
              r.tex_chan, r.light_view) = keep
             preview.restore_look(r, keep_look)
+            if keep_pose is not None:
+                ab.pop_pose(keep_pose)
             r.light_world = None
             v.update()
         return written
@@ -390,7 +420,7 @@ class TurntableDialog(QtWidgets.QDialog):
         form.addRow("Size", self.cb_size)
 
         self.cb_bg = QtWidgets.QComboBox()
-        for n, k in preview.BACKGROUNDS:
+        for n, k in preview.BACKGROUNDS + [preview.HDRI_BG]:
             self.cb_bg.addItem(n, k)
         self.cb_bg.setCurrentIndex(max(0, self.cb_bg.findData(s.value("tt_bg", "gradient"))))
         self.bt_c1 = preview.ColourButton(s.value("tt_c1", "#3a3a3e"), "Background colour (top)")
@@ -416,6 +446,21 @@ class TurntableDialog(QtWidgets.QDialog):
         row.addStretch(1)
         form.addRow("", row)
         self.cb_look, self.ck_shadow = preview.look_controls(form, s, "tt")
+        self.cb_motion = QtWidgets.QComboBox()
+        for n, k in (("Pose shown now", "shown"), ("Rest pose (T-pose)", "rest"),
+                     ("Plays In – Out once during the turn", "once"),
+                     ("Plays at its own speed (In – Out over and over)", "loop")):
+            self.cb_motion.addItem(n, k)
+        self.cb_motion.setCurrentIndex(max(0, self.cb_motion.findData(s.value("tt_motion", "shown"))))
+        self.cb_motion.setToolTip("Animated models: what the character does while the camera goes round")
+        self.lb_motion = QtWidgets.QLabel("Animation")
+        form.addRow(self.lb_motion, self.cb_motion)
+        anim = getattr(main.viewer.model, "skeleton", None) is not None
+        self.cb_motion.setVisible(anim)
+        self.lb_motion.setVisible(anim)
+        self.cb_motion.currentIndexChanged.connect(lambda *_: self._changed())
+        self.cb_look.currentIndexChanged.connect(self._sync_hdri)
+        self._sync_hdri()
         self.ck_tex = QtWidgets.QCheckBox("Model's base colour textures")
         self.ck_tex.setChecked(s.value("tt_tex", "true") in (True, "true"))
         self.ck_tex.setVisible(False)
@@ -531,7 +576,17 @@ class TurntableDialog(QtWidgets.QDialog):
                     textured=self.ck_tex.isChecked(), mp4=self.ck_mp4.isChecked(), gif=self.ck_gif.isChecked(),
                     webp=self.ck_webp.isChecked(), png=self.ck_png.isChecked(), sheet=self.ck_sheet.isChecked(),
                     anim=self.cb_anim.currentData(), look=self.cb_look.currentData(),
-                    shadow=self.ck_shadow.isChecked())
+                    shadow=self.ck_shadow.isChecked(),
+                    motion=self.cb_motion.currentData() if not self.cb_motion.isHidden() else None)
+
+    def _sync_hdri(self, *_):
+        """The HDRI background only with the PBR look (as in Asset preview)."""
+        it = self.cb_bg.model().item(len(preview.BACKGROUNDS))
+        pbr_look = self.cb_look.currentData() == "pbr"
+        if it is not None:
+            it.setEnabled(pbr_look)
+        if not pbr_look and self.cb_bg.currentData() == "hdri":
+            self.cb_bg.setCurrentIndex(len(preview.BACKGROUNDS) - 1)
 
     def _changed(self, *_):
         s = self.main.settings
@@ -540,13 +595,15 @@ class TurntableDialog(QtWidgets.QDialog):
                   "png", "sheet", "anim", "look", "shadow"):
             s.setValue("tt_" + {"textured": "tex"}.get(k, k), o[k])
         s.setValue("tt_margin", self.sp_margin.value())
+        if o.get("motion"):
+            s.setValue("tt_motion", o["motion"])
         s.setValue("tt_rot", o["rotate"])
         s.setValue("tt_cw", o["clockwise"])
         s.setValue("tt_size", self.cb_size.currentIndex())
         s.setValue("tt_where", "pick" if self.rb_pick.isChecked() else "next")
         s.setValue("tt_over", self.ck_over.isChecked())
         s.setValue("tt_sub", self.ck_sub.isChecked())
-        self.bt_c1.setVisible(o["bg"] != "none")
+        self.bt_c1.setVisible(o["bg"] in ("solid", "gradient"))
         self.bt_c2.setVisible(o["bg"] == "gradient")
         self.sp_margin.setEnabled(o["fill"])
         self.cb_anim.setEnabled(o["gif"] or o["webp"])
@@ -564,17 +621,24 @@ class TurntableDialog(QtWidgets.QDialog):
         o = self.opts()
         r = v.r3d
         keep = (r.yaw, r.pitch, r.dist, np.array(r.target), r.radius, r.light_view)
+        ab = getattr(self.main, "anim_bar", None)
+        # the pose first, then the framing: the Rest pose can be metres from the animated one (mocap)
+        kp = ab.push_pose("rest" if o.get("motion") == "rest" else "shown") \
+            if ab is not None and ab.sk is not None and o.get("motion") else None
         try:
             r.fit()
             cams = frame_cameras(r, 360, o["start"], o["pitch"], o["clockwise"])
             r.yaw, r.pitch = cams[0]
             r.light_world = tuple(_start_angle_view(r).T @ np.array(_light_default()))
             rd = Renderer(self.main, o)
+            rd._pose(self.sl_prev.value(), 360)
             rd._camera(cams[self.sl_prev.value()], cams[0])
             img = preview.render(self.main, 280, bg=o["bg"], c1=o["c1"], c2=o["c2"], angle="current",
                                  margin=o["margin"], fill=o["fill"], textured=o["textured"], look=o["look"],
                                  shadow=o["shadow"])
         finally:
+            if kp is not None:
+                ab.pop_pose(kp)
             r.yaw, r.pitch, r.dist, r.target, r.radius, r.light_view = keep
             r.light_world = None
             v.update()
@@ -584,7 +648,7 @@ class TurntableDialog(QtWidgets.QDialog):
         shown = QtGui.QImage(280, 280, QtGui.QImage.Format_ARGB32_Premultiplied)
         shown.fill(QtGui.QColor(60, 60, 64))
         p = QtGui.QPainter(shown)
-        if o["bg"] == "none":
+        if o["bg"] in ("none", "hdri"):
             for y in range(0, 280, 14):
                 for x in range(0, 280, 14):
                     if (x // 14 + y // 14) % 2:

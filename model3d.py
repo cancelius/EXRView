@@ -37,6 +37,7 @@ ASSIMP_EXTS = {".obj", ".fbx", ".glb", ".gltf", ".stl", ".ply", ".dae", ".3ds"}
 USD_EXTS = {".usd", ".usda", ".usdc", ".usdz"}
 MODEL_EXTS = ASSIMP_EXTS | USD_EXTS
 MAX_TEXTURE = 4096
+LOAD_ANIMATION = True       # False: animated models open still (rest pose, no animation read)
 
 
 UNIT_CHOICES = [("mm", 0.001), ("cm", 0.01), ("m", 1.0), ("inch", 0.0254), ("ft", 0.3048)]
@@ -158,6 +159,8 @@ class Model:
         self.units_source = ""
         self.format = ""
         self.warnings = []
+        self.skeleton = None     # anim3d.Skeleton when the file has animation
+        self.anim_skipped = 0    # takes in the file that were not read (opened as Still)
         self.load_ms = 0.0
         self.bmin = np.zeros(3, np.float32)
         self.bmax = np.ones(3, np.float32)
@@ -187,12 +190,12 @@ class Model:
 
 
 # ---------------------------------------------------------------- helpers
-def feature_edges(pos, idx, angle_deg=25.0):
+def feature_edges(pos, idx, angle_deg=25.0, ids=False):
     """Line segments of the visible 'design' edges: open borders and creases sharper than
     angle_deg. Triangle diagonals on flat or smooth areas are left out."""
     tri = idx.reshape(-1, 3)
     if len(tri) == 0:
-        return np.zeros((0, 3), np.float32)
+        return np.zeros(0, np.int64) if ids else np.zeros((0, 3), np.float32)
     # weld vertices by position (files often split vertices at UV / normal seams)
     span = float(np.ptp(pos, axis=0).max()) or 1.0
     q = np.ascontiguousarray(np.round(pos / (span * 1e-6)).astype(np.int64))
@@ -226,6 +229,8 @@ def feature_edges(pos, idx, angle_deg=25.0):
     sel[two[crease]] = True
     pick = first[sel]
     seg = ev[pick]
+    if ids:                                   # the vertex ids of the segments (an animated mesh re-uses them)
+        return seg.reshape(-1)
     return np.ascontiguousarray(pos[seg.reshape(-1)], np.float32)
 
 
@@ -708,7 +713,8 @@ def _load_assimp(path, model):
         if any(m.maps for m in model.materials):
             model.warnings.append("Textures found by their names beside the model (see Model ▸ Textures…)")
 
-    for obj_name, M, mi in _node_meshes(sc):
+    anim_map = []                                # (model mesh, assimp mesh, node name, mirrored) for animation
+    for obj_name, M, mi, node_name in _node_meshes(sc):
         m = sc.meshes[mi]
         if m.num_indices != m.num_faces * 3 or m.num_vertices == 0:
             continue                             # points / lines
@@ -732,6 +738,7 @@ def _load_assimp(path, model):
             ncomp = m.num_uv_components[0] if m.num_uv_components else 2
             t = np.asarray(m.texcoords[0], np.float32).reshape(-1, max(1, ncomp))
             uv = t[:, :2] if t.shape[1] >= 2 else None
+        anim_map.append((len(model.meshes), mi, node_name, bool(np.linalg.det(M[:3, :3]) < 0)))
         me = Mesh(obj_name or m.name, pos, nrm, uv, idx, min(m.material_index, len(model.materials) - 1))
         me.node_pivot = M[:3, 3].astype(np.float64).copy()       # the object's pivot in the file
         me.node_rot = M[:3, :3].astype(np.float64).copy()        # and its axes (with any scale)
@@ -746,6 +753,17 @@ def _load_assimp(path, model):
                 except Exception:
                     pass
         model.meshes.append(me)
+    if not LOAD_ANIMATION:
+        model.anim_skipped = len(getattr(sc, "animations", None) or [])
+        return
+    try:
+        import anim3d
+        model.skeleton = anim3d.build(sc, anim_map)
+        if model.skeleton is not None:
+            anim3d.settle_rest(model)
+    except Exception as ex:                      # noqa: BLE001 – animation is a bonus; the model still shows
+        model.skeleton = None
+        model.warnings.append(f"The animation could not be read: {ex}")
 
 
 def _node_meshes(sc):
@@ -754,7 +772,7 @@ def _node_meshes(sc):
     out = []
     root = getattr(sc, "root_node", None)
     if root is None:
-        return [("", np.identity(4), i) for i in range(len(sc.meshes))]
+        return [("", np.identity(4), i, "") for i in range(len(sc.meshes))]
     generic = re.compile(r"^(nodes\[\d+\]|RootNode|Scene|root|)$", re.I)
 
     def walk(n, parent):
@@ -766,13 +784,13 @@ def _node_meshes(sc):
         for mi in n.mesh_indices:
             if 0 <= mi < len(sc.meshes):
                 nm = name if not generic.match(name) else (sc.meshes[mi].name or "")
-                out.append((nm, M, mi))
+                out.append((nm, M, mi, n.name or ""))
         for c in n.children:
             walk(c, M)
 
     walk(root, np.identity(4))
     if not out:                                  # no nodes point at meshes: show them all as they are
-        out = [("", np.identity(4), i) for i in range(len(sc.meshes))]
+        out = [("", np.identity(4), i, "") for i in range(len(sc.meshes))]
     return out
 
 
@@ -991,10 +1009,12 @@ def _load_usd(path, model):
             uv = None
 
         if uv is not None:
-            # per-corner vertices (UV seams); unused corners are harmless
-            pos_c, nrm_c = wp[fvi], vn[fvi]
-            idx = corners.astype(np.uint32)
-            mesh_pos, mesh_nrm, mesh_uv = pos_c, nrm_c, uv
+            # one vertex per (point, UV) pair: split only where the UVs are (seams), not at every corner
+            key = np.concatenate([fvi[:, None].astype(np.float64), uv.astype(np.float64)], 1)
+            _uk, first, inv = np.unique(key, axis=0, return_index=True, return_inverse=True)
+            inv = inv.reshape(-1)
+            mesh_pos, mesh_nrm, mesh_uv = wp[fvi[first]], vn[fvi[first]], uv[first]
+            idx = inv[corners].astype(np.uint32)
         else:
             mesh_pos, mesh_nrm, mesh_uv, idx = wp, vn, None, tri_pts
         mat_i = _usd_material(prim, model.materials, mat_cache, model)

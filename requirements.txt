@@ -3,3 +3,4 @@ OpenImageIO==3.2.3.0
 PySide6-Essentials==6.12.1
 PyOpenGL==4.0.0
 pillow>=11.0
+psutil>=5.9

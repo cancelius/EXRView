@@ -3,6 +3,7 @@ from a 3/4 view from above or the current view, the object filling the frame. On
 model in a folder; saved next to the model with the same name (Chair.fbx -> Chair.png)."""
 import math
 import os
+import re
 import threading
 
 import numpy as np
@@ -12,6 +13,7 @@ import model3d
 
 SIZES = [256, 512, 1024, 2048]
 BACKGROUNDS = [("Transparent", "none"), ("One colour", "solid"), ("Gradient", "gradient")]
+HDRI_BG = ("HDRI (with the PBR look)", "hdri")
 ANGLES = [("3/4 view from above – front right", "34"), ("3/4 view from above – front left", "34l"),
           ("Front, slightly from above", "front"), ("Current view", "current")]
 CAMERA = {"34": (35, 25), "34l": (-35, 25), "front": (0, 10)}       # yaw, pitch in degrees
@@ -51,20 +53,27 @@ LOOKS = [("PBR – all maps, lit by the HDRI", "pbr"), ("Base colour, studio lig
          ("As in the viewport", "view")]
 
 
-def apply_look(r, model, look, shadow):
+def apply_look(r, model, look, shadow, hdri=False):
     """Set the renderer for a picture: PBR (no HDRI behind – the picture has its own background, with or
     without the ground shadow), the base colour, or as in the viewport. Returns what restore_look needs."""
     import pbr
-    keep = (r.use_textures, r.map_name, r.tex_chan, r.pbr.show_bg, r.pbr.ground)
+    keep = (r.use_textures, r.map_name, r.tex_chan, r.pbr.show_bg, r.pbr.ground, getattr(r, "pbr_base_map", None))
+    r.pbr_base_map = None                             # pictures: the model's own maps, not the UV checker
     names = list(getattr(model, "map_names", []) or [])
     if look == "pbr":
         r.use_textures, r.map_name, r.tex_chan = True, pbr.PBR_KEY, -1
-        r.pbr.show_bg = False
+        r.pbr.show_bg = bool(hdri)                   # the HDRI behind only when the background asks for it
         if r.pbr.ground != bool(shadow):
             r.pbr.set_ground(bool(shadow))
-    elif look == "base" and names:
-        r.use_textures, r.tex_chan = True, -1
-        r.map_name = "Base colour" if "Base colour" in names else names[0]
+    elif look == "base":                             # never PBR, never the HDRI – even if the viewport has them
+        r.pbr.show_bg = False
+        if names:
+            r.use_textures, r.tex_chan = True, -1
+            r.map_name = "Base colour" if "Base colour" in names else names[0]
+        else:
+            r.use_textures = False
+            if r.map_name == pbr.PBR_KEY:
+                r.map_name = ""
     return keep
 
 
@@ -72,33 +81,67 @@ def restore_look(r, keep):
     r.use_textures, r.map_name, r.tex_chan, r.pbr.show_bg = keep[:4]
     if r.pbr.ground != keep[4]:
         r.pbr.set_ground(keep[4])
+    if len(keep) > 5:
+        r.pbr_base_map = keep[5]
 
 
 def render(main, size, bg="none", c1="#3a3a3e", c2="#202024", angle="34", margin=0.06, fill=True,
-           textured=True, look=None, shadow=False):
-    """The open model as a size × size QImage."""
+           textured=True, look=None, shadow=False, turn=0.0, tilt=0.0, pose=None):
+    """The open model as a size × size QImage. pose (animated models): 'shown', 'rest', 'in', 'out',
+    or a time in seconds (a marker)."""
     v = main.viewer
     r = v.r3d
     if v.model is None:
         return None
+    ab = getattr(main, "anim_bar", None)
+    if pose not in (None, "shown") and ab is not None and ab.sk is not None:
+        kp = ab.push_pose("time", pose) if isinstance(pose, (int, float)) else ab.push_pose(pose)
+        try:
+            return render(main, size, bg, c1, c2, angle, margin, fill, textured, look, shadow, turn, tilt, None)
+        finally:
+            ab.pop_pose(kp)
     keep = (r.yaw, r.pitch, r.dist, np.array(r.target), r.radius, set(r.selected),
             getattr(r, "pivot_marks", []))
-    keep_look = apply_look(r, v.model, look or ("base" if textured else "view"), shadow)
+    look = look or ("base" if textured else "view")
+    hdri = bg == "hdri" and look == "pbr"
+    if bg == "hdri" and not hdri:
+        bg = "none"                              # the HDRI needs the PBR look
+    keep_look = apply_look(r, v.model, look, shadow)
     try:
         r.selected = set()                       # no selection highlight in the picture
         r.pivot_marks = []
         if angle in CAMERA:
             r.fit()
             yaw, pitch = CAMERA[angle]
-            r.yaw, r.pitch = math.radians(yaw), math.radians(pitch)
+            r.yaw = math.radians(yaw + turn)              # Turn / Tilt: e.g. a character facing another way
+            r.pitch = math.radians(max(-80.0, min(80.0, pitch + tilt)))
         ss = min(4096, size * 2)                 # rendered larger, then scaled down: smooth edges
         shot = v.render_model_image(ss, ss, transparent=True, grid=False, axes=False)
+        scene = None
+        if hdri:                                 # the same view again with the HDRI behind
+            r.pbr.show_bg = True
+            scene = v.render_model_image(ss, ss, transparent=True, grid=False, axes=False)
     finally:
         r.yaw, r.pitch, r.dist, r.target, r.radius, r.selected, r.pivot_marks = keep
         restore_look(r, keep_look)
         v.update()
     if shot is None:
         return None
+    if scene is not None:                        # HDRI: a square crop of the full picture around the model
+        box = _qimage_alpha_box(shot) if fill else None
+        W = scene.width()
+        if box is None:
+            x0 = y0 = 0
+            side = W
+        else:
+            bx0, by0, bx1, by1 = box
+            side = int(min(W, max(bx1 - bx0, by1 - by0) / max(0.05, 1.0 - 2.0 * margin)))
+            cx, cy = (bx0 + bx1) / 2, (by0 + by1) / 2
+            x0 = int(min(max(0, cx - side / 2), W - side))
+            y0 = int(min(max(0, cy - side / 2), scene.height() - side))
+        crop = scene.copy(x0, y0, side, side)
+        return crop.scaled(size, size, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation).convertToFormat(
+            QtGui.QImage.Format_ARGB32_Premultiplied)
     out = background(size, bg, c1, c2)
     box = _qimage_alpha_box(shot) if fill else (0, 0, shot.width(), shot.height())
     if box is None:
@@ -208,8 +251,10 @@ class PreviewDialog(QtWidgets.QDialog):
         form.addRow("Size", self.cb_size)
 
         self.cb_bg = QtWidgets.QComboBox()
-        for n, k in BACKGROUNDS:
+        for n, k in BACKGROUNDS + [HDRI_BG]:
             self.cb_bg.addItem(n, k)
+        self.cb_bg.setItemData(len(BACKGROUNDS), "The PBR light (HDRI) behind the model – with the PBR look",
+                               QtCore.Qt.ToolTipRole)
         self.cb_bg.setCurrentIndex(max(0, self.cb_bg.findData(s.value("pv_bg", "none"))))
         self.bt_c1 = ColourButton(s.value("pv_c1", "#3a3a3e"), "Background colour (top)")
         self.bt_c2 = ColourButton(s.value("pv_c2", "#1e1e22"), "Gradient bottom colour")
@@ -224,6 +269,33 @@ class PreviewDialog(QtWidgets.QDialog):
             self.cb_angle.addItem(n, k)
         self.cb_angle.setCurrentIndex(max(0, self.cb_angle.findData(s.value("pv_angle", "34"))))
         form.addRow("Angle", self.cb_angle)
+        self.sp_turn = QtWidgets.QSpinBox()
+        self.sp_turn.setRange(-180, 180)
+        self.sp_turn.setSingleStep(15)
+        self.sp_turn.setWrapping(True)
+        self.sp_turn.setSuffix("°")
+        self.sp_turn.setValue(int(s.value("pv_turn", 0)))
+        self.sp_turn.setToolTip("Turn the camera around the model (e.g. to see a character from the front).\n"
+                                "Or drag in the preview picture: left / right turns, up / down tilts")
+        self.sp_tilt = QtWidgets.QSpinBox()
+        self.sp_tilt.setRange(-60, 60)
+        self.sp_tilt.setSingleStep(5)
+        self.sp_tilt.setSuffix("°")
+        self.sp_tilt.setValue(int(s.value("pv_tilt", 0)))
+        self.sp_tilt.setToolTip("Look more from above (+) or from below (−)")
+        bt0 = QtWidgets.QToolButton()
+        bt0.setText("0")
+        bt0.setToolTip("Turn and tilt back to 0")
+        bt0.clicked.connect(lambda: (self.sp_turn.setValue(0), self.sp_tilt.setValue(0)))
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("Turn"))
+        row.addWidget(self.sp_turn)
+        row.addWidget(QtWidgets.QLabel("  Tilt"))
+        row.addWidget(self.sp_tilt)
+        row.addWidget(bt0)
+        row.addStretch(1)
+        form.addRow("", row)
+        self._turn_widgets = (self.sp_turn, self.sp_tilt, bt0)
 
         self.ck_fill = QtWidgets.QCheckBox("Object fills the frame")
         self.ck_fill.setToolTip("Crop to the object and centre it, leaving the margin around it.\n"
@@ -241,6 +313,17 @@ class PreviewDialog(QtWidgets.QDialog):
         form.addRow("", row)
 
         self.cb_look, self.ck_shadow = look_controls(form, s, "pv")
+        self.cb_pose = QtWidgets.QComboBox()
+        for n, k in (("As shown now", "shown"), ("Rest pose (T-pose)", "rest"), ("In", "in"), ("Out", "out"),
+                     ("Each marker – one picture each (Name_marker.png)", "markers")):
+            self.cb_pose.addItem(n, k)
+        self.cb_pose.setCurrentIndex(max(0, self.cb_pose.findData(s.value("pv_pose", "shown"))))
+        self.cb_pose.setToolTip("Animated models: the pose in the picture")
+        self.lb_pose = QtWidgets.QLabel("Pose")
+        form.addRow(self.lb_pose, self.cb_pose)
+        animated = getattr(main.viewer.model, "skeleton", None) is not None
+        self.cb_pose.setVisible(animated)
+        self.lb_pose.setVisible(animated)
         self.ck_tex = QtWidgets.QCheckBox("Model's base colour textures")
         self.ck_tex.setVisible(False)
         self.ck_tex.setToolTip("On: the model's own colour textures, whatever map is shown in the viewport.\n"
@@ -294,6 +377,10 @@ class PreviewDialog(QtWidgets.QDialog):
         self.lb_prev = QtWidgets.QLabel()
         self.lb_prev.setFixedSize(300, 300)
         self.lb_prev.setAlignment(QtCore.Qt.AlignCenter)
+        self.lb_prev.setToolTip("Drag: left / right turns the camera, up / down tilts it")
+        self.lb_prev.setCursor(QtCore.Qt.OpenHandCursor)
+        self.lb_prev.installEventFilter(self)
+        self._drag = None
         lay.addWidget(self.lb_prev, 0, QtCore.Qt.AlignTop)
 
         for w in (self.cb_size, self.cb_bg, self.cb_angle):
@@ -303,6 +390,13 @@ class PreviewDialog(QtWidgets.QDialog):
         self.cb_look.currentIndexChanged.connect(self._changed)
         self.ck_shadow.toggled.connect(self._changed)
         self.sp_margin.valueChanged.connect(self._changed)
+        self.sp_turn.valueChanged.connect(self._changed)
+        self.cb_pose.currentIndexChanged.connect(self._changed)
+        self.sp_tilt.valueChanged.connect(self._changed)
+        self.cb_angle.currentIndexChanged.connect(self._sync_turn)
+        self._sync_turn()
+        self.cb_look.currentIndexChanged.connect(self._sync_hdri)
+        self._sync_hdri()
         self.bt_c1.changed.connect(self._changed)
         self.bt_c2.changed.connect(self._changed)
         self._timer = QtCore.QTimer(self, singleShot=True, interval=150)
@@ -314,7 +408,54 @@ class PreviewDialog(QtWidgets.QDialog):
         return dict(bg=self.cb_bg.currentData(), c1=self.bt_c1.colour, c2=self.bt_c2.colour,
                     angle=self.cb_angle.currentData(), margin=self.sp_margin.value() / 100.0,
                     fill=self.ck_fill.isChecked(), textured=self.ck_tex.isChecked(),
-                    look=self.cb_look.currentData(), shadow=self.ck_shadow.isChecked())
+                    look=self.cb_look.currentData(), shadow=self.ck_shadow.isChecked(),
+                    turn=float(self.sp_turn.value()), tilt=float(self.sp_tilt.value()), pose=self._pose_one())
+
+    def _pose_one(self):
+        """The pose for the preview picture (with Each marker: the first marker)."""
+        if not self.cb_pose.isVisible() and getattr(self.main.viewer.model, "skeleton", None) is None:
+            return None
+        k = self.cb_pose.currentData()
+        if k == "markers":
+            mt = self.main.anim_bar.marker_times()
+            return mt[0][0] if mt else "shown"
+        return k
+
+    def _sync_hdri(self, *_):
+        """The HDRI background only with the PBR look."""
+        it = self.cb_bg.model().item(len(BACKGROUNDS))
+        pbr_look = self.cb_look.currentData() == "pbr"
+        if it is not None:
+            it.setEnabled(pbr_look)
+        if not pbr_look and self.cb_bg.currentData() == "hdri":
+            self.cb_bg.setCurrentIndex(0)
+
+    def _sync_turn(self, *_):
+        on = self.cb_angle.currentData() != "current"     # Current view: the viewport's own angle
+        for w in self._turn_widgets:
+            w.setEnabled(on)
+
+    def eventFilter(self, obj, ev):
+        """Drag in the preview picture: turn (left / right) and tilt (up / down)."""
+        if obj is self.lb_prev and self.cb_angle.currentData() != "current":
+            et = ev.type()
+            if et == QtCore.QEvent.MouseButtonPress and ev.button() == QtCore.Qt.LeftButton:
+                self._drag = (ev.position(), self.sp_turn.value(), self.sp_tilt.value())
+                self.lb_prev.setCursor(QtCore.Qt.ClosedHandCursor)
+                return True
+            if et == QtCore.QEvent.MouseMove and self._drag is not None:
+                p0, t0, k0 = self._drag
+                d = ev.position() - p0
+                turn = int(round(t0 - d.x() * 0.6))
+                turn = (turn + 180) % 360 - 180
+                self.sp_turn.setValue(turn)
+                self.sp_tilt.setValue(int(round(max(-60, min(60, k0 + d.y() * 0.4)))))
+                return True
+            if et == QtCore.QEvent.MouseButtonRelease and self._drag is not None:
+                self._drag = None
+                self.lb_prev.setCursor(QtCore.Qt.OpenHandCursor)
+                return True
+        return super().eventFilter(obj, ev)
 
     def _remember(self):
         s = self.main.settings
@@ -325,6 +466,9 @@ class PreviewDialog(QtWidgets.QDialog):
         s.setValue("pv_angle", self.cb_angle.currentData())
         s.setValue("pv_fill", self.ck_fill.isChecked())
         s.setValue("pv_margin", self.sp_margin.value())
+        s.setValue("pv_turn", self.sp_turn.value())
+        s.setValue("pv_pose", self.cb_pose.currentData())
+        s.setValue("pv_tilt", self.sp_tilt.value())
         s.setValue("pv_where", "pick" if self.rb_pick.isChecked() else "next")
         s.setValue("pv_over", self.ck_over.isChecked())
         s.setValue("pv_sub", self.ck_sub.isChecked())
@@ -334,7 +478,7 @@ class PreviewDialog(QtWidgets.QDialog):
 
     def _changed(self, *_):
         bg = self.cb_bg.currentData()
-        self.bt_c1.setVisible(bg != "none")
+        self.bt_c1.setVisible(bg in ("solid", "gradient"))
         self.bt_c2.setVisible(bg == "gradient")
         self.sp_margin.setEnabled(self.ck_fill.isChecked())
         self._remember()
@@ -381,13 +525,29 @@ class PreviewDialog(QtWidgets.QDialog):
                 if b != QtWidgets.QMessageBox.Yes:
                     return
         path = safe_target(m, path)
+        jobs = [(path, self._pose_one())]
+        if getattr(m, "skeleton", None) is not None and self.cb_pose.currentData() == "markers":
+            mt = self.main.anim_bar.marker_times()
+            if not mt:
+                self.lb_status.setText("This take has no markers – Ctrl+M on the animation timeline adds one")
+                return
+            base = os.path.splitext(path)[0]
+            jobs = []
+            for sec, frame, name in mt:
+                tag = re.sub(r"[^\w\- ]+", "", name).strip().replace(" ", "_") if name else ""
+                jobs.append((safe_target(m, f"{base}_{tag or f'f{frame:04d}'}.png"), sec))
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        done = []
         try:
-            img = render(self.main, self.cb_size.currentData(), **self.opts())
-            ok = img is not None and img.save(path, "PNG")
+            for pth, pose in jobs:
+                o = dict(self.opts(), pose=pose)
+                img = render(self.main, self.cb_size.currentData(), **o)
+                if img is not None and img.save(pth, "PNG"):
+                    done.append(pth)
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
-        self.lb_status.setText(f"Saved {path}" if ok else f"Could not save {path}")
+        self.lb_status.setText((f"Saved {done[0]}" if len(done) == 1 else f"Saved {len(done)} pictures: "
+                                + ", ".join(os.path.basename(x) for x in done)) if done else f"Could not save {path}")
 
     def run_batch(self):
         self._remember()
@@ -419,7 +579,7 @@ class PreviewDialog(QtWidgets.QDialog):
         prog.setWindowModality(QtCore.Qt.WindowModal)
         prog.setMinimumDuration(0)
         made, failed = 0, []
-        size, opts = self.cb_size.currentData(), self.opts()
+        size, opts = self.cb_size.currentData(), dict(self.opts(), pose=None)   # other models: as opened
         for k, f in enumerate(todo):
             if prog.wasCanceled():
                 break

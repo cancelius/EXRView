@@ -61,8 +61,14 @@ class Check:
         return f"{self.count:,}{self.unit}".replace(",", " ")
 
 
-def analyze(model, progress=None, whole=True):
-    """A list of Check objects plus a dict of stats and UV images per material."""
+def _set_of(m, s):
+    """UV set s of a mesh (a mesh with fewer sets uses its last one, as the 3D view does), or None."""
+    lst = [u for u in (getattr(m, "uv_list", None) or ([m.uvs] if m.uvs is not None else [])) if u is not None]
+    return lst[min(max(0, int(s)), len(lst) - 1)] if lst else None
+
+
+def analyze(model, progress=None, whole=True, uv_set=0):
+    """A list of Check objects plus a dict of stats and UV images per material (UV checks on uv_set)."""
     meshes = model.meshes
     allpos = np.concatenate([m.positions for m in meshes]) if meshes else np.zeros((0, 3), np.float32)
     lo, hi = allpos.min(0), allpos.max(0)
@@ -150,10 +156,11 @@ def analyze(model, progress=None, whole=True):
                         small_parts_n += 1
                         small_parts_t.append(pts)
         # UVs
-        if m.uvs is None:
+        uvs_k = _set_of(m, uv_set)
+        if uvs_k is None:
             uv_missing.append(m.name or f"mesh {k}")
         else:
-            r = _uv_mesh(m.uvs, pos, trig, Tg, w, rep, nv)
+            r = _uv_mesh(uvs_k, pos, trig, Tg, w, rep, nv)
             if r["zero"] is not None:
                 uv_zero_t.append(r["zero"])
             if r["flip"] is not None:
@@ -383,6 +390,12 @@ def td_heat_items(d, dens, ref):
     return items
 
 
+def uv_set_label(model, k):
+    """'UV 2' – with what it is when EXR View made or swapped it, e.g. 'UV 1 (new · baked)'."""
+    lab = (getattr(model, "uv_labels", None) or {}).get(k)
+    return f"UV {k + 1}" + (f"  ({lab})" if lab else "")
+
+
 def uv_set_count(model):
     return max((len(getattr(m, "uv_list", [])) for m in model.meshes), default=0)
 
@@ -449,6 +462,10 @@ def udim_of(u, v):
     return 1001 + u + 10 * v if 0 <= u < 10 and v >= 0 else None
 
 
+ALL_MATS = object()                    # key of the picture with every material's UVs
+ALL_MATS_NAME = "All materials"
+
+
 def _uv_overlaps(by_mat, model, overlay=False):
     """(% of used UV area covered twice or more, triangles to highlight, {material: RGB image}, stats)."""
     import cv2
@@ -456,7 +473,11 @@ def _uv_overlaps(by_mat, model, overlay=False):
     total_px = over_px = 0
     hl, imgs, per_mat = [], {}, {}
     rng = np.random.default_rng(7)
-    for mi, parts in by_mat.items():
+    items = list(by_mat.items())
+    if len(items) > 1:                 # several materials: also all of them in one picture
+        items.append((ALL_MATS, [p for _mi, ps in items for p in ps]))
+    for mi, parts in items:
+        is_all = mi is ALL_MATS
         U = np.concatenate([p[0] for p in parts])
         P = np.concatenate([p[1] for p in parts])
         isl, off = [], 0
@@ -487,15 +508,24 @@ def _uv_overlaps(by_mat, model, overlay=False):
         px = Ut / span * (R - 1)
         px[:, :, 1] = (R - 1) - px[:, :, 1]
         # shrink each triangle a little towards its centre so neighbours sharing an edge do not count
-        c = px.mean(axis=1, keepdims=True)
-        d = px - c
-        ln = np.linalg.norm(d, axis=2, keepdims=True)
-        shrink = np.minimum(0.75, ln * 0.5)
-        pxs = c + d * np.where(ln > 1e-9, (ln - shrink) / np.maximum(ln, 1e-9), 0.0)
+        # each edge moved 0.75 px inwards (the triangle shrunk about its incentre); triangles thinner than
+        # that cannot be told apart on the raster and are left out of the overlap count
+        la = np.linalg.norm(px[:, 1] - px[:, 2], axis=1)
+        lb = np.linalg.norm(px[:, 2] - px[:, 0], axis=1)
+        lc = np.linalg.norm(px[:, 0] - px[:, 1], axis=1)
+        per = la + lb + lc
+        e1p, e2p = px[:, 1] - px[:, 0], px[:, 2] - px[:, 0]
+        area_px = 0.5 * np.abs(e1p[:, 0] * e2p[:, 1] - e1p[:, 1] * e2p[:, 0])
+        inr = 2.0 * area_px / np.maximum(per, 1e-12)
+        inc = (px[:, 0] * la[:, None] + px[:, 1] * lb[:, None] + px[:, 2] * lc[:, None]) / np.maximum(per, 1e-12)[:, None]
+        fac = np.clip((inr - 0.75) / np.maximum(inr, 1e-12), 0.0, 1.0)
+        countable = inr > 0.75
+        pxs = inc[:, None, :] + (px - inc[:, None, :]) * fac[:, None, None]
         tris = np.round(pxs * 16).astype(np.int32)          # 4 bits of sub-pixel precision
         full = np.round(px * 16).astype(np.int32)
         count = np.zeros((R, R), np.uint16)
         one = np.zeros((R, R), np.uint8)
+        cover = np.zeros((R, R), np.uint8)
         img = np.full((R, R, 3), 28, np.uint8)
         uniq = np.unique(I)
         pal = {int(k): tuple(int(x) for x in (rng.integers(70, 150, 3))) for k in uniq}
@@ -512,11 +542,13 @@ def _uv_overlaps(by_mat, model, overlay=False):
         by1 = np.clip((tris[:, :, 1].max(1) >> 4) + 2, 0, R)
         for k in range(len(tris)):
             x0, x1, y0, y1 = bx0[k], bx1[k], by0[k], by1[k]
-            cv2.fillConvexPoly(one, tris[k], 1, lineType=cv2.LINE_8, shift=4)
-            count[y0:y1, x0:x1] += one[y0:y1, x0:x1]       # only the triangle's box: fast on dense meshes
-            one[y0:y1, x0:x1] = 0
+            if countable[k]:
+                cv2.fillConvexPoly(one, tris[k], 1, lineType=cv2.LINE_8, shift=4)
+                count[y0:y1, x0:x1] += one[y0:y1, x0:x1]   # only the triangle's box: fast on dense meshes
+                one[y0:y1, x0:x1] = 0
             cv2.fillConvexPoly(img, full[k], pal[int(I[k])], lineType=cv2.LINE_8, shift=4)
-        used = count > 0
+            cv2.fillConvexPoly(cover, full[k], 1, lineType=cv2.LINE_8, shift=4)
+        used = (count > 0) | (cover > 0)                  # space used: the whole triangles
         over = count > 1
         if overlay:                    # sets overlaid: covering each other is not an overlap
             over = np.zeros_like(used)
@@ -544,11 +576,12 @@ def _uv_overlaps(by_mat, model, overlay=False):
                     best = (cov, x0, y0, x1, y1, (lo[0] + tu, lo[1] + tv))
         space, sx0, sy0, sx1, sy1, tile = best
         space = max(0.0, space)
-        total_px += nu
-        over_px += no
+        if not is_all:
+            total_px += nu
+            over_px += no
         wire = np.zeros((R, R), np.uint8)
         cv2.polylines(wire, [x for x in full], True, 255, 1, lineType=cv2.LINE_AA, shift=4)
-        if no:
+        if no and not is_all:
             ctr = px.mean(axis=1)
             samples = [ctr] + [ctr + (px[:, j] - ctr) * 0.6 for j in range(3)]
             hit = np.zeros(len(px), bool)
@@ -558,7 +591,8 @@ def _uv_overlaps(by_mat, model, overlay=False):
                 hit |= over[yi, xi]
             if hit.any():
                 hl.append(P[hit].reshape(-1, 3))
-        name = model.materials[mi].name if mi < len(model.materials) else f"material {mi}"
+        name = ALL_MATS_NAME if is_all else \
+            (model.materials[mi].name if mi < len(model.materials) else f"material {mi}")
         e1, e2 = P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]
         a3 = 0.5 * np.linalg.norm(np.cross(e1, e2), axis=1)                    # face area in model units²
         f1, f2 = U[:, 1] - U[:, 0], U[:, 2] - U[:, 0]
@@ -574,8 +608,11 @@ def _uv_overlaps(by_mat, model, overlay=False):
                          "range": f"{lo[0]:g}–{lo[0] + span:g} × {lo[1]:g}–{lo[1] + span:g}" if not wrapped
                          else "folded into 0–1"}
     pct = 100.0 * over_px / total_px if total_px else 0.0
-    space = max((v["space"] for v in per_mat.values()), default=0.0) if len(per_mat) == 1 else \
-        (sum(v["space"] for v in per_mat.values()) / len(per_mat) if per_mat else 0.0)
+    if ALL_MATS_NAME in imgs:          # the picture of all materials first in the list
+        imgs = {ALL_MATS_NAME: imgs[ALL_MATS_NAME], **{k: v for k, v in imgs.items() if k != ALL_MATS_NAME}}
+    pm = {k: v for k, v in per_mat.items() if k != ALL_MATS_NAME}
+    space = max((v["space"] for v in pm.values()), default=0.0) if len(pm) == 1 else \
+        (sum(v["space"] for v in pm.values()) / len(pm) if pm else 0.0)
     hlarr = np.concatenate(hl).astype(np.float32) if hl else np.zeros((0, 3), np.float32)
     return pct, hlarr, imgs, {"space": space, "per_mat": per_mat}
 
@@ -886,7 +923,7 @@ def _qt():
 _CACHE = {}
 
 
-CACHE_VERSION = 6                 # raise when the check changes, so old saved results are not used
+CACHE_VERSION = 7                 # raise when the check changes, so old saved results are not used
 CACHE_LIMIT = 1024 ** 3           # saved results kept on disk (oldest removed first)
 
 
@@ -1011,6 +1048,29 @@ def _sub_model(model, sel):
                                  units=getattr(model, "units", ""), format=getattr(model, "format", ""))
 
 
+UV_CHECKS = ("uvmissing", "uvoverlap", "uvflipped", "uvout", "uvzero", "uvseams")
+
+
+def report_on_set(model, sel, uv_set):
+    """The check (of the selection, or the whole model) with the UV checks done on UV set uv_set."""
+    base = report_for_selection(model, sel) if sel else report_for(model)
+    if not uv_set:
+        return base
+    key = (tuple(sorted(sel)) if sel else None, int(uv_set))
+    c = _CACHE.setdefault("uvset", {})
+    if key not in c:
+        sub = _sub_model(model, sel) if sel else model
+        checks2, stats2, imgs2 = analyze(sub, whole=not sel, uv_set=uv_set)
+        by_key = {x.key: x for x in checks2 if x.key in UV_CHECKS}
+        for x in by_key.values():
+            x.title = f"{x.title}  (UV {int(uv_set) + 1})"
+        checks = [by_key.get(x.key, x) for x in base[0]]
+        stats = dict(base[1])
+        stats["uv"] = stats2["uv"]
+        c[key] = (checks, stats, imgs2)
+    return c[key]
+
+
 def report_for_selection(model, sel):
     """The check of the selected object only (kept while the model is open)."""
     report_for(model)
@@ -1122,7 +1182,8 @@ def make_widgets(main):
             self.tree.header().setStretchLastSection(False)
             self.tree.header().setSectionResizeMode(0, QtWidgets.QHeaderView.Stretch)
             self.tree.header().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
-            self.tree.itemChanged.connect(lambda *_: self.apply_hl())
+            self.tree.itemChanged.connect(lambda *_: (self._remember(), self.apply_hl()))
+            self._choice, self._choice_model = {}, None    # the boxes ticked / unticked by hand (this model)
             self.tree.currentItemChanged.connect(self._show_desc)
             lay.addWidget(self.tree, 1)
             self.lbl_since = QtWidgets.QLabel()
@@ -1195,8 +1256,15 @@ def make_widgets(main):
             hd = m.addAction("On the selected object(s)" if sel else "On the whole model")
             hd.setEnabled(False)
             todo = []
+            animated = getattr(main.viewer.model, "skeleton", None) is not None
             for key, label in meshfix.FIXES:
                 n = cnt.get(key)
+                if animated and key in ("smallparts", "unused"):
+                    a = m.addAction(f"{label}  – off for animated models")
+                    a.setEnabled(False)
+                    a.setToolTip("It removes vertices – the skin weights are kept per vertex,\n"
+                                 "so the animation would tear the mesh")
+                    continue
                 if key == "unused":
                     n = cnt.get("loosev")
                     ok = isinstance(n, int) and n > 0
@@ -1219,7 +1287,7 @@ def make_widgets(main):
             m.addSeparator()
             a = m.addAction("Fix all of these")
             a.setEnabled(bool(todo))
-            a.triggered.connect(lambda *_: main.fix_model(list(dict.fromkeys(todo + ["unused"]))))
+            a.triggered.connect(lambda *_: main.fix_model(list(dict.fromkeys(todo + ([] if animated else ["unused"])))))
             m.addSeparator()
             n_open = cnt.get("open")
             info = m.addAction("Open edges, non-manifold edges and UV problems need a 3D program")
@@ -1229,6 +1297,8 @@ def make_widgets(main):
             model = main.viewer.model
             if model is None:
                 return
+            if getattr(model, "skeleton", None) is not None:
+                main.anim_bar.go_rest("Check model")     # checked as rigged, not in a pose of the animation
             if self.tabs.currentIndex() == 1:
                 self.budget.refresh()            # the Budget tab follows the model too
             QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
@@ -1236,10 +1306,8 @@ def make_widgets(main):
                 sel = getattr(main, "sel_meshes", set())
                 if fresh:
                     report_for(model, fresh=True)
-                if sel:
-                    self.checks, self.stats, _imgs = report_for_selection(model, sel)
-                else:
-                    self.checks, self.stats, _imgs = report_for(model)
+                uvs = int(getattr(main.viewer.r3d, "uv_set", 0) or 0) if main.viewer.r3d else 0
+                self.checks, self.stats, _imgs = report_on_set(model, sel, uvs)
                 sync_selection_row(self.sel_row)
             except Exception as e:
                 QtWidgets.QApplication.restoreOverrideCursor()
@@ -1256,6 +1324,8 @@ def make_widgets(main):
                 + (f"<span style='color:#e6aa3c'>{n_warn} thing(s) to look at</span>" if n_warn
                    else "<span style='color:#7bd88f'>No problems found</span>")
                 + self._saved_note())
+            if self._choice_model is not model:            # another model: the default boxes again
+                self._choice, self._choice_model = {}, model
             self.tree.blockSignals(True)
             self.tree.clear()
             colour = {OK: QtGui.QColor("#7bd88f"), WARN: QtGui.QColor("#e6aa3c"), INFO: QtGui.QColor("#9aa4b2")}
@@ -1270,9 +1340,11 @@ def make_widgets(main):
                 it.setFlags(it.flags() & ~QtCore.Qt.ItemIsUserCheckable)    # only lines that can be shown get a box
                 if c.has_highlight():
                     it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
-                    it.setCheckState(0, QtCore.Qt.Checked if c.level == WARN and c.key in
-                                     ("open", "nonmanifold", "flipped", "degenerate", "duplicate", "smallparts",
-                                      "ngons", "loosev", "uvzero") else QtCore.Qt.Unchecked)
+                    on = self._choice.get(c.key)          # a box set by hand stays so (UV / fix / new check)
+                    if on is None:
+                        on = c.level == WARN and c.key in ("open", "nonmanifold", "flipped", "degenerate",
+                                                           "duplicate", "smallparts", "ngons", "loosev", "uvzero")
+                    it.setCheckState(0, QtCore.Qt.Checked if on else QtCore.Qt.Unchecked)
                     self._set_icon(it)
                 self.tree.addTopLevelItem(it)
             self.tree.blockSignals(False)
@@ -1329,6 +1401,12 @@ def make_widgets(main):
             note = "<br><span style='color:#999'>(problem counts: select nothing to compare)</span>" if sel else ""
             self.lbl_since.setText(f"<b style='color:#9ad0ff'>{head}</b><br>{body}{note}")
             self.since_lines = lines
+
+        def _remember(self):
+            for it in self._hl_items():
+                k = it.data(0, QtCore.Qt.UserRole)
+                if k:
+                    self._choice[k] = it.checkState(0) == QtCore.Qt.Checked
 
         def _hl_items(self):
             return [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())
@@ -1399,6 +1477,7 @@ def make_widgets(main):
             for it in self._hl_items():
                 it.setCheckState(0, QtCore.Qt.Checked if on else QtCore.Qt.Unchecked)
             self.tree.blockSignals(False)
+            self._remember()
             self.apply_hl()
 
         def colour(self, key):
@@ -1563,7 +1642,8 @@ def make_widgets(main):
             self._ghost = {}
             row = QtWidgets.QHBoxLayout()
             self.cb_mat = QtWidgets.QComboBox()
-            self.cb_mat.setToolTip("Material whose UVs are shown")
+            self.cb_mat.setToolTip("Material whose UVs are shown – or All materials: every UV of the model in one\n"
+                                   "picture (overlaps there include islands of different materials)")
             self.cb_mat.currentIndexChanged.connect(lambda *_: (self._fill_bg(), self._fill_tiles(), self.compose(False)))
             row.addWidget(self.cb_mat, 1)
             self.cb_set = QtWidgets.QComboBox()
@@ -1868,8 +1948,9 @@ def make_widgets(main):
             u = lo[0] + rx / (R - 1) * span
             v = lo[1] + ((R - 1) - ry) / (R - 1) * span
             name = self.cb_mat.currentText()
-            mats = [i for i, m in enumerate(model.materials) if m.name == name] or \
-                [i for i in range(len(model.materials)) if f"material {i}" == name]
+            mats = list(range(len(model.materials))) if name == ALL_MATS_NAME else \
+                ([i for i, m in enumerate(model.materials) if m.name == name] or
+                 [i for i in range(len(model.materials)) if f"material {i}" == name])
             hits = self._mesh_at(model, set(mats), u, v, d.get("wrapped", False))
             if not hits:
                 if not ctrl:
@@ -2037,7 +2118,7 @@ def make_widgets(main):
             self.cb_set.blockSignals(True)
             self.cb_set.clear()
             for k in range(n):
-                self.cb_set.addItem(f"UV {k + 1}", k)
+                self.cb_set.addItem(uv_set_label(model, k), k)
             if n > 1:
                 self.cb_set.addItem("All UV sets (overlaid)", -1)
             self.cb_set.setCurrentIndex(max(0, self.cb_set.findData(self.uv_set)))

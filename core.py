@@ -728,6 +728,7 @@ class FrameCache:
         self.threads = []
         self.loaded_count = 0
         self.load_ms_avg = 0.0
+        self.bytes_read = 0        # file bytes read from the disk so far (the Performance panel's MB/s)
         self._start_workers()
 
     # ---------- public API (called from UI thread) ----------
@@ -796,6 +797,14 @@ class FrameCache:
     def cached_indices(self):
         with self.cond:
             return set(self.cache.keys()), set(self.in_progress)
+
+    def purge(self):
+        """Empty the RAM cache (Purge memory); the frames are read again from the playhead on."""
+        with self.cond:
+            freed = self.used
+            self._clear_locked()
+            self.cond.notify_all()
+        return freed
 
     def stats(self):
         with self.cond:
@@ -936,6 +945,10 @@ class FrameCache:
                 proxy = self.proxy
                 layer = self.layer
             fd = load_index(seq, job, proxy, layer)
+            try:
+                nb = os.path.getsize(seq.paths[job]) if getattr(seq, "video", None) is None else 0
+            except (OSError, IndexError, TypeError):
+                nb = 0
             notify = False
             with self.cond:
                 if epoch == self.epoch:
@@ -945,6 +958,7 @@ class FrameCache:
                     self.cache[job] = fd
                     self.used += fd.nbytes
                     self.loaded_count += 1
+                    self.bytes_read += nb
                     a = 0.2
                     self.load_ms_avg = fd.load_ms if self.loaded_count == 1 else \
                         (1 - a) * self.load_ms_avg + a * fd.load_ms

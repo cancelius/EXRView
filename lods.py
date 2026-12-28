@@ -251,10 +251,30 @@ class LodDialog(QtWidgets.QDialog):
         note = QtWidgets.QLabel("UV seams and sharp edges are kept; only the first UV set is kept in LOD1+.")
         note.setStyleSheet("color:#999;")
         form.addRow("", note)
+        self.animated = getattr(main.viewer.model, "skeleton", None) is not None
+        if self.animated:                                 # a skinned mesh: LODs here would lose the weights
+            an = QtWidgets.QLabel("<b>Animated model: collision only.</b> LODs and their export are off – the "
+                                  "simplified meshes would lose the skin weights; Unreal makes skeletal-mesh LODs "
+                                  "itself. The collision is made for the pose shown – <b>Refresh</b> makes it again "
+                                  "for another frame.")
+            an.setWordWrap(True)
+            an.setStyleSheet("color:#e6aa3c;")
+            form.addRow("", an)
+            for r_ in range(form.rowCount() - 1):         # the LOD rows go; the note stays
+                form.setRowVisible(r_, False)
+            for w_ in [x for trio in self.pct for x in trio] + [self.sp_n, self.ck_border]:
+                w_.hide()
+            self.setWindowTitle("Collision")
 
         row = QtWidgets.QHBoxLayout()
         self.bt_make = QtWidgets.QPushButton("Make LODs")
         self.bt_make.clicked.connect(self.make)
+        if self.animated:
+            self.bt_make.setEnabled(False)
+            self.sp_n.setEnabled(False)
+            self.ck_border.setEnabled(False)
+            for _lab, sp, _tri in self.pct:
+                sp.setEnabled(False)
         row.addWidget(self.bt_make)
         row.addSpacing(12)
         row.addStretch(1)
@@ -300,7 +320,12 @@ class LodDialog(QtWidgets.QDialog):
                                "(bolts, small details) get no hull of their own")
         cl.addWidget(QtWidgets.QLabel("Skip parts smaller than"), 2, 0)
         cl.addWidget(self.sp_min, 2, 1)
-        cl.addWidget(self.ck_coll_show, 3, 0, 1, 2)
+        self.bt_coll_refresh = QtWidgets.QPushButton("Refresh collision")
+        self.bt_coll_refresh.setToolTip("Make the collision again from the model as it is shown now\n"
+                                        "(an animated model: the frame you stand on)")
+        self.bt_coll_refresh.clicked.connect(lambda: self._coll_changed())
+        cl.addWidget(self.ck_coll_show, 3, 0)
+        cl.addWidget(self.bt_coll_refresh, 3, 1)
         cl.addWidget(self.lb_coll, 4, 0, 1, 2)
         lay.addWidget(cbox)
         box = QtWidgets.QGroupBox("Export")
@@ -340,6 +365,10 @@ class LodDialog(QtWidgets.QDialog):
         r3.addStretch(1)
         bl.addLayout(r3)
         lay.addWidget(box)
+        if getattr(self, "animated", False):              # no LOD export for animated models
+            box.hide()
+            sbox.hide()
+            self.bt_make.hide()
 
         self.lb_status = QtWidgets.QLabel()
         self.lb_status.setWordWrap(True)
@@ -394,7 +423,7 @@ class LodDialog(QtWidgets.QDialog):
         n = self.sp_n.value()
         tris = self.base.n_triangles if self.base is not None else 0
         for k, (lab, sp, tri) in enumerate(self.pct):
-            vis = k < n
+            vis = k < n and not getattr(self, "animated", False)
             for w in (lab, sp, tri):
                 w.setVisible(vis)
             if vis:
@@ -471,7 +500,7 @@ class LodDialog(QtWidgets.QDialog):
         return res.get("r")
 
     def make(self):
-        if self.base is None:
+        if self.base is None or getattr(self, "animated", False):
             return
         pcts = self.pcts()
         total = len(pcts) * max(1, len(self.base.meshes))
@@ -565,6 +594,7 @@ class LodDialog(QtWidgets.QDialog):
 
     def _make_coll(self, model):
         import collision
+
         kind = self.cb_coll.currentData()
         if collision.needs_meshlab(kind) and not available():
             raise RuntimeError("convex hulls need the LODs part (PyMeshLab) – run install.bat")
@@ -681,4 +711,5 @@ def show(main):
     if dlg is not None:
         dlg.close()
     main._lod_dlg = LodDialog(main)
+    main._place_tool_window(main._lod_dlg, "lods")     # top-left of the 3D view (right of the Outliner)
     main._lod_dlg.show()

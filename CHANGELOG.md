@@ -1,5 +1,326 @@
 # Changelog
 
+## 2.32.4
+- The UV set list next to Textures grows to fit names like *UV 1 (new · baked)* (it cut them off).
+
+## 2.32.3
+- The UV set lists (next to Textures, in the UV map panel) say what EXR View did with a set: **UV 2 (Auto UV)**,
+  and after Bake **UV 1 (new · baked)** / **UV 2 (old)**. After Bake the status bar says where the new UVs are
+  ("the new UVs are now UV 1, the old ones moved to UV 2"). Undo puts the names back too.
+
+## 2.32.2
+- Auto UV (smart projection): islands whose surface **folds back under itself** (common on AI-made meshes –
+  Trellis, Hunyuan …) are split, so their faces no longer lie on top of each other in UV. On a test model from
+  ComfyUI the overlap went from 2.8 % to 0.13 %, and after Bake the share of texels with a clearly wrong colour
+  (the patches on sleeves / collar) from 0.4 % to 0.02 %. The faces are drawn on a small grid per island, the main
+  surface first; a face landing on ground already covered goes to an island of its own.
+
+## 2.32.1
+- **Bake and Auto UV no longer freeze the window**: the work runs beside it, the window keeps drawing and
+  answering (longest pause on the test models ~0.15 s instead of several seconds). Bake shows its progress map by
+  map (and step by step within a map) and can be **cancelled** – nothing is changed then. The texel-to-triangle
+  map is worked out once per material and shared by all its maps (faster).
+
+## 2.32.0
+- **Bake** (3D toolbar, Ctrl+Shift+J), step 1: the model's textures moved from one UV set to another – e.g. onto
+  the UV 2 Auto UV made. Every map of every material; each texel traced back through its triangle to the old
+  UVs (exact, bilinear); tangent-space normal maps turned into the new tangent frame (checked: 0.25° median
+  difference in world space, 2.2° / 17° at p90 if just copied); padding grown outwards; size of each texture or
+  chosen. Saved as PNG next to the model, put on the model, and optionally the new UVs become UV 1. Listed in
+  *Since opening*; one Undo step.
+
+## 2.31.2
+- Animated models: *Since opening* (and the "changed and not exported" question) no longer reports **Size
+  changed / Moved by** – it compared the pose on the animation bar (e.g. the rest pose Auto UV switches to) with
+  the pose at opening. Animated models cannot be moved or scaled here, so these lines are left out for them.
+
+## 2.31.1
+- UV map: with several materials the list starts with **All materials** – every UV of the model in one picture
+  (with its own Islands / Space used / Overlap; overlaps there include islands of different materials, which is
+  fine when the materials use different textures). The single materials are still in the list.
+
+## 2.31.0
+- **FBX, OBJ and USD exports are connected meshes again**: vertices that were split only for UV seams or hard
+  normals (the way the GPU, glTF and EXR View keep them) are written as one point, with the UVs and normals per
+  face corner. Blender / 3ds Max now see the real topology – e.g. the test helmet came in with 11 704 open edges,
+  now 1 820 (its real ones). Animated FBX too (vertices joined only where the skin weights are the same).
+  glTF / GLB stay split (the format needs it).
+- USD files with per-corner UVs open with one vertex per point and UV (seams only), not one per corner.
+
+## 2.30.5
+- *Since opening / Since the first check* lists UV changes too: each **Auto UV** run (method, new set or UV 1
+  replaced, islands), **UV sets 1 → 2**, and **Vertices … → …** when seams split vertices (same triangles).
+  Undo takes the line away again.
+
+## 2.30.4
+- Check model keeps the boxes you ticked / unticked: after Auto UV, a UV set change, Fix, Undo or Check again
+  the same problems stay shown in 3D (and the ones you turned off stay off). Another model starts with the
+  usual defaults.
+
+## 2.30.3
+- Check model: the UV checks (seams, overlaps, mirrored, outside 0–1, zero-area, missing) follow the **UV set
+  shown** – pick UV 2 in the UV list next to Textures (or in the UV map panel) and they are worked out for UV 2,
+  marked *(UV 2)*; the seams in 3D are UV 2's. The other checks stay as they were.
+
+## 2.30.2
+- Auto UV no longer switches the view to the UV checker when the model has textures – the base colour (or the map
+  / PBR look you had) stays. With *Add as a new UV set* the textures keep the UV set they were shown with; the
+  status bar says which set to pick to see the new UVs. Models without textures still get the checker.
+
+## 2.30.1
+- Auto UV packs much tighter: islands are placed by their **real shape** (not their box) – small ones go into
+  the gaps of big ones, C- and ring-shaped islands nest – each tried in four turns, at the lowest free place,
+  and the size is searched so the layout fills the square. Space used on test models: helmet 38 → 60 %,
+  character body 38 → 53 %, ball 48 → 74 %. Still no overlaps, nothing mirrored, the padding kept.
+
+## 2.30.0
+- **Auto UV** (3D toolbar, Ctrl+Shift+W): automatic unwrap of the model or the selected objects – *Smart
+  projection* (built in, angle limit) or *xatlas* (optional: installed with the 3D models part, Python 3.10 – 3.13).
+  Islands keep the real surface size, are never mirrored, never overlap and are packed with a padding for the
+  texture size chosen; one UV square for all, or one per object; written to UV 1 or added as a new UV set
+  (lightmap UVs). Every triangle stays; animated models keep their skin weights. One Undo step; the UV checker and
+  the UV map open on the result.
+- UV map / Check model: **Overlap** no longer counts neighbouring triangles that only touch – each triangle's edges
+  are moved a little inwards (about its incentre) before counting, and slivers too thin for the raster are left
+  out. A clean layout now shows 0 % (it showed 3 – 12 % before on dense meshes).
+
+## 2.29.1
+- Export: *Use the UV checker shown as the base colour texture* is offered with **PBR on** too (it was missing
+  there – the checker as PBR base colour was not exported; a picture was).
+
+## 2.29.0
+- **Animated FBX export**: Export ▸ Pose ▸ *Animated* now writes FBX too – the skeleton (bones as LimbNodes),
+  the skinned meshes (skin, clusters, bind pose) and the takes, each its own Animation Stack with every frame
+  keyed (rotations as continuous Euler angles), all of them whole or the take shown from In to Out. Converted to
+  the axes / units chosen (Z up cm for 3ds Max / Unreal, Z up m for Blender, Y up for Maya / Unity) by changing
+  every transform the same way – no extra root node, nothing for the importer to convert. Checked by reading the
+  files back (assimp) and in Blender 5.3: the same vertices at the same frames (< 0.03 mm).
+- **FBX is now written as binary** (FBX 7.4) – Blender's importer does not open FBX text at all. *Write FBX as
+  text (ASCII)* in the Export dialog brings the old text form back. LOD and collision FBX are binary too.
+
+## 2.28.0
+- **Export the UV checker / temporary picture as a texture**: when one is shown on the model, the Export dialog
+  offers *Use the UV checker shown as the base colour texture* (on by default). Every material gets it as its base
+  colour – in every format, animated GLB too. The checker is written as `UV_checker.png` (with your checker
+  options), a picture is copied as it is; inside a GLB both are embedded.
+
+## 2.27.1
+- Performance panel: the numbers themselves turn **orange / red** – CPU and GPU load (85 / 97 %), VRAM (90 / 97 %
+  full), GPU temperature (78 / 85 °C) and the computer's RAM (90 / 95 % used). A nearly full VRAM now also colours
+  the whole panel, like heat and RAM do. A busy CPU / GPU alone only colours its number – that's not dangerous.
+
+## 2.27.0
+- **Animated GLB / glTF export**: Export ▸ Pose ▸ *Animated – skeleton, skin and animation*. Writes the whole node
+  tree, the skinned meshes as rigged (joints, weights, inverse bind matrices) and the takes – all of them whole, or
+  the take shown from In to Out. Converted to glTF's Y up and metres by a root node, so joints and keys stay as in
+  the file. Your texture / material changes, the objects chosen and the face fixes go along. Checked with the
+  Khronos glTF Validator (no errors) and by reading the file back (same vertices at the same time to < 0.001 mm).
+  FBX with animation: not yet.
+- Performance panel: the whole panel – and the 📊 button – turns **orange / red** when the GPU gets hot (78 / 85 °C)
+  or the computer's RAM runs low (under 10 % / 5 % free).
+
+## 2.26.2
+- The "TEMPORARY PICTURE – not one of the model's maps" note (view and status bar) stays when PBR is on and the
+  picture is the base colour.
+
+## 2.26.1
+- With PBR on, **Textures** now only switches the maps and the UV checker on / off – PBR stays on (plain colours lit
+  by the HDRI when off). Picking the checker in the list switches Textures on again. PBR goes off only with its own
+  button (or L).
+
+## 2.26.0
+- **PBR with the UV checker**: with the checker (or a picture) picked in the map list, PBR lights the model with it
+  as the base colour (normal / roughness / metallic maps still apply). The list stays usable while PBR is on –
+  pick a map of the model to go back to its own base colour. Asset previews and turntables keep the model's own
+  maps.
+- Animated models: Move / Rotate / Scale say why they are off (as Snap and World do).
+
+## 2.25.4
+- Animated models: **Snap** and the gizmo axes choice (World / Local …) are off too – they only serve Move / Rotate /
+  Scale.
+
+## 2.25.3
+- Fix: on a model without texture maps, Textures on still lit the model with PBR after PBR was switched off
+  (the PBR choice stayed behind because the map list is empty).
+
+## 2.25.2
+- Shift + left-drag scrubbing of an animation is endless: at the edge of the view the cursor jumps across.
+- Turntable: with Animation ▸ Rest pose the character vanished from the preview (the camera was framed on the
+  animated pose, metres away). The pose is now set first, then the framing.
+
+## 2.25.1
+- Animated models: the LODs window is now just **Collision** – the LOD rows, the LOD viewer and the LOD export are
+  gone (the Model menu and the Outliner say "Collision…"); Check model no longer suggests making LODs.
+- Collision: **Refresh collision** next to *Show in the view* – makes it again from the model as shown (an
+  animated model: the frame you stand on).
+- Fix: switching Textures off while PBR was on left PBR on, so Textures on again brought PBR back. Now Textures
+  off turns PBR off too.
+
+## 2.25.0
+- Animated models get the **sequence timeline**: In / Out, markers (name, colour), click and drag to scrub,
+  right-click menu – remembered per model and take.
+  - Keys as for sequences: **I** In, **Alt+O** Out (O is the Outliner in 3D), **Alt+X** clear, **Shift+I / Shift+O**
+    go to In / Out, **Ctrl+M** marker, **Alt+← / →** previous / next marker, **← / →** one frame. In and Out
+    buttons on the animation bar.
+  - Playback, Loop and Ping-Pong stay inside In – Out.
+  - **Shift + left-drag in the 3D view** scrubs the animation (the view's width = the whole take or In – Out);
+    pan stays on the middle button and Alt + left.
+- Exports use them:
+  - **Record**: In – Out, the whole take, or from the time shown.
+  - **Turntable**: Animation – the pose shown, the Rest pose, In – Out once during the turn, or at its own speed.
+  - **Asset preview**: Pose – as shown, Rest pose, In, Out, or **each marker** (one picture per marker,
+    named after it).
+
+## 2.24.0
+- **Performance panel** (📊 in the status bar, Ctrl+Shift+U): RAM (EXR View, its frame cache, the computer's free
+  memory), CPU, GPU (NVIDIA: load, VRAM, temperature – orange from 78 °C, red from 85 °C) and disk (MB/s, frames
+  read per second, ms per frame). **Purge memory** (Ctrl+Alt+P), as in After Effects: the frame caches are
+  emptied and read again from the current frame.
+- **Work time** (⏱ in the status bar): how long you work on each sequence, picture, video and model in EXR View.
+  It counts while EXR View is in front and used (or playing), stops after a few idle minutes (1 – 60, default 5)
+  and carries on where it left off when the same file is opened again. Click ⏱ for the list: projects (put
+  items together, totals), reset, remove, save as CSV (Excel-ready). Kept in %LOCALAPPDATA%\ExrView.
+- The orange speed / fps boxes on the animation bar: readable lists (lighter text on a darker orange).
+- install.bat: one more small package (psutil) for the RAM / CPU numbers.
+
+## 2.23.0
+- Animated models, as rigged:
+  - **Check model** switches to the Rest pose and checks the model as it is rigged (not a pose of the
+    animation).
+  - Fix: *Remove tiny loose parts* and *Remove unused vertices* are off – they remove vertices, and the skin
+    weights belong to the vertices, so the animation would tear the mesh. The other fixes (degenerate,
+    duplicate, flipped faces) keep every vertex and stay.
+  - **LODs are off** (the simplified meshes would lose the skin weights; Unreal makes skeletal-mesh LODs
+    itself). Collision is unchanged.
+- The UV checker window opens in the top-left corner of the view too.
+
+## 2.22.1
+- 3D: **Tile**, **Extract channels**, **Pack channels** and **Pack folder** ask first – this model's textures (or
+  the maps / folder next to it) or any texture / folder on the disk.
+- Export of an animated model no longer says "with your pivot / move changes".
+
+## 2.22.0
+- **Record the 3D view** (Save view ▸ Record…, Ctrl+Shift+R, or ● Record… on the animation bar): the animation of
+  an animated model, as seen in the viewport – camera, display mode, PBR / HDRI, shadow – to a PNG / JPEG
+  sequence or a video (MP4 H.264 / H.265, MOV ProRes 422 HQ). Size (viewport, HD, Full HD, 4K, vertical, square),
+  the whole take or from the time shown, 24 – 60 fps, grid, axes, bones, transparent PNG and a **burn-in** of
+  time, frame, speed and fps.
+- Animation bar: **Info** – big time, frame, speed and fps in the corner of the 3D view (orange ⚠ when not ×1).
+- Animated models: pivots, Move to 0, 0, 0 and Drop to origin are off too (the animation places the mesh).
+- Z-up no longer throws the camera back to the default view – angle and zoom stay.
+- The axes at 0, 0, 0 are no longer cut by the clip planes when the camera is close to them or far away.
+- Turntable: the same Look / Background choices as Asset preview – HDRI behind the model (with the PBR look);
+  the base-colour look no longer takes PBR / HDRI from the viewport.
+- Fix: the orange speed / fps boxes showed an unreadable black list.
+
+## 2.21.0
+- Asset preview: Background **HDRI (with the PBR look)** – the PBR light behind the model, cropped around it.
+  *Base colour, studio light* no longer picks up the HDRI or PBR from the viewport (it could not be switched
+  off before).
+- Animation bar: **frame rate** – *File NN fps* (read from the FBX, or from the key spacing in glTF) or 24 / 25 /
+  30 / 50 / 60 fps, which plays the keys as frames at that rate. A different rate shows a warning (⚠ ×1.25 – not
+  the natural speed). The frame counter and arrow steps follow the file's frames.
+- The speed and frame-rate boxes turn orange when they are not × 1.
+
+## 2.20.0
+- Animated models:
+  - **Rest pose** on / off (and another take) takes the camera along when the model jumps somewhere else.
+  - The grid lies under the character (on its rest floor), not around 0, 0, 0 metres away; the clip planes
+    include the whole grid, so its far edge is no longer cut when you zoom out (for every model).
+  - The ground shadow keeps up with the motion (~12 times a second) and catches up when you stop.
+  - **Move / Rotate / Scale are off** for animated models – the animation places the parts again on every frame,
+    so such changes could not stay (pivots can still be moved with Insert).
+  - Export: a **Pose** choice – Rest pose (T-pose) or the frame shown now – and a note that the meshes are
+    written still (no skeleton, no animation).
+  - Animation bar: a click on the time bar jumps straight there; a bigger handle; the play / pause button keeps
+    its width.
+- Asset preview: **Turn** and **Tilt** for the preset angles, or drag in the preview picture – e.g. to show a
+  character from the front.
+- Fix: Shaded + Bounding box lost its sizes when the selected object was hidden in the Outliner (every model).
+
+## 2.19.2
+- Animated models (tested with Mixamo-style FBX: Alpha_Surface / Alpha_Joints):
+  - A character that the animation places away from 0, 0, 0 (mocap often is metres away) is now in view when
+    it opens; Fit, the grid and the clip planes use the model as it is posed.
+  - No more "chewed" or flickering surfaces where parts touch: the near clip plane now sits as far out as the
+    model allows (the depth precision was too low).
+  - The selection outline and the X-Ray lines follow the pose (they stayed in the T-pose).
+  - The grid is not made finer than for the rest pose.
+
+## 2.19.1
+- Animated models: parts no longer vanish or get cut while orbiting, and the mesh is no longer "chewed" where
+  parts meet. The clip planes now follow the model as it is posed, and skinned meshes open in the skeleton's
+  rest pose (some FBX files, e.g. Mixamo, put an extra 100× / 0.01× transform on the mesh that the skeleton
+  does not use, so the model, its bounds and the animation did not match).
+- Animation bar: **Ping-Pong** next to Loop – forward, then backward (remembered).
+- PBR off turns Textures off again if PBR turned them on (your own Textures choice stays).
+
+## 2.19.0
+- PBR Ground: **floor seen** on / off – in PBR settings next to Ground, and in the PBR button's menu. Off: only
+  the contact shadow is drawn over the HDRI behind the model, which stays as it is (a shadow catcher); the
+  model is still not lit from below. Remembered; on by default (as before).
+
+## 2.18.0
+- **Full when paused** – a checkbox next to Proxy (off by default). Playback uses the proxy size; when you stop,
+  step or rest on a frame while scrubbing, that frame is read again at full resolution in the background and
+  replaces the proxy one (zoom and position stay). Not for video files.
+
+## 2.17.4
+- The *LODs and collision* window opens in the top-left corner of the 3D view too – right of the Outliner
+  when it is open (and where it was moved to after that).
+
+## 2.17.3
+- The *Any of 27 box points* window (Shift+P) opens in the top-left corner of the view too (and where it was
+  moved to).
+
+## 2.17.2
+- The Overlays window opens in the top-left corner of the view too (and where it was moved to).
+
+## 2.17.1
+- The windows of the top bar – Grade, NaN / fireflies, Flicker, Scopes, Notes, Draw, Burn-in – open in the
+  top-left corner of the view (like PBR settings), not over the middle of the picture. Moved elsewhere, each
+  opens there the next time. Metadata still opens in the middle (its fields are drawn in that corner).
+
+## 2.17.0
+- Grade: **Sepia** – quick on / off in the arrow of the Grade button, and a Sepia slider (0 – 1) in Grade
+  settings for less. On screen, in exports and in saved .cube LUTs (a CDL cannot hold it – Save .cdl says so).
+
+## 2.16.3
+- Scopes: **Reset window** button – back to the default size (760 × 520).
+
+## 2.16.2
+- Fix: small text over the picture (burn-in preview, shape labels, notes, metadata …) could come out as
+  diagonal stripes, mostly at lower zoom. The frame upload left an OpenGL setting that Qt's text drawing did
+  not expect; it is now set back before any text is drawn (2D and 3D).
+
+## 2.16.1
+- File icon: says **EXRView** instead of EXR, so GLB, FBX, MP4 … files opened with EXR View are not shown as
+  EXR files.
+
+## 2.16.0
+- **Animated 3D models open as: Animated / Still** – in the arrow of Open… and in 3D settings (remembered).
+  Still: the animation is not read, the model opens in its rest pose like any still model; switching opens
+  the current model again the new way (asks first if it has changes).
+- Model info (right-click): the takes and their length, or how many were not read (Still).
+
+## 2.15.0
+- Animation bar: **Root motion / In place** (as in Mixamo). Root motion – a walking character really walks,
+  and each loop goes on from where the last one ended (do the feet slide?); In place – it walks on the spot,
+  side sway kept, from the same file. The moving bone (Hips, root …) is found by itself; greyed out for takes
+  that do not move the character.
+- **Follow**: the camera goes along with the walking character; the grid stays put and grows with the walk.
+
+## 2.14.0
+- **Animated 3D models.** FBX and GLB / glTF files with animation – skinned characters (a skeleton with weights,
+  e.g. from Mixamo, Blender, 3ds Max, Unreal) and objects that move – now play in the 3D view. An animation bar
+  under the view: play / pause (**Space**), take (Idle, Walk, Run …), time slider with time and frame, speed
+  ×0.1 – ×2, Loop, **Bones** (the skeleton drawn over the model) and **Rest pose**.
+- The pose is only for viewing: export, model checks and *Changes since opening* use the rest pose, so playing
+  an animation does not count as a change.
+- Not yet: blend shapes / morph targets.
+## 2.13.2
+- PBR settings ▸ Show: **Emissive** and **Opacity** too (black where there is no map / fully opaque = white).
+
 ## 2.13.1
 - install.bat: each optional part shows its download and its space on disk after installing (e.g. LODs:
   55 MB / 180 MB), and the total – about 315 MB for the program alone, about 770 MB with everything.

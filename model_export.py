@@ -112,8 +112,14 @@ MAP_KEYS = {"Base colour": "base", "Normal": "normal", "Roughness / Metallic": "
             "Metallic": "metal", "Occlusion": "ao", "Emissive": "emissive", "Opacity": "opacity"}
 
 
+FBX_BINARY = True        # FBX as binary (every program reads it; Blender reads only binary) – False: as text
+BASE_OVERRIDE = None     # an image put on every material as its base colour (the UV checker / picture shown)
+
+
 def _mat_maps(mat):
     maps = dict(mat.maps) if mat.maps else ({"Base colour": mat.texture} if mat.texture is not None else {})
+    if BASE_OVERRIDE is not None:
+        maps["Base colour"] = BASE_OVERRIDE
     return {k: v for k, v in maps.items() if v is not None and k in MAP_KEYS}
 
 
@@ -201,6 +207,19 @@ def merged(obj, offset):
             cat(M, (0,)).astype(np.int64), mats)
 
 
+def weld(P):
+    """(unique points, index of each point among them): vertices that were split only for UV seams or hard
+    normals (same position) become one again, so DCC programs get a connected mesh."""
+    P = np.ascontiguousarray(P)
+    if not len(P):
+        return P, np.zeros(0, np.int64)
+    u, first, inv = np.unique(P, axis=0, return_index=True, return_inverse=True)
+    order = np.argsort(first, kind="stable")          # keep the original order of first appearance
+    rank = np.empty(len(order), np.int64)
+    rank[order] = np.arange(len(order))
+    return u[order], rank[inv.reshape(-1)]
+
+
 def _fmt(a, prec=7):
     return ",".join(f"{v:.{prec}g}" for v in np.asarray(a, np.float64).ravel())
 
@@ -217,11 +236,12 @@ def write_obj(path, model, objs, offsets):
     tex = Textures(os.path.join(folder, stem + "_textures"), folder)
     used = []
     lines = [f"# EXR View export", f"mtllib {stem}.mtl"]
-    vbase = 1
+    vbase = pbase = 1
     for obj, off in zip(objs, offsets):
         P, N, U, T, M, mats = merged(obj, off)
         lines.append(f"o {obj.name}")
-        lines.extend(f"v {x:.7g} {y:.7g} {z:.7g}" for x, y, z in P)
+        Pw, pidx = weld(P)                                # one "v" per position: a connected mesh
+        lines.extend(f"v {x:.7g} {y:.7g} {z:.7g}" for x, y, z in Pw)
         uv = U[0] if U else None
         if uv is not None:
             lines.extend(f"vt {a:.7g} {b:.7g}" for a, b in uv)
@@ -232,12 +252,15 @@ def write_obj(path, model, objs, offsets):
             if mi not in used:
                 used.append(mi)
             lines.append(f"usemtl {mname}")
-            for a, b, c in T[M == k] + vbase:
+            for a, b, c in T[M == k]:
+                pa, pb, pc = pidx[a] + pbase, pidx[b] + pbase, pidx[c] + pbase
+                a, b, c = a + vbase, b + vbase, c + vbase
                 if uv is not None:
-                    lines.append(f"f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}")
+                    lines.append(f"f {pa}/{a}/{a} {pb}/{b}/{b} {pc}/{c}/{c}")
                 else:
-                    lines.append(f"f {a}//{a} {b}//{b} {c}//{c}")
+                    lines.append(f"f {pa}//{a} {pb}//{b} {pc}//{c}")
         vbase += len(P)
+        pbase += len(Pw)
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     mtl = ["# EXR View export"]
@@ -340,15 +363,17 @@ def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True, fbx_m
             P, N = P @ F, N @ F
         P, N = conv(P), conv_n(N)
         g, mo = new_id(), new_id()
-        pvi = T.copy()
+        P, pidx = weld(P)                                  # one control point per position (connected)
+        pvi = pidx[T].copy()
         pvi[:, 2] = -pvi[:, 2] - 1
+        N = N[T].reshape(-1, 3)                            # normals per corner: hard edges stay hard
         nm = obj.name.replace('"', "'")
         s = [f'\tGeometry: {g}, "Geometry::{nm}", "Mesh" {{',
              f"\t\tVertices: *{P.size} {{\n\t\t\ta: {_fmt(P)}\n\t\t}}",
              f"\t\tPolygonVertexIndex: *{pvi.size} {{\n\t\t\ta: {_ifmt(pvi)}\n\t\t}}",
              "\t\tGeometryVersion: 124",
              "\t\tLayerElementNormal: 0 {", "\t\t\tVersion: 101", '\t\t\tName: ""',
-             '\t\t\tMappingInformationType: "ByVertice"', '\t\t\tReferenceInformationType: "Direct"',
+             '\t\t\tMappingInformationType: "ByPolygonVertex"', '\t\t\tReferenceInformationType: "Direct"',
              f"\t\t\tNormals: *{N.size} {{\n\t\t\t\ta: {_fmt(N, 6)}\n\t\t\t}}", "\t\t}"]
         for k, uv in enumerate(U):
             s += [f"\t\tLayerElementUV: {k} {{", "\t\t\tVersion: 101", f'\t\t\tName: "UVMap{"" if k == 0 else k + 1}"',
@@ -444,8 +469,8 @@ def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True, fbx_m
             '\t\t\tP: "SourceObject", "object", "", ""', '\t\t\tP: "ActiveAnimStackName", "KString", "", "", ""',
             "\t\t}", "\t\tRootNode: 0", "\t}", "}", "References:  {", "}"]
     out = head + docs + defs + ["Objects:  {"] + attr_s + geo_s + mod_s + mat_s + vid_s + tex_s + ["}", "Connections:  {"] + conns + ["}"]
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(out) + "\n")
+    import fbx_bin
+    fbx_bin.write(path, out, binary=FBX_BINARY)
 
 
 # ------------------------------------------------------------------ glTF / GLB
@@ -669,12 +694,14 @@ def write_usd(path, model, objs, offsets, nodes, z_up, mpu):
             mpth = f"{xp}/{prim_name(nm, sub)}"
             g = UsdGeom.Mesh.Define(stage, mpth)
             pos = (me.positions.astype(np.float64) + off - node).astype(np.float32)
-            g.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(pos))
+            pos_w, pidx = weld(pos)                        # one point per position: a connected mesh
+            g.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(pos_w, np.float32)))
             tri = me.indices.reshape(-1, 3)
             g.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(tri), 3, np.int32)))
-            g.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(me.indices.astype(np.int32)))
-            g.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(me.normals.astype(np.float32)))
-            g.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+            g.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(pidx[me.indices].astype(np.int32)))
+            g.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(
+                np.ascontiguousarray(me.normals[me.indices], np.float32)))        # per corner
+            g.SetNormalsInterpolation(UsdGeom.Tokens.faceVarying)
             g.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
             g.CreateDoubleSidedAttr(True)
             pv = UsdGeom.PrimvarsAPI(g)
@@ -682,8 +709,9 @@ def write_usd(path, model, objs, offsets, nodes, z_up, mpu):
                 a = uv.astype(np.float32).copy()
                 a[:, 1] = 1.0 - a[:, 1]
                 p = pv.CreatePrimvar("st" if k == 0 else f"st{k}", Sdf.ValueTypeNames.TexCoord2fArray,
-                                     UsdGeom.Tokens.vertex)
+                                     UsdGeom.Tokens.faceVarying)
                 p.Set(Vt.Vec2fArray.FromNumpy(a))
+                p.SetIndices(Vt.IntArray.FromNumpy(me.indices.astype(np.int32)))    # UVs per corner
             UsdShade.MaterialBindingAPI.Apply(g.GetPrim()).Bind(material(me.material))
     stage.GetRootLayer().Save()
     if zipped:                                     # the layer first, then the textures, at the same paths

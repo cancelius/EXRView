@@ -32,7 +32,7 @@ import model_export
 import gizmo
 
 APP_NAME = "EXR View"
-VERSION = "2.13.1"
+VERSION = "2.32.4"
 
 IMG_PATTERNS = " ".join("*" + x for x in sorted(core.IMAGE_EXTS)) + " *.EXR"
 VIDEO_PATTERNS = " ".join("*" + x for x in sorted(core.VIDEO_EXTS))
@@ -179,6 +179,37 @@ def _compile(src, kind):
         raise RuntimeError(GL.glGetShaderInfoLog(sh).decode(errors="replace"))
     return sh
 
+
+
+
+
+class _FullSignal(QtCore.QObject):
+    """Full when paused: the background read hands the frame to the main thread."""
+    done = QtCore.Signal(object)
+
+class _PosSaver(QtCore.QObject):
+    """Remembers where the user moved a window (only moves while it is shown)."""
+
+    def __init__(self, settings, key, parent):
+        super().__init__(parent)
+        self.settings, self.key = settings, key
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QtCore.QEvent.Move and obj.isVisible() and not obj.isMinimized():
+            self.settings.setValue(self.key, f"{obj.x()},{obj.y()}")
+        return False
+
+def _gl_pixel_defaults():
+    """Pixel upload settings back to OpenGL's defaults before QPainter draws text over the view.
+    Our frame uploads use 1-byte rows (EXR / half float); Qt's glyph cache expects 4 – letters came out
+    as diagonal stripes at sizes Qt draws from its glyph cache (small text)."""
+    try:
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+        GL.glPixelStorei(GL.GL_PACK_ALIGNMENT, 4)
+        GL.glPixelStorei(GL.GL_UNPACK_ROW_LENGTH, 0)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+    except Exception:                                  # noqa: BLE001
+        pass
 
 class Viewer(QOpenGLWidget):
     pixelHover = QtCore.Signal(float, float)   # image coords (full-res pixels), or -1
@@ -592,8 +623,16 @@ class Viewer(QOpenGLWidget):
             GL.glClear(GL.GL_COLOR_BUFFER_BIT)
             dpr = self._dpr()
             self.r3d.draw(self.width() * dpr, self.height() * dpr)
+            if getattr(self.r3d.pbr, "_shadow_waiting", False):     # the ground shadow still owes a frame
+                self.r3d.pbr._shadow_waiting = False
+                QtCore.QTimer.singleShot(110, self.update)
+            _gl_pixel_defaults()
             p = QtGui.QPainter(self)
             self.r3d.paint_overlay(p, self.width(), self.height(), dpr)
+            ab = getattr(self.window(), "anim_bar", None)
+            if ab is not None and ab.sk is not None:
+                ab.paint_bones(p, self)
+                ab.paint_info(p, self.width(), self.height())
             p.end()
             return
         if not self.frame or self.frame.pixels is None:
@@ -636,6 +675,7 @@ class Viewer(QOpenGLWidget):
             self._draw_pass(tex, fd, pano, diff, vp, x, y, w, h, W, H, side or 0)
             GL.glViewport(0, 0, int(W), int(H))
         GL.glUseProgram(0)
+        _gl_pixel_defaults()                   # Qt's text (glyph) uploads expect the defaults – else striped letters
         in_cmp = bool(self.compare_active() or (fb is not None and self.label_b) or self.b_missing)
         self._update_freeze_badge(in_cmp)
         self._paint_view_aids(pano)            # overlays first, so the A / B names stay readable on top
@@ -1212,11 +1252,12 @@ class Viewer(QOpenGLWidget):
         g_on = self.grade_vals is not None and not diff and (not is_b or self.grade_b)
         GL.glUniform1i(loc("gradeOn"), 1 if g_on else 0)
         if g_on:
-            s, o, pw, sat = self.grade_vals
+            s, o, pw, sat = self.grade_vals[:4]
             GL.glUniform3f(loc("gSlope"), *s)
             GL.glUniform3f(loc("gOffset"), *o)
             GL.glUniform3f(loc("gPower"), *pw)
             GL.glUniform1f(loc("gSat"), sat)
+            GL.glUniform1f(loc("gSepia"), self.grade_vals[4] if len(self.grade_vals) > 4 else 0.0)
         GL.glUniform1i(loc("lookOn"), 1 if (g_on and self.look_vals is not None) else 0)
         if g_on and self.look_vals is not None:
             s, o, pw, sat = self.look_vals
@@ -1534,6 +1575,16 @@ class Viewer(QOpenGLWidget):
                 return
             # 3D: left = orbit, middle / Alt+left / Shift+left = pan
             shift = bool(e.modifiers() & QtCore.Qt.ShiftModifier)
+            ab = getattr(self.window(), "anim_bar", None)
+            if (shift and not alt and e.button() == QtCore.Qt.LeftButton and ab is not None and ab.sk is not None
+                    and ab.anim() is not None):
+                # an animated model: Shift + left-drag scrubs the animation (as dragging over a sequence);
+                # the width of the view = the whole take (or In – Out); pan stays on the middle button / Alt
+                ab.set_playing(False)
+                ab.bt_rest.setChecked(False)
+                self.anim_scrub = [e.position().x(), 0.0, ab.idx_of(ab.t)]   # last x, dragged px, start frame
+                self.click3d = None
+                return
             if e.button() in (QtCore.Qt.LeftButton, QtCore.Qt.MiddleButton):
                 pan = e.button() == QtCore.Qt.MiddleButton or alt or shift
                 self.drag3d = ("pan" if pan else "orbit")
@@ -1570,6 +1621,22 @@ class Viewer(QOpenGLWidget):
             QtGui.QCursor.setPos(self.mapToGlobal(QtCore.QPoint(int(nx), int(ny))))
 
     def mouseMoveEvent(self, e):
+        if getattr(self, "anim_scrub", None) is not None:
+            ab = self.window().anim_bar
+            last, acc, i0 = self.anim_scrub
+            x = e.position().x()
+            acc += x - last
+            self.look_last = None
+            self._wrap_cursor(e.position())               # endless: at the edge the cursor jumps across
+            nx = self.look_last.x() if self.look_last is not None else x
+            self.anim_scrub = [nx, acc, i0]
+            rg = ab.range_idx() or (0, ab.nframes() - 1)
+            span = max(1, rg[1] - rg[0] + 1)
+            i = i0 + int(round(acc / max(1.0, self.width()) * span))
+            i = rg[0] + (i - rg[0]) % span                    # goes round inside In – Out
+            if i != ab.idx_of(ab.t):
+                ab._scrubbed(i)
+            return
         if getattr(self, "env_drag", None) is not None:
             x = e.position().x()
             pb = self.r3d.pbr
@@ -1815,6 +1882,9 @@ class Viewer(QOpenGLWidget):
         return min(max(u, 0.0), 0.999999), min(max(v, 0.0), 0.999999)
 
     def mouseReleaseEvent(self, e):
+        if getattr(self, "anim_scrub", None) is not None:
+            self.anim_scrub = None
+            return
         if getattr(self, "env_drag", None) is not None:
             self.env_drag = None
             w = self.window()
@@ -2459,6 +2529,40 @@ class ExportModelDialog(QtWidgets.QDialog):
         self.cb_fbx_up.setCurrentIndex(max(0, self.cb_fbx_up.findData(s.value("mexp_fbx_axes", "z_cm"))))
         self.lb_fbx_up = QtWidgets.QLabel("FBX for")
         form.addRow(self.lb_fbx_up, self.cb_fbx_up)
+        self.ck_fbx_ascii = QtWidgets.QCheckBox("Write FBX as text (ASCII) – Blender can't open that")
+        self.ck_fbx_ascii.setToolTip("Off (default): binary FBX, which every program reads.\n"
+                                     "On: FBX 7.4 text – readable in a text editor; 3ds Max, Maya and Unreal open it")
+        self.ck_fbx_ascii.setChecked(s.value("mexp_fbx_ascii", "false") in (True, "true"))
+        self.ck_fbx_ascii.toggled.connect(self._update)
+        form.addRow("", self.ck_fbx_ascii)
+        self.cb_pose = None
+        if getattr(m, "skeleton", None) is not None:      # an animated model: which pose goes into the file
+            self.cb_pose = QtWidgets.QComboBox()
+            self.cb_pose.addItem("Rest pose (T-pose) – as the model is rigged", "rest")
+            self.cb_pose.addItem("The frame shown now – the pose on the animation bar", "frame")
+            self.cb_pose.addItem("Animated – skeleton, skin and animation  (FBX / GLB / glTF)", "animated")
+            self.cb_pose.setCurrentIndex(max(0, self.cb_pose.findData(s.value("mexp_pose", "rest"))))
+            self.cb_pose.setToolTip("Still meshes in a pose (every format), or animated: the skeleton, the skin\n"
+                                    "weights and the takes (FBX / GLB / glTF)")
+            self.cb_pose.currentIndexChanged.connect(self._update)
+            form.addRow("Pose", self.cb_pose)
+            self.cb_takes = QtWidgets.QComboBox()
+            ab = main.anim_bar
+            rg = ab.range_idx()
+            self.cb_takes.addItem(f"All takes, whole  ({len(m.skeleton.anims)})", "all")
+            self.cb_takes.addItem(f"The take shown, In – Out" + (f"  (frames {rg[0] + 1} – {rg[1] + 1})" if rg else
+                                                                  "  (whole – no In / Out set)"), "inout")
+            self.cb_takes.setCurrentIndex(max(0, self.cb_takes.findData(s.value("mexp_takes", "all"))))
+            self.lb_takes = QtWidgets.QLabel("Animation")
+            form.addRow(self.lb_takes, self.cb_takes)
+        self.ck_shown_tex = None
+        shown = self._shown_texture_name()
+        if shown:                       # the UV checker or a temporary picture is on the model now
+            self.ck_shown_tex = QtWidgets.QCheckBox(f"Use the {shown} shown as the base colour texture")
+            self.ck_shown_tex.setToolTip("Every material gets the picture you see in the viewport as its base colour\n"
+                                         "(written next to the model, or inside a GLB). Off: the model's own textures")
+            self.ck_shown_tex.setChecked(s.value("mexp_shown_tex", "true") in (True, "true"))
+            form.addRow("Texture", self.ck_shown_tex)
         row = QtWidgets.QHBoxLayout()
         self.ed_path = QtWidgets.QLineEdit()
         b = QtWidgets.QPushButton("Browse…")
@@ -2486,6 +2590,36 @@ class ExportModelDialog(QtWidgets.QDialog):
     def _ext(self):
         return self.cb_fmt.currentData()
 
+    def _shown_texture_name(self):
+        """'UV checker' / 'picture "x.png"' when one is on the model in the viewport, else None."""
+        r = self.main.viewer.r3d
+        if r is None or not r.use_textures:
+            return None
+        if r.map_name.startswith(view3d.CHECKER_PREFIX):
+            return "UV checker"
+        pb = getattr(r, "pbr_base_map", None)          # PBR on, with the checker as the base colour
+        if pb and pb.startswith(view3d.CHECKER_PREFIX) and r.pbr_on() and not getattr(r, "pbr_maps_off", False):
+            return "UV checker"
+        pic = r.picture_name()
+        return f"picture \"{os.path.basename(pic)}\"" if pic else None
+
+    def _shown_texture_image(self):
+        """The image of the UV checker / picture shown, registered with a file name for the export."""
+        import model3d
+        r = self.main.viewer.r3d
+        pic = r.picture_name()
+        if pic:
+            return model3d._load_image_file(pic)        # keeps its file: copied as it is
+        import checker, tempfile
+        img = np.ascontiguousarray(checker.image())
+        d = os.path.join(tempfile.gettempdir(), "EXRView")
+        os.makedirs(d, exist_ok=True)
+        f = os.path.join(d, "UV_checker.png")
+        with open(f, "wb") as fh:
+            fh.write(model_export.png_bytes(img))
+        model3d.TEXTURE_SOURCES[id(img)] = (f, img.shape)
+        return img
+
     def _what(self):
         return self.cb_what.currentData()
 
@@ -2502,6 +2636,22 @@ class ExportModelDialog(QtWidgets.QDialog):
             self.ck_origin.setChecked(True)
         objs = self._objects()
         notes = [f"{len(objs)} object(s)" + (" – one file each, named after the object" if each else "")]
+        if self.cb_pose is not None:
+            animated = self.cb_pose.currentData() == "animated"
+            self.cb_takes.setVisible(animated)
+            self.lb_takes.setVisible(animated)
+            if animated and ext not in (".glb", ".gltf", ".fbx"):
+                notes.insert(0, "<b style='color:#e6aa3c'>Animated export writes FBX, GLB or glTF – choose one of "
+                                "them above</b>")
+            elif animated:
+                notes.insert(0, "<b>Animated: the skeleton, the skin weights and the animation are written</b> – the "
+                                "meshes as rigged; your texture / material changes and the objects chosen go along"
+                         + ("; FBX: every frame keyed, one take each (Unreal: one animation per take)"
+                            if ext == ".fbx" else ""))
+            else:
+                notes.insert(0, "<b>Animated model: written as still meshes – the skeleton and the animation are not "
+                                "exported</b> (pose: " + ("rest pose" if self.cb_pose.currentData() == "rest" else
+                                                         "the frame shown now") + ")")
         if ext == ".obj":
             notes.append("OBJ has no pivots or object positions: the vertices are written where they are; "
                          "one UV set only")
@@ -2511,14 +2661,17 @@ class ExportModelDialog(QtWidgets.QDialog):
                      "GLB / USDZ)")
         self.cb_fbx_up.setVisible(ext == ".fbx")
         self.lb_fbx_up.setVisible(ext == ".fbx")
+        self.ck_fbx_ascii.setVisible(ext == ".fbx")
         if ext == ".fbx":
-            notes.append("FBX is written as text (FBX 7.4 ASCII) – 3ds Max, Maya, Blender and Unreal read it; "
-                         "converted to the axes and units chosen above")
+            notes.append(("FBX as text (7.4 ASCII) – 3ds Max, Maya and Unreal read it, <b>Blender does not</b>"
+                          if self.ck_fbx_ascii.isChecked() else
+                          "FBX 7.4 binary – Blender, 3ds Max, Maya, Unreal and Unity read it")
+                         + "; converted to the axes and units chosen above")
         mpu = self.main._effective_units()[0]
         if ext in (".glb", ".gltf"):
             notes.append("glTF is always Y-up in metres – converted" + ("" if mpu else " (units not known: 1 unit = 1 m)"))
-        if getattr(self.main.viewer.model, "edited", False):
-            notes.append("with your pivot / move changes")
+        if getattr(self.main.viewer.model, "edited", False) and getattr(self.main.viewer.model, "skeleton", None) is None:
+            notes.append("with your pivot / move changes")      # (animated models cannot be changed so)
         turned = [n for n in getattr(self.main, "pivot_turned", set()) if any(o.name == n for o in objs)]
         if turned:
             if ext in (".fbx", ".glb", ".gltf"):
@@ -2530,7 +2683,8 @@ class ExportModelDialog(QtWidgets.QDialog):
                 notes.append("<span style='color:#e6aa3c'>turned pivots: this format keeps no rotation – the "
                              "objects are written as they look, without their own axes</span>")
         self.lbl.setText("• " + "<br>• ".join(notes))
-        self.btn_ok.setEnabled(bool(objs))
+        self.btn_ok.setEnabled(bool(objs) and not (self.cb_pose is not None and self.cb_pose.currentData() == "animated"
+                                                   and ext not in (".glb", ".gltf", ".fbx")))
 
     def _objects(self):
         main = self.main
@@ -2575,9 +2729,16 @@ class ExportModelDialog(QtWidgets.QDialog):
         if not path or not objs:
             return
         s.setValue("mexp_fmt", ext)
+        if self.cb_pose is not None:
+            s.setValue("mexp_pose", self.cb_pose.currentData())
+            s.setValue("mexp_takes", self.cb_takes.currentData())
         s.setValue("mexp_what", what)
+        if self.ck_shown_tex is not None:
+            s.setValue("mexp_shown_tex", self.ck_shown_tex.isChecked())
         s.setValue("mexp_origin", self.ck_origin.isChecked())
         s.setValue("mexp_fbx_axes", self.cb_fbx_up.currentData())
+        s.setValue("mexp_fbx_ascii", self.ck_fbx_ascii.isChecked())
+        model_export.FBX_BINARY = not self.ck_fbx_ascii.isChecked()
         s.setValue("mexp_dir", os.path.dirname(path) if what != "each" else os.path.dirname(path.rstrip("/\\")))
         pivots = {}
         for n, ix, _t in main.objects_panel.groups:
@@ -2605,15 +2766,43 @@ class ExportModelDialog(QtWidgets.QDialog):
             return
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
+            if self.ck_shown_tex is not None and self.ck_shown_tex.isChecked():
+                model_export.BASE_OVERRIDE = self._shown_texture_image()
             for p, ob in targets:
                 os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
-                model_export.export(p, main.viewer.model, ob, z_up, mpu, at_origin=self.ck_origin.isChecked(),
+                import anim3d
+                import contextlib
+                frame = self.cb_pose is not None and self.cb_pose.currentData() == "frame"
+                if self.cb_pose is not None and self.cb_pose.currentData() == "animated":
+                    import gltf_anim
+                    takes = None
+                    ab = main.anim_bar
+                    if self.cb_takes.currentData() == "inout" and ab.anim() is not None:
+                        lo, hi = ab.play_bounds()
+                        takes = [(ab.cb_take.currentIndex(), lo, hi)]
+                    obl = [ob] if not isinstance(ob, list) else ob
+                    if p.lower().endswith(".fbx"):
+                        import fbx_anim
+                        fbx_anim.write(p, main.viewer.model, obl, z_up, mpu,
+                                       fbx_z_up=self.cb_fbx_up.currentData().startswith("z"),
+                                       fbx_metres=self.cb_fbx_up.currentData().endswith("_m"), takes=takes,
+                                       binary=model_export.FBX_BINARY)
+                    else:
+                        gltf_anim.write(p, main.viewer.model, obl, z_up, mpu,
+                                        binary=p.lower().endswith(".glb"), takes=takes)
+                    continue
+                with (contextlib.nullcontext() if frame else anim3d.at_rest(main.viewer.model)):
+                    model_export.export(p, main.viewer.model, ob, z_up, mpu, at_origin=self.ck_origin.isChecked(),
                                     pivots=pivots, fbx_z_up=self.cb_fbx_up.currentData().startswith("z"),
                                     fbx_metres=self.cb_fbx_up.currentData().endswith("_m"), rotations=rotations)
         except Exception as e:
+            model_export.BASE_OVERRIDE = None
+            model_export.FBX_BINARY = True
             QtWidgets.QApplication.restoreOverrideCursor()
             QtWidgets.QMessageBox.warning(self, "Export 3D model", f"Could not export:\n{e}")
             return
+        model_export.BASE_OVERRIDE = None
+        model_export.FBX_BINARY = True
         QtWidgets.QApplication.restoreOverrideCursor()
         main.mark_exported()
         main.statusBar().showMessage(f"Exported {len(targets)} file(s): {targets[0][0]}" +
@@ -3119,6 +3308,7 @@ class OutlinerPanel(QtWidgets.QWidget):
         b = QtWidgets.QPushButton("LODs and collision…  (Ctrl+Shift+L)")
         b.setToolTip("Make LODs, change their triangle shares and export them")
         b.clicked.connect(main.show_lods)
+        self.lod_button = b
         ll.addWidget(b)
         lay.addWidget(self.lod_box)
         self._group = QtWidgets.QButtonGroup(self)
@@ -3134,6 +3324,12 @@ class OutlinerPanel(QtWidgets.QWidget):
                 w.deleteLater()
         st = getattr(self.main, "lod_state", None)
         if not st:
+            self.lod_button.setText("LODs and collision…  (Ctrl+Shift+L)")
+            if getattr(self.main.viewer.model, "skeleton", None) is not None:
+                self.lod_button.setText("Collision…  (Ctrl+Shift+L)")
+                self.lod_info.setText("Animated model: no LODs here – Unreal makes skeletal-mesh LODs itself. "
+                                      "The button below makes collision.")
+                return
             self.lod_info.setText("No LODs yet. Make them with the button below – or open an FBX with LODs "
                                   "(…_LODs.fbx, objects named …_LOD0, _LOD1 …).")
             return
@@ -3162,6 +3358,7 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:                                   # noqa: BLE001
             pass
         model3d.MAX_TEXTURE = int(self.settings.value("max_texture", 4096))
+        model3d.LOAD_ANIMATION = self.settings.value("anim_open", "animated") != "still"
         meshcheck.CACHE_LIMIT = int(self.settings.value("check_cache_mb", 1024)) * 1024 ** 2
         self.setWindowTitle(f"{APP_NAME} {VERSION}")
         self.resize(1400, 860)
@@ -3291,6 +3488,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.check_bar.hide()
         self.split.setStretchFactor(1, 1)
         lay.addWidget(self.split, 1)
+        import anim3d
+        self.anim_bar = anim3d.make_bar(self)              # play animated 3D models (shown only for them)
+        lay.addWidget(self.anim_bar)
         lay.addWidget(self.transport)
         self.setCentralWidget(central)
 
@@ -3327,6 +3527,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_sessions.setMenu(self.sessions_menu)
         self.btn_sessions.hide()
         sb.addPermanentWidget(self.btn_sessions, 0)      # stays visible while messages are shown
+        import worktime
+        self.worktime = worktime.Tracker(self)           # work time per sequence / model, carried on next time
+        self.lbl_worktime = worktime.TimeLabel(self, self.worktime)
+        sb.addPermanentWidget(self.lbl_worktime, 0)
+        self.btn_perf = QtWidgets.QToolButton()
+        self.btn_perf.setText("📊")
+        self.btn_perf.setCheckable(True)
+        self.btn_perf.setAutoRaise(True)
+        self.btn_perf.setToolTip("Performance: RAM, CPU, GPU, disk – and Purge memory (Ctrl+Shift+U)")
+        self.btn_perf.toggled.connect(self.toggle_perf)
+        sb.addPermanentWidget(self.btn_perf, 0)
+        if self.settings.value("perf_on", "false") in (True, "true"):
+            QtCore.QTimer.singleShot(0, lambda: self.toggle_perf(True))
         hb.addWidget(self.status_px, 2)
         hb.addWidget(self.status_info, 3)
         sb.addWidget(self.status_box, 1)
@@ -3512,6 +3725,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.grade_menu = QtWidgets.QMenu(self)
         self.grade_menu.addAction("Grade settings…").triggered.connect(self.show_grade)
         self.grade_menu.addAction("Switch off / on\tCtrl+G").triggered.connect(self.toggle_grade)
+        self.act_sepia = self.grade_menu.addAction("Sepia")
+        self.act_sepia.setCheckable(True)
+        self.act_sepia.setToolTip("Quick sepia: brown-toned black and white (the amount: Sepia in Grade settings)")
+        self.act_sepia.triggered.connect(self.toggle_sepia)
+        self.grade_menu.aboutToShow.connect(
+            lambda: self.act_sepia.setChecked(self.grade.on and self.grade.sepia > 0))
+        self.grade_menu.setToolTipsVisible(True)
         self.grade_menu.addSeparator()
         self.grade_menu.addAction("Reset (no colour adjust)…").triggered.connect(
             lambda: self.grade.is_identity() or QtWidgets.QMessageBox.question(
@@ -3711,6 +3931,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cb_proxy.setCurrentIndex({1: 0, 2: 1, 4: 2, 8: 3}.get(self.cache.proxy, 0))
         self.cb_proxy.currentIndexChanged.connect(self.on_proxy)
         tb2.addWidget(self.cb_proxy)
+        self.ck_full_paused = QtWidgets.QCheckBox("Full when paused")
+        self.ck_full_paused.setToolTip("Play at the Proxy size, but show the stopped frame at full resolution\n"
+                                       "(read again from the file – a moment after stopping or scrubbing).\n"
+                                       "Only does something when Proxy is not Full.")
+        self.ck_full_paused.setChecked(self.settings.value("full_paused", "false") in (True, "true"))
+        self.ck_full_paused.toggled.connect(self.on_full_paused)
+        tb2.addWidget(self.ck_full_paused)
+        self._full = None                    # (key, FrameData): the paused frame at full resolution
+        self._full_want = None
+        self._full_sig = _FullSignal()
+        self._full_sig.done.connect(self._full_loaded)
+        self._full_timer = QtCore.QTimer(self)
+        self._full_timer.setSingleShot(True)
+        self._full_timer.setInterval(180)    # scrubbing stays at proxy speed; the full frame comes when it rests
+        self._full_timer.timeout.connect(self._full_request)
 
         # RAM cache and threads live in the Settings window (set once, not while viewing)
         self.sp_ram = QtWidgets.QDoubleSpinBox()
@@ -3861,17 +4096,21 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("Ctrl+;", lambda: self._toggle_overlay("guides_on"))
         sc("Ctrl+L", self.toggle_guides_lock)
         sc("I", self.set_in)
+        sc("Alt+O", lambda: self._anim_on() and self.anim_bar.set_out())
         sc("O", lambda: self.toggle_outliner(not self.outliner.isVisible()) if self.viewer.model is not None
            else self.set_out())                  # 3D: the Outliner; images: out point
         sc("Alt+X", self.clear_in_out)
-        sc("Shift+I", lambda: self.seq and self.goto(self.play_range_full()[0]))
-        sc("Shift+O", lambda: self.seq and self.goto(self.play_range_full()[1]))
+        sc("Shift+I", lambda: self.anim_bar.goto_in_out(False) if self._anim_on() else
+           (self.seq and self.goto(self.play_range_full()[0])))
+        sc("Shift+O", lambda: self.anim_bar.goto_in_out(True) if self._anim_on() else
+           (self.seq and self.goto(self.play_range_full()[1])))
         sc("Ctrl+Shift+F", lambda: self.seq_b is not None and self.set_freeze("b", self.freeze_b is None))
         sc("PgUp", lambda: self.cycle_layer(-1))
         sc("PgDown", lambda: self.cycle_layer(1))
         sc("Space", lambda: self.toggle_play(1))
         sc("Shift+Space", lambda: self.toggle_play(-1))
-        sc("Ctrl+M", lambda: self.seq and self.edit_marker_at(self.cur))
+        sc("Ctrl+M", lambda: self.anim_bar.edit_marker() if self._anim_on() else
+           (self.seq and self.edit_marker_at(self.cur)))
         sc("Alt+Left", lambda: self.jump_marker(-1))
         sc("Alt+Right", lambda: self.jump_marker(1))
         sc("Left", lambda: self.step(-1))
@@ -3899,7 +4138,12 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("Ctrl+B", lambda: self.drop_to_origin() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+X", lambda: self.show_textures() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+L", lambda: self.show_lods() if self.viewer.model is not None else None)
+        sc("Ctrl+Shift+W", lambda: self.auto_uv() if self.viewer.model is not None else None)
+        sc("Ctrl+Shift+J", lambda: self.bake_textures() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+T", lambda: self.show_turntable() if self.viewer.model is not None else None)
+        sc("Ctrl+Shift+R", lambda: self.show_record() if self.viewer.model is not None else None)
+        sc("Ctrl+Shift+U", lambda: self.toggle_perf())
+        sc("Ctrl+Alt+P", self.purge_memory)
         sc("Ctrl+Shift+P", lambda: self.show_asset_preview() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+E", lambda: self._lit("saveview", lambda: exporter.save_3d_view(self))
            if self.viewer.model is not None else None)
@@ -3926,7 +4170,8 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("K", lambda: self.set_gizmo_mode("measure"))
         sc("Shift+P", lambda: self.show_pivot_grid() if self.viewer.model is not None else None)
         sc("Insert", lambda: self.toggle_pivot_only() if self.viewer.model is not None else None)
-        sc("V", lambda: self.btn_snap_vertex.toggle() if self.viewer.model is not None else None)
+        sc("V", lambda: self.btn_snap_vertex.toggle() if self.viewer.model is not None and self.btn_snap.isEnabled()
+           else None)
         sc("Escape", self.measure_escape)
         sc("Return", lambda: self.measure_finish() if self.viewer.model is not None else None)
         sc("Enter", lambda: self.measure_finish() if self.viewer.model is not None else None)
@@ -4143,6 +4388,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_tex3d.setToolTip("Show textures (T); the list next to it chooses which map –\n"
                                   "or a UV checker (large / medium / small) to see stretching and seams")
         self.act_tex3d.toggled.connect(self._apply_3d)
+        self.act_tex3d.toggled.connect(lambda _on: setattr(self, "_tex_on_by_pbr", False))   # your own choice stays
         self.cb_map3d = QtWidgets.QComboBox()
         self.cb_map3d.setToolTip("Which texture map of the model is shown: base colour, normal, roughness ...")
         self.cb_map3d.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -4151,6 +4397,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cb_map3d.currentIndexChanged.connect(self._apply_3d)
         self.act_map3d = tb.addWidget(self.cb_map3d)
         self.cb_uvset3d = QtWidgets.QComboBox()
+        self.cb_uvset3d.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)   # names like "UV 1 (new · baked)"
         self.cb_uvset3d.setToolTip("Which UV set the textures (and the UV checker) use – e.g. UV 2 is often\n"
                                    "the lightmap UV in Unreal Engine")
         self.cb_uvset3d.activated.connect(lambda *_: self.set_uv_set(self.cb_uvset3d.currentData() or 0))
@@ -4289,6 +4536,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_uv.setToolTip("Show the UV map next to the model: islands, overlaps, wire, checker;\n"
                                "drag the bar between them to change the sizes")
         self.act_uv.toggled.connect(self.toggle_uv_panel)
+        self.act_autouv = tb.addAction("Auto UV")
+        self.act_autouv.setToolTip("Unwrap the model (or the selected objects) automatically: new UVs – smart\n"
+                                   "projection or xatlas, packed into the UV square (Ctrl+Shift+W)")
+        self.act_autouv.triggered.connect(self.auto_uv)
+        self.act_bake = tb.addAction("Bake")
+        self.act_bake.setToolTip("Bake the textures from one UV set to another (e.g. onto the UV 2 Auto UV made):\n"
+                                 "every map, exact; normal maps turned into the new tangent frame (Ctrl+Shift+J)")
+        self.act_bake.triggered.connect(self.bake_textures)
         b = QtWidgets.QToolButton()
         b.setText("Save view")
         b.setToolTip("Save the 3D view as a PNG / JPEG image, up to 4× the window size, optionally with a\n"
@@ -4305,6 +4560,8 @@ class MainWindow(QtWidgets.QMainWindow):
         m_sv.addSeparator()
         m_sv.addAction("Asset preview…\tCtrl+Shift+P").triggered.connect(self.show_asset_preview)
         m_sv.addAction("Turntable…\tCtrl+Shift+T").triggered.connect(self.show_turntable)
+        m_sv.addAction("Record the view (animation → video / pictures)…\tCtrl+Shift+R").triggered.connect(
+            self.show_record)
         b.setMenu(m_sv)
         # in the top bar, right after Export (shown in 3D only)
         acts = self.tb_main.actions()
@@ -4657,15 +4914,27 @@ class MainWindow(QtWidgets.QMainWindow):
         if data:
             self._map3d_prev = self.cb_map3d.currentIndex()
             r.map_name, r.tex_chan = data
+        elif not self.pbr3d and r.map_name == pbr.PBR_KEY:
+            # a model without maps (empty list): the PBR choice must not stay behind, or Textures on
+            # would light the model with PBR again although the PBR button is off
+            r.map_name, r.tex_chan = "", -1
+        # PBR with the UV checker (or a picture) picked in the list: lit by PBR, with it as the base colour
+        choice = data[0] if data else ""
+        r.pbr_base_map = choice if (self.pbr3d and choice.startswith((view3d.CHECKER_PREFIX,
+                                                                    view3d.PICTURE_PREFIX))) else None
+        # PBR on: Textures only switches the maps (and the checker) on / off – PBR itself stays on
+        r.pbr_maps_off = bool(self.pbr3d and not self.act_tex3d.isChecked())
         if self.pbr3d:
-            r.map_name, r.tex_chan = pbr.PBR_KEY, -1          # PBR button: all maps; the list waits meanwhile
+            r.use_textures = True
+            r.map_name, r.tex_chan = pbr.PBR_KEY, -1          # PBR button: all maps
             # picking the checker or a picture shows it; Textures can still be switched off afterwards
-            if picked and r.map_name.startswith((view3d.CHECKER_PREFIX, view3d.PICTURE_PREFIX)) and not r.use_textures:
+            if picked and choice.startswith((view3d.CHECKER_PREFIX, view3d.PICTURE_PREFIX)) and \
+                    not self.act_tex3d.isChecked():
                 self.act_tex3d.blockSignals(True)
                 self.act_tex3d.setChecked(True)          # picking the checker shows it
                 self.act_tex3d.blockSignals(False)
-                r.use_textures = True
-        self.cb_map3d.setEnabled(r.use_textures and self.cb_map3d.count() > 1 and not self.pbr3d)
+                r.pbr_maps_off = False
+        self.cb_map3d.setEnabled(self.act_tex3d.isChecked() and self.cb_map3d.count() > 1)   # PBR: the checker too
         self.btn_pbr3d.blockSignals(True)
         self.btn_pbr3d.setChecked(self.pbr3d and r.use_textures)
         self.btn_pbr3d.blockSignals(False)
@@ -4692,6 +4961,30 @@ class MainWindow(QtWidgets.QMainWindow):
         w.show()
         w.raise_()
         w.activateWindow()
+
+    def _place_tool_window(self, w, key):
+        """Tool windows of the top bar (Overlays, Any of 27 box points, LODs and collision, Grade, NaN / fireflies, Flicker, Scopes, Notes, Draw, Burn-in; not Metadata,
+        which would cover its own fields drawn in that corner):
+        the first time in the top-left corner of the view (like PBR settings); moved elsewhere, they open there
+        the next time."""
+        if getattr(w, "_placed", False):
+            return
+        w._placed = True
+        saved = self.settings.value(f"win_pos_{key}", None)
+        pos = None
+        if saved:
+            try:
+                x, y = (int(v) for v in str(saved).split(","))
+                pos = QtCore.QPoint(x, y)
+                if QtGui.QGuiApplication.screenAt(pos + QtCore.QPoint(40, 20)) is None:
+                    pos = None                                   # that screen is gone
+            except ValueError:
+                pos = None
+        if pos is None:                                  # the view starts right of the Outliner when it is open
+            pos = self.viewer.mapToGlobal(QtCore.QPoint(12, 12))
+        w.move(pos)
+        w._pos_saver = _PosSaver(self.settings, f"win_pos_{key}", w)
+        w.installEventFilter(w._pos_saver)
 
     def _place_pbr_window(self, w):
         """Where it was left last time; the first time: the top-left corner of the 3D view."""
@@ -5033,6 +5326,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def set_gizmo_mode(self, mode):
         if self.viewer.model is None:
             return
+        if mode in ("move", "rotate", "scale") and getattr(self.viewer.model, "skeleton", None) is not None:
+            self.statusBar().showMessage("Animated model: Move / Rotate / Scale are off – the animation places the "
+                                         "parts again on every frame", 6000)
+            mode = "select"
         r = self.viewer.r3d
         if mode not in ("move", "rotate") and getattr(self, "pivot_only", False):
             self.pivot_only = False
@@ -5069,6 +5366,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # the shortcut is only written in the menu (\t): a real one here would clash with the window's own
         hdr = menu.addAction(f"Pivot – {who}")
         hdr.setEnabled(False)
+        locked = getattr(m, "skeleton", None) is not None       # animated: the skeleton places the mesh
+        first = len(menu.actions())
         for key, label in model_export.PIVOTS:
             a = menu.addAction("    " + label)
             a.triggered.connect(lambda _=False, k=key: self.set_pivot(k))
@@ -5082,6 +5381,12 @@ class MainWindow(QtWidgets.QMainWindow):
         a.triggered.connect(self.move_to_origin)
         a = menu.addAction(f"Drop to origin – {who}  (pivot to the bottom, move to 0, 0, 0, reset transforms)\tCtrl+B")
         a.triggered.connect(self.drop_to_origin)
+        if locked:
+            for x in menu.actions()[first:]:
+                if not x.isSeparator():
+                    x.setEnabled(False)
+            note = menu.addAction("    (off for animated models – the animation places the mesh)")
+            note.setEnabled(False)
         a = menu.addAction("Show pivots\tP")
         a.setCheckable(True)
         a.setChecked(self.show_pivots)
@@ -5097,7 +5402,8 @@ class MainWindow(QtWidgets.QMainWindow):
         nmiss = sum(len(getattr(mt, "missing", {})) for mt in m.materials)
         menu.addAction("Textures…  (find missing, set maps)" + (f"  –  {nmiss} missing" if nmiss else "")
                        + "\tCtrl+Shift+X").triggered.connect(self.show_textures)
-        menu.addAction("LODs and collision…  (for Unreal, Unity …)\tCtrl+Shift+L").triggered.connect(self.show_lods)
+        menu.addAction(("Collision…  (animated model: no LODs)" if getattr(m, "skeleton", None) is not None else
+                        "LODs and collision…  (for Unreal, Unity …)") + "\tCtrl+Shift+L").triggered.connect(self.show_lods)
         menu.addAction("Convert a folder of 3D models…").triggered.connect(self.show_convert)
 
 
@@ -5157,9 +5463,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pbr3d = (not self.pbr3d) if on is None else bool(on)
         self.settings.setValue("map3d_pbr", self.pbr3d)
         if self.pbr3d and not self.act_tex3d.isChecked():
+            self._tex_on_by_pbr = True                  # PBR turned Textures on – PBR off turns them off again
             self.act_tex3d.blockSignals(True)
             self.act_tex3d.setChecked(True)
             self.act_tex3d.blockSignals(False)
+        elif not self.pbr3d and getattr(self, "_tex_on_by_pbr", False):
+            self._tex_on_by_pbr = False
+            if self.act_tex3d.isChecked():
+                self.act_tex3d.blockSignals(True)
+                self.act_tex3d.setChecked(False)
+                self.act_tex3d.blockSignals(False)
+        elif self.pbr3d:
+            self._tex_on_by_pbr = False
         self._apply_3d()
         self.statusBar().showMessage("PBR: all maps, lit by " + self.viewer.r3d.pbr.env_name
                                      if self.pbr3d else "PBR off – the list shows one map", 2500)
@@ -5233,6 +5548,11 @@ class MainWindow(QtWidgets.QMainWindow):
         a.setCheckable(True)
         a.setChecked(pb.ground)
         a.triggered.connect(lambda on: self._pbr_set(ground=on))
+        a = m.addAction("    Ground floor seen in the HDRI (off: shadow only)")
+        a.setCheckable(True)
+        a.setChecked(pb.ground_floor)
+        a.setEnabled(pb.ground)
+        a.triggered.connect(lambda on: self._pbr_set(ground_floor=on))
         m.addSection("Light (HDRI)")
         grp = QtGui.QActionGroup(m)
         for name, path in [("Studio (built in)", "")] + [(os.path.basename(p_), p_) for p_ in pbr.recent_hdris(self.settings)]:
@@ -5316,7 +5636,19 @@ class MainWindow(QtWidgets.QMainWindow):
         r.pivot_marks = marks
         self.viewer.update()
 
+    def _anim_locked(self):
+        """Animated model: pivots, Move to 0, 0, 0 and Drop to origin are off – the skeleton places the mesh on
+        every frame, so such changes would not stay. True (with a note) when locked."""
+        m = self.viewer.model
+        if m is not None and getattr(m, "skeleton", None) is not None:
+            self.statusBar().showMessage("Animated model: pivot changes, Move to 0, 0, 0 and Drop to origin are off – "
+                                         "the animation places the mesh on every frame", 6000)
+            return True
+        return False
+
     def set_pivot(self, which):
+        if self._anim_locked():
+            return
         self.lod_back_to_base()
         m = self.viewer.model
         r = self.viewer.r3d
@@ -5350,6 +5682,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def toggle_pivot_only(self, on=None):
         """Insert: the Move gizmo moves only the pivot (the geometry stays); Shift+click on the model
         puts the pivot on that point (snapping to corners)."""
+        if on is not False and not getattr(self, "pivot_only", False) and self._anim_locked():
+            return
         if self.viewer.model is None:
             return
         self.pivot_only = (not getattr(self, "pivot_only", False)) if on is None else bool(on)
@@ -5369,6 +5703,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def pivot_to_point(self, x, y):
         """Shift+click while moving the pivot by hand: the pivot goes to that point of the model."""
+        if self._anim_locked():
+            return
         hit = self._measure_point(x, y)
         if hit is None:
             self.statusBar().showMessage("Shift+click on the model to put the pivot there", 3000)
@@ -5426,11 +5762,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def show_pivot_grid(self):
         """Shift+P: a small window with the 27 points of the bounding box (corners, edge middles, face
         centres, centre) – a click puts the pivot there, for the selected objects or the whole model."""
+        if self._anim_locked():
+            return
         if self.viewer.model is None:
             return
         dlg = getattr(self, "_pivot_grid", None)
         if dlg is None:
             dlg = self._pivot_grid = PivotGridDialog(self)
+            self._place_tool_window(dlg, "pivot_grid")
         dlg.mark()
         dlg.show()
         dlg.raise_()
@@ -5440,6 +5779,8 @@ class MainWindow(QtWidgets.QMainWindow):
         """Ctrl+B: pivot to the lowest point (centre of the base), move to 0, 0, 0 and reset the transforms
         (the object's own axes become the world axes) – for the selected objects (each), else the whole model.
         One step for Undo."""
+        if self._anim_locked():
+            return
         self.lod_back_to_base()
         m = self.viewer.model
         if m is None:
@@ -5492,6 +5833,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def move_to_origin(self):
         """Move the whole model (or each selected object) so its pivot is at 0, 0, 0."""
+        if self._anim_locked():
+            return
         self.lod_back_to_base()
         m = self.viewer.model
         grp, note = self._move_groups()
@@ -5561,6 +5904,12 @@ class MainWindow(QtWidgets.QMainWindow):
         m = self.viewer.model
         if m is None:
             return
+        if getattr(m, "skeleton", None) is not None:      # animated: only fixes that keep every vertex
+            which = [w for w in which if w not in ("smallparts", "unused")]
+            if not which:
+                self.statusBar().showMessage("Animated model: fixes that remove vertices are off", 5000)
+                return
+            self.anim_bar.go_rest("Fix")
         idx = sorted(self.sel_meshes) if self.sel_meshes else list(range(len(m.meshes)))
         snap = {i: meshfix.snapshot(m.meshes[i]) for i in idx}
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
@@ -5594,6 +5943,213 @@ class MainWindow(QtWidgets.QMainWindow):
         who = "" if not self.sel_meshes else f" ({self.sel_name})"
         self.statusBar().showMessage(f"Fixed{who}: {text} – Ctrl+Z undoes, Model ▸ Export… saves", 8000)
 
+    def _refresh_uv_sets(self, pick=None):
+        """The UV set list after the UVs changed; pick: the set to show (None keeps the one shown)."""
+        m = self.viewer.model
+        n_sets = meshcheck.uv_set_count(m)
+        cur = self.viewer.r3d.uv_set if pick is None else pick
+        cur = max(0, min(cur, n_sets - 1))
+        self.cb_uvset3d.blockSignals(True)
+        self.cb_uvset3d.clear()
+        for k in range(n_sets):
+            self.cb_uvset3d.addItem(meshcheck.uv_set_label(m, k), k)
+        self.cb_uvset3d.setCurrentIndex(cur)
+        self.cb_uvset3d.blockSignals(False)
+        self.act_uvset3d.setVisible(n_sets > 1)
+        self.set_uv_set(cur)
+
+    def auto_uv(self):
+        """Auto UV: unwrap the selected objects (or the whole model) – one Undo step."""
+        import uvunwrap
+        m = self.viewer.model
+        if m is None or not self.viewer.r3d:
+            self.statusBar().showMessage("Auto UV works on 3D models – open one first", 4000)
+            return
+        self.lod_back_to_base()
+        d = uvunwrap.make_dialog(self)
+        if d.exec() != QtWidgets.QDialog.Accepted:
+            return
+        o = d.options()
+        if getattr(m, "skeleton", None) is not None:
+            self.anim_bar.go_rest("Auto UV")
+        idx = sorted(self.sel_meshes) if (o["what"] == "selected" and self.sel_meshes) else list(range(len(m.meshes)))
+        if o["layout"] == "each":
+            groups = [[i for i in ix if i in idx] for _n, ix, _t in self.objects_panel.groups]
+            groups = [g for g in groups if g]
+            rest = sorted(set(idx) - {i for g in groups for i in g})
+            groups += [[i] for i in rest]
+        else:
+            groups = [idx]
+        snap, skins = uvunwrap.snapshot(m, idx)
+        try:
+            n_isl, added, changes = self._run_busy(
+                "Auto UV", "Unwrapping and packing the islands …",
+                lambda: uvunwrap.unwrap_groups(m, groups, method=o["method"], angle=o["angle"], pad_px=o["pad"],
+                                               res=o["res"], quality=o["quality"], target=o["target"], defer=True))
+            uvunwrap.apply_changes(changes)
+        except Exception as ex:                          # noqa: BLE001
+            uvunwrap.restore(m, snap, skins)
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"Auto UV failed (nothing was changed):\n{ex}")
+            return
+        self.edit_undo.append(("uv", snap, skins, dict(getattr(m, "uv_labels", {}) or {})))
+        meth = "xatlas" if o["method"] == "xatlas" and uvunwrap.HAVE_XATLAS else "smart projection"
+        what = "new UV set" if o["target"] == "add" else "UV 1 replaced"
+        who_ = "" if len(idx) == len(m.meshes) else f", {self.sel_name or f'{len(idx)} meshes'}"
+        m.uv_changes = list(getattr(m, "uv_changes", []) or []) + [
+            f"Auto UV ({meth}, {what}{who_}): {n_isl} islands"]
+        self._after_geom_change()
+        new_set = 0
+        if o["target"] == "add":
+            new_set = max(len(getattr(m.meshes[i], "uv_list", []) or []) for i in idx) - 1
+        labels = dict(getattr(m, "uv_labels", {}) or {})
+        labels[new_set] = "Auto UV"
+        m.uv_labels = labels
+        # a new set (lightmap UVs): the textures keep using the set shown so far; UV 1 replaced: shown
+        self._refresh_uv_sets(None if o["target"] == "add" else 0)
+        has_tex = any((mt.maps or mt.texture is not None) for mt in m.materials)
+        if not has_tex:                                  # nothing else to see the UVs with: the checker
+            k = self.cb_map3d.findText(view3d.CHECKER_PREFIX)
+            if k >= 0:
+                if not self.act_tex3d.isChecked():
+                    self.act_tex3d.setChecked(True)
+                self.cb_map3d.setCurrentIndex(k)
+                self._apply_3d()
+        if not self.act_uv.isChecked():
+            self.act_uv.setChecked(True)
+        elif self.uv_panel.isVisible():
+            self.uv_panel.run()
+        who = "" if len(idx) == len(m.meshes) else f" ({self.sel_name or f'{len(idx)} meshes'})"
+        tip = (f" – shown: UV {self.viewer.r3d.uv_set + 1}; pick UV {new_set + 1} in the UV list (or UV checker) to "
+               "see the new ones" if o["target"] == "add" and self.viewer.r3d.uv_set != new_set else "")
+        self.statusBar().showMessage(f"Auto UV{who}: {n_isl} islands, {added} vertices split on seams – UV "
+                                     f"{new_set + 1}{tip}; Ctrl+Z undoes, Export saves", 12000)
+
+    def _run_busy(self, title, text, func):
+        """Run func beside the window (it keeps drawing and answering) behind a busy box; its result, or its
+        exception raised here."""
+        import threading
+        import time as _time
+        pd = QtWidgets.QProgressDialog(text, "", 0, 0, self)
+        pd.setWindowTitle(title)
+        pd.setCancelButton(None)
+        pd.setMinimumDuration(300)
+        pd.setWindowModality(QtCore.Qt.WindowModal)
+        box = {}
+
+        def work():
+            try:
+                box["res"] = func()
+            except Exception as ex:                      # noqa: BLE001
+                box["err"] = ex
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        while th.is_alive():
+            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 30)
+            _time.sleep(0.02)
+        pd.close()
+        if "err" in box:
+            raise box["err"]
+        return box["res"]
+
+    def bake_textures(self):
+        """Bake: the model's textures moved from one UV set to another – one Undo step."""
+        import bake
+        m = self.viewer.model
+        if m is None or not self.viewer.r3d:
+            self.statusBar().showMessage("Bake works on 3D models – open one first", 4000)
+            return
+        if meshcheck.uv_set_count(m) < 2:
+            QtWidgets.QMessageBox.information(
+                self, "Bake", "Bake moves the textures from one UV set to another – this model has one UV set.\n\n"
+                "Make new UVs first: Auto UV ▸ Write to: Add as a new UV set. Then Bake moves the textures onto them.")
+            return
+        self.lod_back_to_base()
+        d = bake.make_dialog(self)
+        if d.exec() != QtWidgets.QDialog.Accepted:
+            return
+        o = d.options()
+        snap = bake.snapshot(m)
+        pd = QtWidgets.QProgressDialog("Baking …", "Cancel", 0, 1000, self)
+        pd.setWindowTitle("Bake")
+        pd.setMinimumDuration(0)
+        pd.setWindowModality(QtCore.Qt.WindowModal)
+        pd.setValue(0)
+        import threading
+        import time as _time
+        state = {"f": 0.0, "text": "", "done": False, "err": None, "res": None, "cancel": False}
+
+        class _Cancelled(Exception):
+            pass
+
+        def prog(i, n, text):                            # called in the worker thread
+            state["f"] = float(i) / max(1, n)
+            state["text"] = text
+            if state["cancel"]:
+                raise _Cancelled()
+        pbr_ = self.viewer.r3d.pbr
+
+        def work():                                      # the heavy part runs beside the window
+            try:
+                baked_ = bake.transfer(m, o["src"], o["dst"], res=o["res"], pad_px=o["pad"],
+                                       dx_of=lambda mi: pbr_.normal_is_dx(m, mi), progress=prog)
+                state["text"] = ""
+                files_ = bake.save_maps(m, baked_, o["folder"])
+                state["res"] = (baked_, files_)
+            except _Cancelled:
+                state["err"] = "cancel"
+            except Exception as ex:                      # noqa: BLE001
+                state["err"] = ex
+            finally:
+                state["done"] = True
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        while not state["done"]:                         # the window keeps drawing and answering
+            QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 30)
+            if pd.wasCanceled():
+                state["cancel"] = True
+                pd.setLabelText("Stopping …")
+            else:
+                pd.setValue(min(999, int(state["f"] * 1000)))
+                pd.setLabelText(f"Baking {state['text']} …" if state["text"] else "Saving the textures …")
+            _time.sleep(0.02)
+        th.join()
+        if state["err"] is not None:
+            pd.close()
+            if state["err"] == "cancel":
+                self.statusBar().showMessage("Bake stopped – nothing was changed", 5000)
+            else:
+                QtWidgets.QMessageBox.warning(self, APP_NAME, f"Bake failed (nothing was changed):\n{state['err']}")
+            return
+        baked, files = state["res"]
+        try:
+            bake.apply(m, baked, o["dst"], make_first=o["first"])
+        except Exception as ex:                          # noqa: BLE001
+            bake.restore(m, snap)
+            pd.close()
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"Bake failed (nothing was changed):\n{ex}")
+            return
+        pd.close()
+        self.edit_undo.append(("bake", snap, dict(getattr(m, "uv_labels", {}) or {})))
+        labels = dict(getattr(m, "uv_labels", {}) or {})
+        if o["first"] and o["dst"] > 0:
+            labels[0], labels[o["dst"]] = "new · baked", "old"
+        else:
+            labels[o["dst"]] = "new · baked"
+            labels[o["src"]] = "old"
+        m.uv_labels = labels
+        n_maps = sum(len(v) for v in baked.values())
+        m.uv_changes = list(getattr(m, "uv_changes", []) or []) + [
+            f"Baked {n_maps} map(s) from UV {o['src'] + 1} to UV {o['dst'] + 1}"
+            + (" – now UV 1" if o["first"] and o["dst"] > 0 else "")]
+        self._after_geom_change()
+        self._refresh_uv_sets(0 if o["first"] else o["dst"])
+        self._fill_map_combo(m)
+        self._apply_3d()
+        where = (f"the new UVs are now UV 1 (the old ones moved to UV {o['dst'] + 1})" if o["first"] and o["dst"] > 0
+                 else f"the textures now use UV {o['dst'] + 1}")
+        self.statusBar().showMessage(f"Baked {n_maps} map(s) – {where}; PNG in {o['folder']} – Ctrl+Z undoes, "
+                                     "Export takes them along", 15000)
+
     def _after_geom_change(self):
         m = self.viewer.model
         n = len(m.meshes)
@@ -5612,6 +6168,30 @@ class MainWindow(QtWidgets.QMainWindow):
             if len(entry) > 3 and entry[3] is not None:
                 self.model_frame = np.array(entry[3])
             self._update_pivot_marks()
+            self.statusBar().showMessage("Undone", 3000)
+            return
+        if entry[0] == "bake":                             # Bake: the old textures and UV order back
+            import bake
+            bake.restore(self.viewer.model, entry[1])
+            if len(entry) > 2:
+                self.viewer.model.uv_labels = entry[2]
+            if getattr(self.viewer.model, "uv_changes", None):
+                self.viewer.model.uv_changes = self.viewer.model.uv_changes[:-1]
+            self._after_geom_change()
+            self._refresh_uv_sets(0)
+            self._fill_map_combo(self.viewer.model)
+            self._apply_3d()
+            self.statusBar().showMessage("Undone", 3000)
+            return
+        if entry[0] == "uv":                               # Auto UV: the old UVs (and vertices) back
+            import uvunwrap
+            uvunwrap.restore(self.viewer.model, entry[1], entry[2])
+            if len(entry) > 3:
+                self.viewer.model.uv_labels = entry[3]
+            if getattr(self.viewer.model, "uv_changes", None):
+                self.viewer.model.uv_changes = self.viewer.model.uv_changes[:-1]
+            self._after_geom_change()
+            self._refresh_uv_sets(0)
             self.statusBar().showMessage("Undone", 3000)
             return
         if entry[0] == "geom":                             # Check model ▸ Fix: put the meshes back
@@ -5701,6 +6281,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def show_checker_settings(self):
         if getattr(self, "_checker_dlg", None) is None:
             self._checker_dlg = checker.make_dialog(self, self.checker_changed)
+            self._place_tool_window(self._checker_dlg, "uv_checker")   # top-left of the view
         self._checker_dlg.show()
         self._checker_dlg.raise_()
         self._checker_dlg.activateWindow()
@@ -5722,6 +6303,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cb_uvset3d.setCurrentIndex(i)
         if not from_panel and self.uv_panel.isVisible():
             self.uv_panel.select_set(k)
+        if self.check_bar.isVisible():                   # the UV checks follow the set shown
+            self.check_bar.run(fresh=False)
         self.viewer.update()
 
     def _picture_index(self):
@@ -5985,6 +6568,38 @@ class MainWindow(QtWidgets.QMainWindow):
         import turntable
         turntable.show(self)
 
+    def toggle_perf(self, on=None):
+        """The performance panel (RAM, CPU, GPU, disk) in the top-right corner of the view."""
+        import perf
+        if getattr(self, "perf_panel", None) is None:
+            self.perf_panel = perf.PerfPanel(self)
+        on = (not self.perf_panel.isVisible()) if on is None else bool(on)
+        self.perf_panel.set_on(on)
+        self.btn_perf.blockSignals(True)
+        self.btn_perf.setChecked(on)
+        self.btn_perf.blockSignals(False)
+        self.settings.setValue("perf_on", on)
+
+    def purge_memory(self):
+        """Purge memory (as in After Effects): the frame caches are emptied and read again from the playhead."""
+        import perf
+        freed = perf.purge(self)
+        if self.cache_b is not None:
+            freed += self.cache_b.purge()
+        self.shown_index = -1
+        if self.seq is not None:
+            self.cache.set_playhead(self.cur)
+            self.show_current()
+        self.statusBar().showMessage(f"Purged: {freed / 1024 ** 2:.0f} MB of frames freed – reading again from "
+                                     "the current frame", 5000)
+
+    def show_record(self):
+        """Record the 3D view (an animated model's animation) as a video or picture sequence."""
+        if self.viewer.model is None:
+            return
+        import viewrec
+        viewrec.show(self)
+
     def show_model_now(self, model):
         """Show an already loaded model (asset previews of a folder)."""
         self.model_req += 1
@@ -5999,6 +6614,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer.set_overlay("")
         self.viewer.frame = None
         self.viewer.set_model(model)
+        self.anim_bar.set_model(model)
+        animated = getattr(model, "skeleton", None) is not None
+        for k in ("move", "rotate", "scale"):            # an animated model: the animation places the parts
+            b = self.gizmo_btns.get(k)
+            if b is not None:
+                b.setEnabled(not animated)
+        for w in [self.gizmo_btns[k] for k in ("move", "rotate", "scale") if k in self.gizmo_btns] + \
+                [self.btn_snap, self.cb_gizmo_axes]:      # (Snap and axes only serve Move / Rotate / Scale)
+            w.setEnabled(not animated)
+            w.setToolTip(w.toolTip().split("\n\n(off")[0] + ("\n\n(off for animated models – no Move / Rotate / Scale)"
+                                                                if animated else ""))
+        if animated and getattr(self, "pivot_only", False):
+            self.toggle_pivot_only(False)
+        if animated and self.gizmo.mode in ("move", "rotate", "scale"):
+            self.set_gizmo_mode("select")
         meshcheck.forget()
         if self.check_bar.isVisible():
             QtCore.QTimer.singleShot(0, lambda: self.check_bar.run(fresh=False))   # the panels follow the new model
@@ -6013,7 +6643,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cb_uvset3d.blockSignals(True)
         self.cb_uvset3d.clear()
         for k in range(n_sets):
-            self.cb_uvset3d.addItem(f"UV {k + 1}", k)
+            self.cb_uvset3d.addItem(meshcheck.uv_set_label(model, k), k)
         self.cb_uvset3d.blockSignals(False)
         self.viewer.r3d.uv_set = 0
         self.act_uvset3d.setVisible(n_sets > 1)
@@ -6058,9 +6688,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.budget_open = None
             try:
                 import budget
-                self.xform_open = budget.xform_snapshot(model, self.objects_panel.groups, self.obj_pivots,
-                                                        {n: np.array(self._obj_frame(n, ix)) for n, ix, _t in
-                                                         self.objects_panel.groups})
+                import anim3d
+                with anim3d.at_rest(model):               # compared later in the rest pose too
+                    self.xform_open = budget.xform_snapshot(model, self.objects_panel.groups, self.obj_pivots,
+                                                            {n: np.array(self._obj_frame(n, ix)) for n, ix, _t in
+                                                             self.objects_panel.groups})
             except Exception:                             # noqa: BLE001
                 self.xform_open = None
             self.pivot_open = (np.array(self.model_pivot, np.float64),
@@ -6153,6 +6785,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 ("Units", self._effective_units()[1].replace("Units: ", "")),
                 ("Up axis", m.up_axis + ("  (shown Z-up)" if self.viewer.r3d.z_up else "")),
                 ("File size", _fmt_size(fsize)), ("Loaded in", f"{m.load_ms:.0f} ms"),
+                *([("Animation", ", ".join(f"{a.name} ({a.duration:.2f} s)" for a in m.skeleton.anims))]
+                  if getattr(m, "skeleton", None) is not None and m.skeleton.anims else []),
+                *([("Animation", f"{m.anim_skipped} take(s) – not read (opened as Still)")]
+                  if getattr(m, "anim_skipped", 0) else []),
                 ("File", m.path)]
         mats = [f"{x.name}" + (f"  –  {', '.join(x.maps)}" if x.maps else "  –  no textures") for x in m.materials[:12]]
         esc = lambda t: (t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
@@ -6629,6 +7265,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if dlg is None:
             dlg = self._pixel_dlg = pixelcheck.make_dialog(self, QtCore, QtWidgets, QtGui)
+            self._place_tool_window(dlg, "pixel")
         dlg._fill()
         dlg.show()
         dlg.raise_()
@@ -6646,6 +7283,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if dlg is None:
             dlg = self._flicker_dlg = flicker.make_dialog(self, QtCore, QtWidgets, QtGui)
+            self._place_tool_window(dlg, "flicker")
         dlg.show()
         dlg.raise_()
         self._sync_window_buttons()
@@ -6710,6 +7348,7 @@ class MainWindow(QtWidgets.QMainWindow):
         p = getattr(self, "_burn_panel", None)
         if p is None:
             p = self._burn_panel = burnin.make_panel(self)
+            self._place_tool_window(p, "burnin")
             p.setModal(False)
         p.show()
         p.raise_()
@@ -6767,6 +7406,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if dlg is None:
             dlg = self._scopes_win = scopes.make_window(self, QtCore, QtWidgets, QtGui)
+            self._place_tool_window(dlg, "scopes")
         dlg.show()
         dlg.raise_()
         dlg._sig = None
@@ -6918,6 +7558,7 @@ class MainWindow(QtWidgets.QMainWindow):
         p = getattr(self, "_overlay_panel", None)
         if p is None:
             p = self._overlay_panel = overlays.OverlayPanel(self)
+            self._place_tool_window(p, "overlays")
         p.load()
         p.show()
         p.raise_()
@@ -6927,6 +7568,7 @@ class MainWindow(QtWidgets.QMainWindow):
         p = getattr(self, "_grade_panel", None)
         if p is None:
             p = self._grade_panel = gradelib.GradePanel(self)
+            self._place_tool_window(p, "grade")
         p.load()
         p.show()
         p.raise_()
@@ -6949,6 +7591,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self.show_grade()
             return
         self.toggle_grade()
+
+    def toggle_sepia(self):
+        """Quick sepia on / off (full strength; the slider in Grade settings sets less)."""
+        g = self.grade
+        g.sepia = 0.0 if (g.on and g.sepia > 0) else 1.0
+        if g.sepia > 0:
+            g.on = True
+        if getattr(self, "_grade_panel", None):
+            self._grade_panel.load()
+        self.grade_changed()
+        self.statusBar().showMessage("Sepia " + ("on" if g.sepia > 0 else "off"), 2000)
 
     def reset_grade(self):
         self.grade.reset()
@@ -7094,6 +7747,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._apply_3d_settings()
         cb_bg.activated.connect(bg_chosen)
         form.addRow("Background", cb_bg)
+        cb_anim = QtWidgets.QComboBox()
+        cb_anim.addItem("Animated  (default)", "animated")
+        cb_anim.addItem("Still", "still")
+        cb_anim.setCurrentIndex(1 if s.value("anim_open", "animated") == "still" else 0)
+        cb_anim.activated.connect(lambda _i: self.set_anim_open(cb_anim.currentData(), dlg))
+        form.addRow("Animated models", cb_anim)
+        form.addRow("", note("Animated: the animation bar (play, takes, root motion). Still: the animation is not "
+                             "read – the model in its rest pose, like any still model.<br>Also in the arrow of Open…"))
         form.addRow("", note("Behind the model in the 3D view and in Save view (unless transparent)."))
         # largest texture
         cb_tex = QtWidgets.QComboBox()
@@ -7499,6 +8160,7 @@ class MainWindow(QtWidgets.QMainWindow):
         m.addSeparator()
         m.addAction("Clear list").triggered.connect(lambda: self.settings.setValue("recent", []))
         m.addSeparator()
+        self._add_anim_open_menu(m)
         a = m.addAction("Convert a folder of 3D models…")
         a.setToolTip("Every model in a folder to another format at once (FBX, OBJ, GLB, glTF, USD), with the same\n"
                      "pivots, units and axes; optionally the simple fixes; a report of what worked")
@@ -7760,6 +8422,25 @@ class MainWindow(QtWidgets.QMainWindow):
         m = self.viewer.model
         return os.path.dirname(m.path) if m is not None else None
 
+    def _ask_source(self, title, model_text, disk_text="A texture file on disk…"):
+        """3D: work on the open model's textures, or on any picture from the disk? 'model' / 'disk' / None."""
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setText(f"{title}: which textures?")
+        b_model = box.addButton(model_text, QtWidgets.QMessageBox.AcceptRole)
+        b_disk = box.addButton(disk_text, QtWidgets.QMessageBox.ActionRole)
+        box.addButton(QtWidgets.QMessageBox.Cancel)
+        box.setDefaultButton(b_model)
+        box.exec()
+        c = box.clickedButton()
+        return "model" if c is b_model else "disk" if c is b_disk else None
+
+    def _pick_texture_file(self, title):
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, title, self._model_dir() or self.settings.value("last_dir", ""),
+            f"Images ({IMG_PATTERNS});;All (*)")
+        return p or None
+
     def show_tile_dialog(self):
         import tiling
         dlg = getattr(self, "_tile_dlg", None)
@@ -7769,7 +8450,20 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         sources, current = [], 0
         model = self.viewer.model
+        disk = None
         if model is not None:
+            pick = self._ask_source("Tileable texture", "This model's textures")
+            if pick is None:
+                return
+            if pick == "disk":
+                disk = self._pick_texture_file("Tileable texture – choose a picture")
+                if not disk:
+                    return
+        if disk:
+            lay = packing.layout_for_file(disk)
+            sources = [(os.path.basename(disk), lambda: tiling.load(disk), list(lay["slots"]) if lay else None,
+                        lay["suffix"] if lay else None)]
+        elif model is not None:
             want = None
             uv = getattr(self, "uv_panel", None)
             try:
@@ -7870,12 +8564,32 @@ class MainWindow(QtWidgets.QMainWindow):
             match = [l for l in packing.all_layouts() if l["name"] == self.packing["name"]]
             self.set_packing(match[0] if match else None)
 
+    def _model_texture_choice(self, title):
+        """A texture file of the open model, picked from a list (None: cancelled / none)."""
+        m = self.viewer.model
+        files = []
+        for mat in m.materials:
+            for n, img in dict(mat.maps or {}).items():
+                src = model3d.texture_source(img) if img is not None else None
+                if src and os.path.isfile(src) and src not in [f for f, _l in files]:
+                    files.append((src, f"{mat.name} – {n}   ({os.path.basename(src)})"))
+        if not files:
+            QtWidgets.QMessageBox.information(self, title, "This model has no texture files on the disk\n"
+                                              "(packed textures: Maps ▸ Save model textures… first).")
+            return None
+        item, ok = QtWidgets.QInputDialog.getItem(self, title, "Texture of the model:", [l for _f, l in files], 0, False)
+        if not ok:
+            return None
+        return files[[l for _f, l in files].index(item)][0]
+
     def extract_channels(self):
         p = self._current_image_path()
         if not p and self.viewer.model is not None:
-            p, _ = QtWidgets.QFileDialog.getOpenFileName(
-                self, "Extract channels – choose a packed texture", self._model_dir() or "",
-                f"Images ({IMG_PATTERNS});;All (*)")
+            pick = self._ask_source("Extract channels", "A texture of this model")
+            if pick is None:
+                return
+            p = (self._model_texture_choice("Extract channels") if pick == "model"
+                 else self._pick_texture_file("Extract channels – choose a packed texture"))
         if not p:
             return
         layout = self.packing or packing.layout_for_file(p) or packing.BUILTIN[0]
@@ -7888,9 +8602,17 @@ class MainWindow(QtWidgets.QMainWindow):
         layout = self.packing or packing.BUILTIN[0]
         start = p if p and packing.split_map_name(p)[1] else None
         if start is None and self.viewer.model is not None:
-            d = self._model_dir()          # 3D: look for maps next to the model
-            maps = [os.path.join(d, f) for f in sorted(os.listdir(d))] if d and os.path.isdir(d) else []
-            start = next((f for f in maps if os.path.isfile(f) and packing.split_map_name(f)[1]), None)
+            pick = self._ask_source("Pack channels", "The maps next to this model", "Maps from another folder…")
+            if pick is None:
+                return
+            if pick == "disk":
+                start = self._pick_texture_file("Pack channels – choose one of the maps (the others are found by name)")
+                if not start:
+                    return
+            else:
+                d = self._model_dir()          # 3D: look for maps next to the model
+                maps = [os.path.join(d, f) for f in sorted(os.listdir(d))] if d and os.path.isdir(d) else []
+                start = next((f for f in maps if os.path.isfile(f) and packing.split_map_name(f)[1]), None)
         dlg = packing.PackDialog(self, start, layout)
         if dlg.exec() == QtWidgets.QDialog.Accepted and dlg.ck_open.isChecked():
             self.open_path(dlg.result_path)
@@ -7898,6 +8620,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def pack_folder(self):
         p = self._current_image_path()
         folder = os.path.dirname(p) if p else (self._model_dir() or self.settings.value("last_dir", ""))
+        if not p and self.viewer.model is not None:
+            pick = self._ask_source("Pack folder", "The model's folder", "Another folder…")
+            if pick is None:
+                return
+            if pick == "disk":
+                folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Pack folder – choose the folder", folder)
+                if not folder:
+                    return
         packing.PackFolderDialog(self, folder, self.packing or packing.BUILTIN[0]).exec()
 
     def set_channel(self, i):
@@ -8299,6 +9029,7 @@ class MainWindow(QtWidgets.QMainWindow):
         w = getattr(self, "_draw_win", None)
         if w is None:
             w = self._draw_win = annotate.DrawWindow(self, self.ann)
+            self._place_tool_window(w, "draw")
         w.refresh()
         w.show()
         w.raise_()
@@ -8372,6 +9103,7 @@ class MainWindow(QtWidgets.QMainWindow):
         w = getattr(self, "_notes_win", None)
         if w is None:
             w = self._notes_win = notes.make_window(self, QtCore, QtWidgets, QtGui)
+            self._place_tool_window(w, "notes")
         w.fill()
         w.show()
         w.raise_()
@@ -8447,6 +9179,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def jump_marker(self, d):
         """Alt+Left / Alt+Right: previous / next marker."""
+        if self._anim_on():
+            self.anim_bar.jump_marker(d)
+            return
         if not self.seq or not self.markers:
             return
         cf = self.seq.frames[self.cur]
@@ -8539,7 +9274,15 @@ class MainWindow(QtWidgets.QMainWindow):
         hi = self.play_range_full()[1]
         self.goto(hi if self.out_idx is not None and self.cur != hi else len(self.seq) - 1)
 
+    def _anim_on(self):
+        """An animated 3D model is open (In / Out, markers and steps go to its animation)."""
+        return self.viewer.model is not None and getattr(self, "anim_bar", None) is not None \
+            and self.anim_bar.sk is not None and self.anim_bar.anim() is not None
+
     def set_in(self):
+        if self._anim_on():
+            self.anim_bar.set_in()
+            return
         if not self.seq or len(self.seq) < 2:
             return
         self.in_idx = self.cur
@@ -8557,6 +9300,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def clear_in_out(self, in_=True, out=True):
         """Clear In and / or Out (right-click on the In or Out button clears just that one)."""
+        if self._anim_on():
+            self.anim_bar.clear_in_out(in_, out)
+            return
         if in_:
             self.in_idx = None
         if out:
@@ -8904,6 +9650,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.viewer.model is not None:          # leaving the 3D viewer
             self.model_req += 1
             self.viewer.set_model(None)
+            self.anim_bar.set_model(None)
             self._set_model_mode(False)
         self.settings.setValue("last_dir", os.path.dirname(seq.paths[0]))
         self._add_recent(os.path.abspath(path))
@@ -8983,6 +9730,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.show_current()
 
     def step(self, d):
+        if self._anim_on():
+            self.anim_bar.step(d)                      # ← / →: one frame of the animation
+            return
         if not self.seq:
             return
         self.stop()
@@ -9018,6 +9768,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.update_timeline()
             return
         fd = self.cache.get(self.cur)
+        if fd is not None and fd.error is None and self._full_active():
+            key = self._full_key()
+            if self._full is not None and self._full[0] == key:
+                fd = self._full[1]                       # Full when paused: the full-resolution frame
+            elif self._full_want != key:
+                self._full_timer.start()
         if fd is not None and fd.error is None:
             if self.shown_index != self.cur or self.viewer.frame is not fd:
                 self.viewer.set_frame(fd)
@@ -10174,6 +10930,9 @@ class MainWindow(QtWidgets.QMainWindow):
         return True
 
     def toggle_play(self, d):
+        if self.viewer.model is not None and getattr(self, "anim_bar", None) is not None and self.anim_bar.sk:
+            self.anim_bar.toggle()                         # Space: play / pause the 3D animation
+            return
         if not self.seq:
             return
         if self.playing == d:
@@ -10192,11 +10951,73 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_timer()
 
     def stop(self):
+        was = self.playing
         self.playing = 0
         self.play_timer.stop()
         self.audio.stop()
         self.btn_play.setText("▶")
         self.btn_rev.setText("◀")
+        if was and self._full_active():
+            self.show_current()                           # Full when paused: fetch the stopped frame
+
+    # ---------- Full when paused ----------
+    def _full_active(self):
+        return (self.ck_full_paused.isChecked() and not self.playing and self.seq is not None
+                and self.cache.proxy > 1 and self.freeze_a is None and getattr(self.seq, "video", None) is None)
+
+    def _full_key(self):
+        return (id(self.seq), self.cur, self.cache.layer, self.seq.paths[self.cur] if 0 <= self.cur < len(self.seq)
+                else "")
+
+    def on_full_paused(self, on):
+        self.settings.setValue("full_paused", bool(on))
+        self._full = None
+        self._full_want = None
+        self.shown_index = -1
+        if self.seq:
+            self.show_current()
+
+    def _full_request(self):
+        """Read the current frame again at full size, in the background."""
+        if not self._full_active():
+            return
+        key = self._full_key()
+        if self._full is not None and self._full[0] == key:
+            return
+        self._full_want = key
+        seq, i, layer, sig = self.seq, self.cur, self.cache.layer, self._full_sig
+
+        q = getattr(self, "_full_q", None)
+        if q is None:                                      # one reader thread, kept for the session
+            import queue
+            import threading
+            q = self._full_q = queue.Queue()
+
+            def worker():
+                while True:
+                    job = q.get()
+                    while not q.empty():                   # only the newest request matters
+                        job = q.get()
+                    k, s, ix, ly, sg = job
+                    try:
+                        fdx = core.load_index(s, ix, 1, ly)
+                    except Exception:                      # noqa: BLE001
+                        fdx = None
+                    sg.done.emit((k, fdx))
+                    del job, s, fdx
+
+            threading.Thread(target=worker, name="exr-full-paused", daemon=True).start()
+        q.put((key, seq, i, layer, sig))
+
+    def _full_loaded(self, res):
+        key, fd = res
+        if self._full_want == key:
+            self._full_want = None
+        if fd is None or fd.error or not self._full_active() or key != self._full_key():
+            return
+        self._full = (key, fd)
+        self.shown_index = -1
+        self.show_current()
 
     def on_tick(self):
         if not self.seq or not self.playing:
@@ -10241,6 +11062,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def on_proxy(self, i):
         p = [1, 2, 4, 8][i]
         self._clear_freeze()
+        self._full = None
         self.settings.setValue("proxy", p)
         self.cache.set_proxy(p)
         if self.cache_b is not None:
@@ -10366,7 +11188,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return []
         try:
             import budget
-            out = list(budget.since_opening(self) or [])
+            import anim3d
+            with anim3d.at_rest(self.viewer.model):       # an animation pose is not a change to the model
+                out = list(budget.since_opening(self) or [])
         except Exception:                                 # noqa: BLE001
             out = []
         po = getattr(self, "pivot_open", None)
@@ -10376,6 +11200,42 @@ class MainWindow(QtWidgets.QMainWindow):
             if not same and not any("pivot" in x.lower() for x in out):
                 out.append("Pivot changed")
         return out
+
+    def _add_anim_open_menu(self, menu):
+        """Open ▸ Animated models: Animated / Still (with or without their animation)."""
+        sub = menu.addMenu("Animated 3D models open as")
+        sub.setToolTipsVisible(True)
+        cur = self.settings.value("anim_open", "animated")
+        grp = QtGui.QActionGroup(sub)
+        for key, label, tip in (("animated", "Animated", "The animation is read: the animation bar under the 3D view "
+                                 "(play, takes, root motion …)"),
+                                ("still", "Still", "The animation is not read: the model in its rest pose (T-pose), "
+                                 "as a plain still model – opens a little faster")):
+            a = sub.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(cur == key)
+            a.setToolTip(tip)
+            grp.addAction(a)
+            a.triggered.connect(lambda _=False, k=key: self.set_anim_open(k))
+
+    def set_anim_open(self, key, parent=None):
+        """Animated / Still: remembered; an open model that has animation is opened again the new way."""
+        if self.settings.value("anim_open", "animated") == key:
+            return
+        self.settings.setValue("anim_open", key)
+        model3d.LOAD_ANIMATION = key != "still"
+        m = self.viewer.model
+        if m is None:
+            return
+        has_anim = getattr(m, "skeleton", None) is not None or getattr(m, "anim_skipped", 0)
+        if not has_anim:
+            return
+        if self.model_changes() and QtWidgets.QMessageBox.question(
+                parent or self, "Animated 3D models",
+                "Open the model again " + ("with" if key == "animated" else "without") + " its animation?\n"
+                "Your changes since opening will be lost.") != QtWidgets.QMessageBox.Yes:
+            return
+        self._reopen_model(m.path)
 
     def _reopen_model(self, path):
         """Back to the file: the changes are dropped on purpose, so no question."""
@@ -10422,6 +11282,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.confirm_leave_model("quit"):
             e.ignore()
             return
+        self.worktime.save()
         if self.seq is not None:
             self._look_save()
         s = self.settings

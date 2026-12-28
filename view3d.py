@@ -569,8 +569,19 @@ class ModelRenderer:
         sets = [g["uv"]] + g.get("uvs", [])
         return sets[min(max(0, getattr(self, "uv_set", 0)), len(sets) - 1)]
 
+    def picture_name(self):
+        """The temporary picture shown on the model (also as the PBR base colour), or None."""
+        if not self.use_textures:
+            return None
+        if self.map_name.startswith(PICTURE_PREFIX):
+            return self.map_name[len(PICTURE_PREFIX):]
+        pb = getattr(self, "pbr_base_map", None)
+        if pb and pb.startswith(PICTURE_PREFIX) and self.pbr_on() and not getattr(self, "pbr_maps_off", False):
+            return pb[len(PICTURE_PREFIX):]
+        return None
+
     def showing_picture(self):
-        return self.use_textures and self.map_name.startswith(PICTURE_PREFIX)
+        return self.picture_name() is not None
 
     def _material_texture(self, mi):
         """(GL texture or None, colour factor) for a material with the chosen map."""
@@ -593,8 +604,10 @@ class ModelRenderer:
 
     def world_bounds(self):
         m = self.model
-        c = np.array([[x, y, z, 1] for x in (m.bmin[0], m.bmax[0]) for y in (m.bmin[1], m.bmax[1])
-                      for z in (m.bmin[2], m.bmax[2])], np.float32)
+        pb = getattr(self, "pose_bounds", None)      # an animated model: as it is posed now
+        bmin, bmax = (pb[0], pb[1]) if pb is not None else (m.bmin, m.bmax)
+        c = np.array([[x, y, z, 1] for x in (bmin[0], bmax[0]) for y in (bmin[1], bmax[1])
+                      for z in (bmin[2], bmax[2])], np.float32)
         w = (self.model_matrix() @ c.T).T[:, :3]
         return w.min(axis=0), w.max(axis=0)
 
@@ -623,8 +636,15 @@ class ModelRenderer:
         self._grid_dirty = True
 
     def toggle_up(self):
+        """Z-up on / off: the model turns, the camera keeps its angle and zoom and looks at the same point of
+        the model (no jump back to the default view)."""
+        if self.model is None:
+            self.z_up = not self.z_up
+            return
+        p = np.linalg.inv(self.model_matrix()) @ np.append(np.asarray(self.target, np.float64), 1.0)
         self.z_up = not self.z_up
-        self.fit()
+        self.target = (np.asarray(self.model_matrix(), np.float64) @ p)[:3]
+        self._grid_dirty = True
 
     # ---------- camera ----------
     def orbit(self, dx, dy):
@@ -672,8 +692,9 @@ class ModelRenderer:
         groups = getattr(self, "box_groups", None) or [[k] for k in range(len(self.model.meshes))]
         groups = [[k for k in g if k not in self.hidden] for g in groups]
         groups = [g for g in groups if g]
-        if self.selected:
-            groups = [g for g in groups if set(g) <= self.selected]
+        sel = [g for g in groups if set(g) <= self.selected] if self.selected else []
+        if sel:                       # the selected objects – if the selection is hidden, the shown ones again
+            groups = sel
         elif len(groups) > 8:
             groups = [[k for g in groups for k in g]]
         f = painter.font()
@@ -1004,7 +1025,7 @@ class ModelRenderer:
         notes = []
         if self.showing_picture():           # warn: this is not what the model really looks like
             import os
-            notes.append(f"TEMPORARY PICTURE: {os.path.basename(self.map_name[len(PICTURE_PREFIX):])}"
+            notes.append(f"TEMPORARY PICTURE: {os.path.basename(self.picture_name())}"
                          "  –  not one of the model's maps")
         fn = getattr(self, "lod_note_fn", None)      # a LOD other than LOD0 is shown
         lod_note = fn() if fn else ""
@@ -1133,11 +1154,26 @@ class ModelRenderer:
 
     def _build_grid(self):
         lo, hi = self.world_bounds()
-        if self.grid_world:              # centred on 0, 0, 0 and reaching past the model, wherever it is
+        ab = getattr(self, "anim_bounds", None)     # a walking character (root motion): the grid reaches it too
+        if ab is not None:
+            c = np.array([[x, y, z, 1] for x in (ab[0][0], ab[1][0]) for y in (ab[0][1], ab[1][1])
+                          for z in (ab[0][2], ab[1][2])], np.float32)
+            w = (self.model_matrix() @ c.T).T[:, :3]
+            lo, hi = np.minimum(lo, w.min(axis=0)), np.maximum(hi, w.max(axis=0))
+        animated = getattr(self, "pose_bounds", None) is not None
+        if animated:                     # an animated model: the grid under it, from its rest size (it does not
+            m_ = self.model              # follow the model's every move, and the world origin may be metres away)
+            rc = np.array([[x, y, z, 1] for x in (m_.bmin[0], m_.bmax[0]) for y in (m_.bmin[1], m_.bmax[1])
+                           for z in (m_.bmin[2], m_.bmax[2])], np.float32)
+            rw = (self.model_matrix() @ rc.T).T[:, :3]
+            rest_ext = float(max(np.ptp(rw[:, 0]), np.ptp(rw[:, 2])))
+        if self.grid_world and not animated:   # centred on 0, 0, 0 and reaching past the model, wherever it is
             reach = max(abs(lo[0]), abs(hi[0]), abs(lo[2]), abs(hi[2]), (hi[1] - lo[1]) / 2, 1e-6)
             size = reach * 2 * 1.25
         else:
-            size = max(hi[0] - lo[0], hi[2] - lo[2]) * 1.6
+            size = max(hi[0] - lo[0], hi[2] - lo[2], rest_ext if animated else 0.0) * 1.6
+            if animated:
+                size *= 2.0                # room to look around the character
         if self.mpu:
             # grid cells in round real-world sizes: 1 mm, 1 cm, 10 cm, 1 m, 10 m ...
             step_m = 10 ** math.floor(math.log10(max(size * self.mpu / 10, 1e-9)))
@@ -1148,9 +1184,12 @@ class ModelRenderer:
             step = 10 ** math.floor(math.log10(max(size / 10, 1e-9)))
             self.grid_label = f"{step:g} unit" + ("" if step == 1 else "s")
         self.grid_step = step
-        if self.grid_world:
+        if self.grid_world and not animated:
             # cells sized from the model, not from how far it is from 0, 0, 0
             msize = max(hi[0] - lo[0], hi[2] - lo[2]) * 1.6
+            if getattr(self, "pose_bounds", None) is not None:      # an animated model: not finer than its rest
+                rb = self.model.bmax - self.model.bmin
+                msize = max(msize, float(max(rb[0], rb[2])) * 1.6)
             if self.mpu:
                 step_m = 10 ** math.floor(math.log10(max(msize * self.mpu / 10, 1e-9)))
                 step = step_m / self.mpu
@@ -1166,9 +1205,14 @@ class ModelRenderer:
             y = 0.0
         else:
             n = int(math.ceil(size / step / 2))
-            cx = round(self.target[0] / step) * step
-            cz = round(self.target[2] / step) * step
-            y = lo[1]
+            if animated:                   # under the character (not the camera target), on its rest floor
+                cx = round(((lo[0] + hi[0]) / 2) / step) * step
+                cz = round(((lo[2] + hi[2]) / 2) / step) * step
+                y = float(rw[:, 1].min())
+            else:
+                cx = round(self.target[0] / step) * step
+                cz = round(self.target[2] / step) * step
+                y = lo[1]
         lines = []
         for k in range(-n, n + 1):
             lines += [(cx + k * step, y, cz - n * step), (cx + k * step, y, cz + n * step),
@@ -1179,6 +1223,7 @@ class ModelRenderer:
         self.grid = (self._vbo(arr), len(arr))
         GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
         self._grid_dirty = False
+        self.grid_box = (arr.min(axis=0), arr.max(axis=0)) if len(arr) else None   # for the clip planes
 
     def draw(self, W, H):
         if self.model is None or self.prog is None:
@@ -1212,13 +1257,39 @@ class ModelRenderer:
         # clip planes from the whole model (and its ground grid), not from the last Fit: after fitting a
         # small object or panning away, nearby parts of the model must not be cut off
         lo_w, hi_w = self.world_bounds()
+        pbnd = getattr(self, "pose_bounds", None)       # an animated model as it is posed now
+        if pbnd is not None:
+            c = np.array([[x, y, z, 1] for x in (pbnd[0][0], pbnd[1][0]) for y in (pbnd[0][1], pbnd[1][1])
+                          for z in (pbnd[0][2], pbnd[1][2])], np.float32)
+            w = (self.model_matrix() @ c.T).T[:, :3]
+            lo_w, hi_w = np.minimum(lo_w, w.min(axis=0)), np.maximum(hi_w, w.max(axis=0))
         if self.grid_world and self.show_grid:           # the grid at 0, 0, 0 must not be cut off
             lo_w, hi_w = np.minimum(lo_w, 0.0), np.maximum(hi_w, 0.0)
+        gb = getattr(self, "grid_box", None)
+        if self.show_grid and gb is not None:            # nor the far corners of the grid (zoomed far out)
+            lo_w, hi_w = np.minimum(lo_w, gb[0]), np.maximum(hi_w, gb[1])
+        if self.show_axes:                               # nor the axes at the file's 0, 0, 0
+            o_w = (np.asarray(self.model_matrix(), np.float64) @ np.array([0.0, 0.0, 0.0, 1.0]))[:3]
+            L = self.axis_length() * 1.1
+            lo_w, hi_w = np.minimum(lo_w, o_w - L), np.maximum(hi_w, o_w + L)
         c_w = (lo_w + hi_w) / 2.0
         R_w = max(1e-6, float(np.linalg.norm(hi_w - lo_w)) / 2) * 2.2      # the grid reaches past the model
         d_w = float(np.linalg.norm(self._eye() - c_w))
         far = d_w + R_w
-        near = max(min(d_w - R_w, self.dist * 0.2), far * 2e-5, 1e-7)
+        # near plane: as far out as possible (depth precision – too small a near made touching parts flicker),
+        # but before the nearest part of the model: its box, not the big sphere around model and grid
+        eye = self._eye()
+        boxes = [self.world_bounds()]                     # the model, the axes at 0, 0, 0 and the grid
+        if self.show_axes:
+            o_w = (np.asarray(self.model_matrix(), np.float64) @ np.array([0.0, 0.0, 0.0, 1.0]))[:3]
+            L = self.axis_length() * 1.1
+            boxes.append((o_w - L, o_w + L))
+        if self.show_grid and gb is not None:
+            boxes.append(gb)
+        gaps = [float(np.linalg.norm(np.maximum(np.maximum(np.asarray(lo) - eye, 0.0), eye - np.asarray(hi))))
+                for lo, hi in boxes]                      # 0 when the camera is inside that box
+        gap = min(gaps)
+        near = max(min(gap * 0.5, self.dist * 0.5) if gap > 0 else self.dist * 0.02, far * 2e-5, 1e-7)
         proj = _perspective(self.FOV, W / max(1.0, H), near, far)
         view = self._view()
         mv = (view @ self.model_matrix()).astype(np.float32)
