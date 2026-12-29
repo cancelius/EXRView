@@ -72,7 +72,7 @@ class PerfPanel(QtWidgets.QFrame):
         row = QtWidgets.QHBoxLayout()
         self.bt_purge = QtWidgets.QPushButton("Purge memory")
         self.bt_purge.setToolTip("Empty the frame cache (and the full-size paused frame), then read again from the\n"
-                                 "current frame – as Edit ▸ Purge ▸ All Memory in After Effects (Ctrl+Alt+P)")
+                                 "current frame – as Edit ▸ Purge ▸ All Memory in After Effects (Ctrl+Alt+/)")
         self.bt_purge.clicked.connect(main.purge_memory)
         self.bt_purge.setCursor(QtCore.Qt.PointingHandCursor)
         row.addWidget(self.bt_purge)

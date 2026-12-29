@@ -1289,6 +1289,18 @@ def make_widgets(main):
             a.setEnabled(bool(todo))
             a.triggered.connect(lambda *_: main.fix_model(list(dict.fromkeys(todo + ([] if animated else ["unused"])))))
             m.addSeparator()
+            nm = m.addMenu("Normals (shading)")
+            nm.setToolTip("Work the normals out again from the faces – e.g. for a hard-surface model that\n"
+                          "looks soft all over. Vertices are split where an edge stays hard.")
+            for label, ang in (("Auto smooth 30° – edges sharper than that stay hard", 30.0),
+                               ("Auto smooth 45°", 45.0), ("Auto smooth 60°", 60.0),
+                               ("Flat – every face on its own", 0.0), ("Smooth – all edges soft", 180.0)):
+                a = nm.addAction(label)
+                a.setEnabled(not animated)
+                a.triggered.connect(lambda *_, g=ang: main.renormal_model(g))
+            if animated:
+                nm.setTitle("Normals (shading) – off for animated models")
+            m.addSeparator()
             n_open = cnt.get("open")
             info = m.addAction("Open edges, non-manifold edges and UV problems need a 3D program")
             info.setEnabled(False)

@@ -1,5 +1,74 @@
 # Changelog
 
+## 2.37.3
+- **3D ♪ menu: Sound on (M) and a Volume slider**, as for sequences (one volume for both modes); the mouse wheel
+  over the 3D ♪ sets the volume too, and its tooltip shows it. While the sound is off the 3D ♪ turns grey and
+  crossed out; M stops the sound at once and turning it on again picks it up where the animation is.
+
+## 2.37.2
+- **Transport buttons drawn by the program** (⏮ ◀| ◀ ▶ |▶ ⏭ ⏸, sequence and 3D bars): sharp and the same size
+  on every computer – Windows drew the characters as blue emoji (⏮ ⏭) or small and ragged (◀ ▶).
+
+## 2.37.1
+- **Full when paused works for B too**: in A|B compare the paused B frame is read again at full resolution, like A
+  (both are read in the same background pass; a frozen B stays as it is).
+
+## 2.37.0
+- **The 3D animation bar is laid out as the sequence bar**: ⏮ ◀| ◀ ▶ |▶ ⏭, the frame number, frame rate,
+  stepped playback, ♪, In, Out, Loop / Ping-Pong / Once and the timeline on the first row; take, time, speed,
+  Root motion / In place, Follow, Bones, Info, Rest pose and Record on the second. New in 3D: **play backwards**
+  (◀, Shift+Space), **go to start / end** (Home / End – In / Out first), previous / next frame buttons and a
+  frame number box; Loop / Ping-Pong / Once is one list, as for sequences.
+- **Burn-in: Stepped playback** – a new field writes *On 2s*, *12 fps look* … on the frames (shown over the
+  picture while it is on; in exports when the stepped playback is baked). Record view's burn-in names it too.
+
+## 2.36.0
+- **Sound in the 3D mode** (♪ on the animation bar): attach a sound file (or a video's sound) to an animated
+  model for review – kept per model file, with *Sound starts at…* (seconds) and *Remove sound*. It plays along with
+  the animation, follows scrubs, jumps, In – Out and Loop, and is silent at other speeds, backwards, in Ping-Pong
+  and in the Rest pose. M and the volume work as for sequences.
+- **Record view** writes that sound into MP4 / ProRes (checkbox *Sound*, at ×1 only; a shorter sound is padded
+  with silence instead of cutting the video).
+- The performance button's tooltip names both shortcuts: show / hide the panel Ctrl+Shift+U, Purge memory Ctrl+Alt+/.
+
+## 2.35.1
+- The program icon (window, desktop shortcut, `.exrv` session and `.exrlook` files) says **EXRView** too, like
+  the `.exr` file icon (it still said EXR).
+
+## 2.35.0
+- **Stepped playback for sequences** (next to FPS): Every frame, On 2s, On 3s, 12 fps look, 8 fps look – the
+  hand-drawn look at the natural speed, as in the 3D animation bar; orange while on, remembered. **Export** can
+  bake it: *Bake the stepped playback into the files* – every frame keeps its number and place, but shows the
+  held frame (counted from the first frame exported); videos repeat the held frames.
+- **Purge memory** is now **Ctrl+Alt+/** (also the / on the number pad), as Purge All Memory in After Effects.
+- **README rewritten around the two modes**: *Sequences and images* (opening, viewing, playback, checking renders,
+  review, colour, export, textures and files, controls and details) and *3D models* (viewing, animated models,
+  objects and pivots, Check model, UV map, Auto UV and Bake with the whole way step by step, textures, LODs and
+  collision, export, previews, turntables, Record view), plus *Tools for both modes* (performance panel, work time,
+  appearance, settings). Outdated lines fixed (animation is shown now), missing ones added (Record view,
+  performance panel, work time, stepped playback, Full when paused); more shortcuts in the sequence controls;
+  the developer file list and third-party libraries brought up to date.
+
+## 2.34.0
+- Animation bar: **stepped playback** like hand-drawn animation – *On 2s* (each pose held for two frames: 24 fps
+  → 12 drawings a second), *On 3s*, *12 fps look* and *8 fps look* (that many poses a second at any frame
+  rate). The speed stays natural; the box turns orange when on; remembered; Info / burn-in say it; recordings
+  and the timeline show the held poses.
+- Frame-rate list: **12 fps** added.
+
+## 2.33.0
+- **Hard-surface models without normals keep their shape**: a file with no normals is no longer smoothed all
+  over – EXR View works the normals out itself, smooth across edges flatter than 30° and hard across sharper ones
+  (like *Auto Smooth*); vertices are split only where an edge stays hard. Files with normals are shown with
+  their own, as before; animated files keep plain smooth normals (the skin needs the file's vertices).
+- Check model ▸ Fix ▸ **Normals (shading)**: auto smooth 30° / 45° / 60°, flat, or smooth – on the selected
+  objects or the whole model, for files whose own normals are soft everywhere. One Undo step; listed in
+  *Since opening*; exports take the new normals along.
+
+## 2.32.5
+- Fix: a model that had **no UVs** got none of the texture choices after Auto UV – the map list (UV checker,
+  Picture…) was not refreshed. Now it appears at once and the UV checker is put on; Undo takes it away again.
+
 ## 2.32.4
 - The UV set list next to Textures grows to fit names like *UV 1 (new · baked)* (it cut them off).
 

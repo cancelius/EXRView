@@ -1,196 +1,43 @@
 # EXR View
 
-A fast, free viewer for **render sequences, images and 3D models** on Windows. It was built
-for reviewing OpenEXR renders from Unreal Engine, V-Ray, Arnold, Blender and similar tools,
-including very large 360° / VR stereo frames, and has grown into a small everyday tool:
+A fast, free viewer for **render sequences, images and 3D models** on Windows. It started as a simple viewer
+for OpenEXR renders from Unreal Engine, V-Ray, Arnold, Blender and similar tools – including very large 360° /
+VR stereo frames – and has grown into an everyday toolbox for checking renders, reviewing with colleagues and
+clients, checking 3D models (from 3ds Max, Blender, Maya or AI tools such as Trellis and Hunyuan3D) and getting
+assets ready for Unreal and Unity.
 
-- **Sequences and images:** EXR (with AOVs / layers), PNG, JPEG, TIFF, PSD, WebP and more;
-  OCIO and other view transforms; a 360° view; smooth playback from RAM.
-- **Checking renders:** missing, empty and broken frames are flagged clearly.
-- **Browsing:** all images of a folder, like Windows Photos.
-- **Export, print, PDF:** convert frames or whole sequences to other formats, print or save as PDF.
-- **Colour adjust (Grade):** temperature, tint, contrast, saturation, lift / gamma / gain, sepia – on screen, in exports, and as a LUT or CDL.
-- **A|B compare:** two renders side by side, with a wipe, as a difference, or flipping between them.
-- **Channel-packed maps:** view, extract and pack ORM / ARM / RMA / MRA / Unity Mask Map textures.
-- **Video and sound:** open MP4 / MOV and other videos, attach a sound to a sequence, export to MP4 or ProRes.
-- **Sessions:** each sequence remembers its look; a whole review can be saved as an `.exrv` file.
-- **Rename files:** rename or renumber a whole sequence, with a preview and Undo.
-- **Overlays, rulers and guides:** rulers in px, %, UV, mm, cm or inches with a movable 0; guides that snap to steps, the centre or picture edges.
-- **Tileable textures:** repeat preview, offset, make seamless, split ORM / packed maps into channels.
-- **3D models:** a quick look at OBJ, FBX, glTF / GLB and USD files – PBR view with all maps lit by an HDRI, display modes incl. bounding box, Outliner, gizmo, pivots, model check and UV map, LODs and collision, export, asset previews and turntables.
+EXR View has **two modes**, chosen by what you open:
+
+- **Sequences and images** – EXR (with AOVs), PNG, JPEG, TIFF, PSD, video files … one picture or a whole
+  sequence, with a timeline. See [Sequences and images](#sequences-and-images).
+- **3D models** – OBJ, FBX, glTF / GLB, USD and more, including animated characters. See [3D models](#3d-models).
+
+A few tools work in both: the performance panel, the work time tracker, appearance and settings – see
+[Tools for both modes](#tools-for-both-modes).
 
 ![EXR View with the sequence info popup (right-click)](docs/screenshots/view_02.jpg)
 
 The main goal is fast, smooth review:
 
-- **The window never freezes.** Frames load in the background on several threads.
-- **Frames load from where you are first.** Loading starts at the playhead and works
-  forward from there. When you jump somewhere else on the timeline, loading moves there
-  straight away.
-- **Smooth playback from RAM.** You set the size of the RAM cache (Settings), and frames are shown
-  on the GPU as 16-bit half-float images.
+- **The window never freezes.** Frames load in the background on several threads; long 3D jobs (Auto UV,
+  Bake) run beside the window.
+- **Frames load from where you are first.** Loading starts at the playhead and works forward from there. When
+  you jump somewhere else on the timeline, loading moves there straight away.
+- **Smooth playback from RAM.** You set the size of the RAM cache (Settings), and frames are shown on the GPU
+  as 16-bit half-float images.
 
 ![Playing and scrubbing an EXR sequence](docs/screenshots/EXRView2.gif)
 
-## Features
+## Contents
 
-- Opens a whole sequence from any one of its frames, or from a folder. Supported names
-  include `shot.0001.exr`, `shot_0001.exr` and `render_0001_beauty.exr`.
-- EXR (any compression), plus PNG, JPG, TIFF, TGA, DPX, HDR, BMP, WebP, PSD (merged image),
-  GIF, JPEG 2000, JPEG XL, DDS, PPM / PGM, Cineon and SGI.
-- **Folder browsing, like Windows Photos:** a single image that is not part of a numbered
-  sequence opens together with all images in its folder (arrow keys go to the next / previous
-  file). The **Folder** button next to the playback controls shows all images of the folder
-  even when you open a sequence frame.
-- **Video files** (MP4, MOV, MKV, AVI, WebM, MXF …) play and scrub like a sequence, at their
-  own frame rate and with their sound; image sequences can play with an attached sound file; export any frame range of a sequence **to MP4 (H.264 / H.265) or MOV (ProRes)**,
-  with 360° metadata if you like.
-- **Multilayer EXR / AOVs:** choose the layer from the **Layer** list, or press
-  PageUp / PageDown. Both kinds of multilayer EXR are supported: layers stored as
-  channel-name prefixes in one part (`Diffuse.R`, `Depth.Z`) and layers stored as
-  separate parts (multi-part EXR). RGB(A), XYZ (normals), single-channel (depth) and
-  2-channel (UV / motion vectors) layers are shown.
-- Timeline with cache status: green frames are in RAM, yellow frames are loading.
-- **Left-drag on the image scrubs** the sequence. Scrubbing is endless: the cursor wraps
-  around at the window edge.
-- Playback forward and backward, with **Loop / Ping-Pong / Once** modes and adjustable FPS.
-- Mouse-wheel zoom around the cursor, middle-drag (or Alt + left-drag) to pan, and
-  double-click to fit.
-- View transforms: **Linear (raw), sRGB, Rec.709, Gamma 2.2 and full OCIO**. OCIO uses
-  the built-in ACES studio config, or your own `.ocio` file, or the `OCIO` environment
-  variable. Display/view transforms are baked into a 3D LUT and applied on the GPU.
-- Exposure (in stops) and extra gamma.
-- Channel isolation: R, G, B, A and Luminance.
-- **Checker mode:** alpha is shown as real transparency over a checkerboard (assumes
-  premultiplied alpha).
-  The arrow on the **Checker** button sets how strong the checkerboard is (soft, medium,
-  strong, light), the square size, or a solid background colour instead.
-- **360 stereo:** show the full frame or only the top, bottom, left or right eye.
-- **360° view (P):** look around inside an equirectangular frame, as if standing in the
-  middle of the sphere. Check seams, zenith / nadir and the horizon without a VR headset.
-  Works while playing and scrubbing, with exposure, OCIO, proxy and stereo eye selection.
-  Also great for HDRI panoramas (.exr / .hdr) used to light a scene or as a rendered
-  panoramic background – look around them and use exposure to see the bright sun and
-  the dark parts.
-- **Proxy 1/2, 1/4 and 1/8:** keeps downscaled frames in RAM, so long 8K sequences fit
-  (1/8 of an 8K frame is about 1K – 64× less RAM).
-- **3D model viewer:** OBJ, FBX, GLB / glTF, USD / USDA / USDC / USDZ, STL, PLY, DAE
-  and 3DS – open a model the same way as an image. Display modes: shaded, shaded + wire,
-  wireframe, normals, X-Ray, **bounding box** and shaded + bounding box (with the size along
-  X / Y / Z in the units in use); **PBR** (L) – all maps at once (base colour, normal, roughness,
-  metallic, occlusion / ORM, emissive, opacity) lit by an HDRI, with a ground shadow; or one map at a
-  time, a UV checker or any picture; a colour for untextured models; a grid at the
-  world's 0 and the world axes; model info (vertices, triangles, materials, size).
-  **Objects list** (show / hide, select, H / Shift+H / Alt+H), **move / rotate / scale gizmo**
-  with snapping, **pivots** (bottom, centre, sides …), Move to 0, 0, 0 and **Drop to origin**
-  (Ctrl+B). **Check model** (problems, UV map with UDIM tiles and UV sets, texel density).
-  **Export** to FBX, OBJ, GLB / glTF, USD / USDZ (whole model, shown / selected objects or each
-  object to its own file). **Asset previews** and **turntables** (MP4, GIF, WebP, PNG sequence,
-  sprite sheet), also for a whole folder. Animation and skinning are not shown, and PBR has no
-  ray tracing (no sharp shadows): it is a fast look, not a final renderer.
-  See [3D models](#3d-models).
-- Pixel values under the cursor (true linear values).
-- **NaN / fireflies** (top bar, Ctrl+Shift+N): looks through the whole sequence, In / Out or the frame
-  on screen for NaN / Inf values, negative values and **fireflies** – single pixels far brighter than
-  the pixels around them (how many times brighter, and how bright at least, can be set). A list of the
-  frames that have them (click one to go there), magenta marks above the timeline and dots in the
-  picture (magenta NaN / Inf, blue negative, yellow fireflies); Copy list, Clear marks.
-- **Flicker** (top bar, Ctrl+Shift+G): a graph of the average brightness of every frame (and R / G / B
-  if you like) for the whole sequence or In / Out, the whole frame or its centre. Frames that stand out
-  from both neighbours are marked orange (flicker), lasting changes red (jumps), over a threshold you set;
-  click or drag in the graph to go to a frame, ◀ / ▶ go from mark to mark, Copy as table for a
-  spreadsheet. Frames are read at ¼ size, so it is quick.
-- **Scopes** (top bar, Ctrl+Shift+S): histogram (R, G, B and brightness), waveform, RGB parade and
-  vectorscope (75 % colour targets, skin tone line) of the frame as shown on screen – view transform,
-  exposure, gamma and grade included – one at a time or all four; they follow the frame while you scrub
-  or play. Log shows faint levels; below: how much is clipped white, pure black and above 1.0 in the file.
-- **Appearance** (Settings): theme (dark, dark grey, black), accent colour (or your own), how buttons
-  that are on look (filled / accent frame / both), frames around buttons and lists, text size.
-- **Burn-in** (button next to Guides, Ctrl+Shift+B): frame number, timecode, file name, sequence name,
-  date and your own text on the frames – bottom / top, left / centre / right, three sizes, with or without
-  a dark plate (by default the frame number only). A click shows or hides it; the arrow next to the button
-  opens its settings, every change shown over the picture at once (play the sequence to see the numbers run). While the button is coloured,
-  Export writes it on the exported pictures or video (*As seen on screen*); Export shows the same switch.
-- **3D PBR** (PBR button or L; Shift+L: HDRI behind the model; Ground: soft contact shadow, no light from below): base colour, normal, roughness, metallic, occlusion / ORM, emissive and
-  opacity together, lit by the built-in studio or your HDRI (no ray tracing); PBR settings: turn the light,
-  exposure, HDRI as background, normal map Auto / OpenGL / DirectX and strength, show each input on its own.
-- **Normal maps – Flip green** (Maps ▸ Flip green, Ctrl+Alt+G): OpenGL (+Y: Blender, Substance, Unity) ↔
-  DirectX (−Y: Unreal, 3ds Max). Export writes the flipped map and can swap _GL / _DX in the names – a quick
-  converter for single textures or whole folders. A note in the corner tells which way the name says it points.
-- **Metadata** (button; window: the arrow or Ctrl+Shift+M): every header field of the file – Unreal camera,
-  sequence, map, frame time, compression … – searchable; *Compare all frames* marks the fields that change with
-  their range; ticked fields are shown over the picture and follow the frame (Alt+M hides / shows them);
-  Copy / Save as .txt or .csv (one row per frame).
-- **Draw** (button; tools: the arrow or Shift+D): rectangles, ellipses, arrows and texts on the picture – move,
-  resize, turn arrows by their ends, snap to guides, outline / fill colours, a text next to each shape; each shown on
-  one frame, all frames or a range of frames. Alt+D hides / shows them; kept beside the sequence with the notes; Export and the contact sheet can write
-  them on the frames.
-- **Notes on frames** (Notes button: a click shows / hides them, Alt+N; the arrow: the Notes window; **N** writes one for the frame on screen): review comments with author (your own name, set in the Notes window) and time,
-  kept in `<sequence>.notes.json` beside the frames so colleagues see them too. Yellow marks under the timeline
-  (hover to read, click to go there, Alt+Shift+← / → between notes), a yellow note in the picture, a list with
-  Done ticks, editing, Copy all and Save as .txt / .csv; shown in the contact sheet too.
-- **Contact sheet** (Print ▸ Contact sheet…, Ctrl+Shift+K): the frames as small pictures in a grid, in one
-  image – whole sequence or In / Out, a number of frames spread evenly, every n-th or every frame; columns,
-  picture width, frame number / timecode / file name under each, a header with title and view settings.
-  Looks as on screen; save as PNG / JPEG or copy it to paste into a mail or chat.
-- **Animated GIF / WebP** (Export ▸ Format): the range as one animation – width, every n-th frame, frame rate,
-  loop; GIF with one shared palette and optional dithering, WebP High / Good / Small / Lossless.
-- **Trim to In / Out** (Ctrl+Alt+T or right-click on the timeline): copy the In / Out frames to a folder (as
-  they are or numbered anew), or move the other frames into `_trimmed` (Restore puts them back); for videos a
-  fast (no re-encoding) or frame-exact cut saved as a new file.
-- **Sound waveform** under the timeline while a sound is attached (♪) or the video has one – lined up with
-  the frames, follows the sound's start frame and the frame rate (S or ♪ ▸ Show waveform turns it off / on; Alt+S mutes).
-- **Export (Ctrl+E):** save the current frame, a frame range, the whole sequence or all
-  images of the folder as PNG, JPEG, TIFF, OpenEXR, TGA, DPX or BMP. Colours either as seen
-  on screen (view transform / OCIO, exposure, gamma, channel) or as raw values; optional
-  alpha, 1/2, 1/4 or 1/8 size (optionally marked in the name: `shot_half.0001.png` or
-  `shot_1024x1024.0001.png`), one stereo eye. For multilayer EXRs export the current layer
-  or every layer into its own file (e.g. `shot.1001_Depth.exr`). Runs in the background
-  with a progress window, and never overwrites the source images. A **Will be written as**
-  box at the bottom lists exactly what you get: file names, folder, format and bit depth,
-  channels (RGB / RGBA and the kind of alpha), pixel size, compression and colour handling –
-  for videos also codec, encoder (GPU / CPU), length, quality, 360° metadata and sound.
-- **Print and PDF (Ctrl+P):** print the current frame (as seen on screen) or the 3D view on an
-  A4 page, or save it as a PDF. The page orientation follows the image; file name, frame and
-  date are printed below it.
-- **Missing and broken frames are flagged:** when a sequence opens, a red / orange bar at the
-  bottom lists missing frame numbers, empty (0-byte) files, files much smaller than the rest
-  (e.g. a render that stopped while writing) and frames that cannot be read. They are also
-  marked on the timeline. Click the bar for the full list (Copy list) or **Check all frames**
-  to read every file in the background and find frames that are cut off.
-- **Right-click for sequence info:** format, resolution, bit depth, channels (with or
-  without alpha), compression, number of frames and missing frames, duration, size on
-  disk and metadata. Buttons copy the info or the file path, or show the file in Explorer.
-  **Changes since opening** at the bottom lists what was changed since the sequence was opened:
-  exposure, gamma, view / OCIO, frame rate, colour adjust, CDL / LUT, channel, layer, 360 view,
-  proxy, In / Out (how many frames left out), sound file, offset, mute and volume, markers, overlays,
-  guides, frozen frames, B and the compare mode. **Copy changes** puts the list on the clipboard.
-- **Overlays (Ctrl+'):** centre cross, grid (rows × columns), rule of thirds, golden ratio,
-  diagonals, safe areas (action / title %), aspect-ratio masks (2.39, 1.85, 16:9, 9:16 …).
-  **Rulers** (Ctrl+R) in pixels, percent, UV, mm, cm or inches, with a movable 0, and **guides**
-  dragged out of them – exact positions, steps, snapping to the centre or picture edges, colours.
-  See [Overlays, rulers and guides](#overlays-rulers-and-guides).
-- **Tileable textures (Tile…, Ctrl+T):** see a picture – or any texture of a 3D model – repeated
-  2×2 / 3×3, offset it by half, make it seamless or split a packed map (ORM …) into channels;
-  saved as a new file.
-  See [Tileable textures](#tileable-textures).
-- **In / Out (I / O):** play only a part of a long sequence, e.g. frames 25–63; the rest stays
-  loaded and can be reached on the timeline. Loop, Ping-Pong, Once, scrubbing on the image,
-  sound and Export follow the range;
-  Right-click **In** or **Out** clears just that one; **Alt+X** or **✕** plays the whole sequence again.
-- **Timeline markers:** right-click the timeline (or Ctrl+M) to put a marker on a frame, with a
-  name and colour; frame numbers, colours and names can each be shown or hidden. Alt+← / → jump
-  between markers; double-click a marker to edit it. Saved in session files; a newly opened
-  sequence starts without markers.
-- **Freeze (Shift+F):** the picture stays on the current frame while the timeline, playback
-  and sound go on – also for videos. In A|B compare, **Freeze A** / **Freeze B** hold one side
-  while the other keeps playing; a blue note in the corner shows what is frozen.
-- **Rename files (F2):** rename all frames of a sequence or one file – new name, find / replace,
-  text before / after, separator, case, and frame numbers (keep, shift to e.g. 1001, or renumber
-  with a step; number of digits). Preview of every new name, clash check, renamed copies to
-  another folder, Undo; the attached sound, remembered look, Open Recent and session files follow.
-  See [Renaming files](#renaming-files).
-- Open Recent menu, drag & drop, and command-line / "Open with" support.
+- [Requirements](#requirements) · [Installation](#installation) · [Getting started](#getting-started)
+- [Sequences and images](#sequences-and-images) – opening, viewing, playback, checking renders, review,
+  colour, export, textures and files, controls and details
+- [3D models](#3d-models) – viewing, animated models, objects and pivots, Check model, UV map, Auto UV and
+  Bake, textures, LODs and collision, export, previews and turntables
+- [Tools for both modes](#tools-for-both-modes)
+- [Troubleshooting](#troubleshooting) · [How it works](#how-it-works-for-developers) ·
+  [Third-party libraries](#third-party-libraries) · [License](#license)
 
 ## Requirements
 
@@ -214,11 +61,11 @@ The main goal is fast, smooth review:
 
      | Part | What for | Download | On disk |
      |---|---|---|---|
-     | The program itself | always: images, EXR sequences, AOVs, compare, grade, overlays, export, print, tileable textures, packed maps | about 105 MB | about 315 MB |
+     | The program itself | always: images, EXR sequences, AOVs, compare, grade, overlays, export, print, tileable textures, packed maps, performance panel | about 105 MB | about 315 MB |
      | Video files | open MP4 / MOV / MKV and other videos (OpenCV – also used by 3D models) | about 42 MB | about 120 MB |
      | Video export and sound | export MP4 / ProRes, sound for videos and sequences, turntable videos | about 31 MB | about 90 MB |
      | OCIO colour management | ACES and other OCIO views | about 4 MB | about 12 MB |
-     | 3D models | OBJ, FBX, glTF / GLB, USD viewer, Check model, UV map, export, previews, turntables (+ OpenCV) | about 16 MB | about 55 MB |
+     | 3D models | OBJ, FBX, glTF / GLB, USD viewer, animated models, Check model, UV map, Auto UV (xatlas on Python 3.10 – 3.13), Bake, export, previews, turntables (+ OpenCV) | about 16 MB | about 55 MB |
      | LODs for 3D models | fewer-triangle levels for Unreal / Unity (needs 3D models) | about 55 MB | about 180 MB |
 
      Everything together takes about 770 MB; only images and sequences about 315 MB.
@@ -240,14 +87,194 @@ The main goal is fast, smooth review:
 
 If you move the folder later, run `install.bat` again.
 
-## Usage
+## Getting started
 
 - Start EXR View from the desktop shortcut or `EXRView.exe`.
 - Drag an EXR file or folder into the window or onto the shortcut, or press **Ctrl+O**.
 - Opening any frame finds the whole sequence automatically. The last number in the
   file name is used as the frame number.
+- Opening an image or a sequence shows the **Sequences and images** mode (timeline, image tools); opening a
+  3D model switches to the **3D models** mode (3D toolbars, Outliner, Check model …). Opening the other kind
+  of file switches back.
 
-### Controls
+## Sequences and images
+
+### Opening files
+
+- Opens a whole sequence from any one of its frames, or from a folder. Supported names
+  include `shot.0001.exr`, `shot_0001.exr` and `render_0001_beauty.exr`.
+- EXR (any compression), plus PNG, JPG, TIFF, TGA, DPX, HDR, BMP, WebP, PSD (merged image),
+  GIF, JPEG 2000, JPEG XL, DDS, PPM / PGM, Cineon and SGI.
+- **Folder browsing, like Windows Photos:** a single image that is not part of a numbered
+  sequence opens together with all images in its folder (arrow keys go to the next / previous
+  file). The **Folder** button next to the playback controls shows all images of the folder
+  even when you open a sequence frame.
+- **Video files** (MP4, MOV, MKV, AVI, WebM, MXF …) play and scrub like a sequence, at their
+  own frame rate and with their sound; image sequences can play with an attached sound file; export any frame range of a sequence **to MP4 (H.264 / H.265) or MOV (ProRes)**,
+  with 360° metadata if you like.
+- **Multilayer EXR / AOVs:** choose the layer from the **Layer** list, or press
+  PageUp / PageDown. Both kinds of multilayer EXR are supported: layers stored as
+  channel-name prefixes in one part (`Diffuse.R`, `Depth.Z`) and layers stored as
+  separate parts (multi-part EXR). RGB(A), XYZ (normals), single-channel (depth) and
+  2-channel (UV / motion vectors) layers are shown.
+- Open Recent menu, drag & drop, and command-line / "Open with" support.
+
+### Viewing
+
+- Mouse-wheel zoom around the cursor, middle-drag (or Alt + left-drag) to pan, and
+  double-click to fit.
+- View transforms: **Linear (raw), sRGB, Rec.709, Gamma 2.2 and full OCIO**. OCIO uses
+  the built-in ACES studio config, or your own `.ocio` file, or the `OCIO` environment
+  variable. Display/view transforms are baked into a 3D LUT and applied on the GPU.
+- Exposure (in stops) and extra gamma.
+- Channel isolation: R, G, B, A and Luminance.
+- **Checker mode:** alpha is shown as real transparency over a checkerboard (assumes
+  premultiplied alpha).
+  The arrow on the **Checker** button sets how strong the checkerboard is (soft, medium,
+  strong, light), the square size, or a solid background colour instead.
+- **360 stereo:** show the full frame or only the top, bottom, left or right eye.
+- **360° view (P):** look around inside an equirectangular frame, as if standing in the
+  middle of the sphere. Check seams, zenith / nadir and the horizon without a VR headset.
+  Works while playing and scrubbing, with exposure, OCIO, proxy and stereo eye selection.
+  Also great for HDRI panoramas (.exr / .hdr) used to light a scene or as a rendered
+  panoramic background – look around them and use exposure to see the bright sun and
+  the dark parts.
+- **Proxy 1/2, 1/4 and 1/8:** keeps downscaled frames in RAM, so long 8K sequences fit
+  (1/8 of an 8K frame is about 1K – 64× less RAM).
+- Pixel values under the cursor (true linear values).
+- **Full when paused** (next to Proxy, off by default): plays at the proxy size and reads the frame again at
+  full resolution as soon as you stop – smooth playback and full detail for checking (A and B in A|B compare).
+
+### Playback and timeline
+
+- Timeline with cache status: green frames are in RAM, yellow frames are loading.
+- **Left-drag on the image scrubs** the sequence. Scrubbing is endless: the cursor wraps
+  around at the window edge.
+- Playback forward and backward, with **Loop / Ping-Pong / Once** modes and adjustable FPS.
+- **Stepped playback** (next to FPS): *On 2s* (every frame held for two – 24 fps gives 12 drawings a second),
+  *On 3s*, *12 fps look* or *8 fps look* – the look of hand-drawn animation at the natural speed. The list turns
+  orange while it is on; **Export** can bake it into the files (same length and frame numbers).
+- **In / Out (I / O):** play only a part of a long sequence, e.g. frames 25–63; the rest stays
+  loaded and can be reached on the timeline. Loop, Ping-Pong, Once, scrubbing on the image,
+  sound and Export follow the range;
+  Right-click **In** or **Out** clears just that one; **Alt+X** or **✕** plays the whole sequence again.
+- **Timeline markers:** right-click the timeline (or Ctrl+M) to put a marker on a frame, with a
+  name and colour; frame numbers, colours and names can each be shown or hidden. Alt+← / → jump
+  between markers; double-click a marker to edit it. Saved in session files; a newly opened
+  sequence starts without markers.
+- **Freeze (Shift+F):** the picture stays on the current frame while the timeline, playback
+  and sound go on – also for videos. In A|B compare, **Freeze A** / **Freeze B** hold one side
+  while the other keeps playing; a blue note in the corner shows what is frozen.
+- **Sound waveform** under the timeline while a sound is attached (♪) or the video has one – lined up with
+  the frames, follows the sound's start frame and the frame rate (S or ♪ ▸ Show waveform turns it off / on; Alt+S mutes).
+
+### Checking renders
+
+- **Missing and broken frames are flagged:** when a sequence opens, a red / orange bar at the
+  bottom lists missing frame numbers, empty (0-byte) files, files much smaller than the rest
+  (e.g. a render that stopped while writing) and frames that cannot be read. They are also
+  marked on the timeline. Click the bar for the full list (Copy list) or **Check all frames**
+  to read every file in the background and find frames that are cut off.
+- **Right-click for sequence info:** format, resolution, bit depth, channels (with or
+  without alpha), compression, number of frames and missing frames, duration, size on
+  disk and metadata. Buttons copy the info or the file path, or show the file in Explorer.
+  **Changes since opening** at the bottom lists what was changed since the sequence was opened:
+  exposure, gamma, view / OCIO, frame rate, colour adjust, CDL / LUT, channel, layer, 360 view,
+  proxy, In / Out (how many frames left out), sound file, offset, mute and volume, markers, overlays,
+  guides, frozen frames, B and the compare mode. **Copy changes** puts the list on the clipboard.
+- **NaN / fireflies** (top bar, Ctrl+Shift+N): looks through the whole sequence, In / Out or the frame
+  on screen for NaN / Inf values, negative values and **fireflies** – single pixels far brighter than
+  the pixels around them (how many times brighter, and how bright at least, can be set). A list of the
+  frames that have them (click one to go there), magenta marks above the timeline and dots in the
+  picture (magenta NaN / Inf, blue negative, yellow fireflies); Copy list, Clear marks.
+- **Flicker** (top bar, Ctrl+Shift+G): a graph of the average brightness of every frame (and R / G / B
+  if you like) for the whole sequence or In / Out, the whole frame or its centre. Frames that stand out
+  from both neighbours are marked orange (flicker), lasting changes red (jumps), over a threshold you set;
+  click or drag in the graph to go to a frame, ◀ / ▶ go from mark to mark, Copy as table for a
+  spreadsheet. Frames are read at ¼ size, so it is quick.
+- **Scopes** (top bar, Ctrl+Shift+S): histogram (R, G, B and brightness), waveform, RGB parade and
+  vectorscope (75 % colour targets, skin tone line) of the frame as shown on screen – view transform,
+  exposure, gamma and grade included – one at a time or all four; they follow the frame while you scrub
+  or play. Log shows faint levels; below: how much is clipped white, pure black and above 1.0 in the file.
+- **Metadata** (button; window: the arrow or Ctrl+Shift+M): every header field of the file – Unreal camera,
+  sequence, map, frame time, compression … – searchable; *Compare all frames* marks the fields that change with
+  their range; ticked fields are shown over the picture and follow the frame (Alt+M hides / shows them);
+  Copy / Save as .txt or .csv (one row per frame).
+
+### Review: notes, drawings, overlays, compare
+
+- **Notes on frames** (Notes button: a click shows / hides them, Alt+N; the arrow: the Notes window; **N** writes one for the frame on screen): review comments with author (your own name, set in the Notes window) and time,
+  kept in `<sequence>.notes.json` beside the frames so colleagues see them too. Yellow marks under the timeline
+  (hover to read, click to go there, Alt+Shift+← / → between notes), a yellow note in the picture, a list with
+  Done ticks, editing, Copy all and Save as .txt / .csv; shown in the contact sheet too.
+- **Draw** (button; tools: the arrow or Shift+D): rectangles, ellipses, arrows and texts on the picture – move,
+  resize, turn arrows by their ends, snap to guides, outline / fill colours, a text next to each shape; each shown on
+  one frame, all frames or a range of frames. Alt+D hides / shows them; kept beside the sequence with the notes; Export and the contact sheet can write
+  them on the frames.
+- **Burn-in** (button next to Guides, Ctrl+Shift+B): frame number, timecode, file name, sequence name,
+  date and your own text on the frames – bottom / top, left / centre / right, three sizes, with or without
+  a dark plate (by default the frame number only). A click shows or hides it; the arrow next to the button
+  opens its settings, every change shown over the picture at once (play the sequence to see the numbers run). While the button is coloured,
+  Export writes it on the exported pictures or video (*As seen on screen*); Export shows the same switch.
+- **Overlays (Ctrl+'):** centre cross, grid (rows × columns), rule of thirds, golden ratio,
+  diagonals, safe areas (action / title %), aspect-ratio masks (2.39, 1.85, 16:9, 9:16 …).
+  **Rulers** (Ctrl+R) in pixels, percent, UV, mm, cm or inches, with a movable 0, and **guides**
+  dragged out of them – exact positions, steps, snapping to the centre or picture edges, colours.
+  See [Overlays, rulers and guides](#overlays-rulers-and-guides).
+- **Contact sheet** (Print ▸ Contact sheet…, Ctrl+Shift+K): the frames as small pictures in a grid, in one
+  image – whole sequence or In / Out, a number of frames spread evenly, every n-th or every frame; columns,
+  picture width, frame number / timecode / file name under each, a header with title and view settings.
+  Looks as on screen; save as PNG / JPEG or copy it to paste into a mail or chat.
+- **A|B compare:** two sequences side by side, with a wipe, as a difference, or flipping between them – see
+  [A|B compare](#ab-compare).
+
+### Colour
+
+- **Colour adjust (Grade, Ctrl+G):** temperature, tint, contrast, saturation, lift / gamma / gain, sepia – on
+  screen, in exports, and as a LUT or CDL. See [Colour adjust (Grade)](#colour-adjust-grade).
+- **View transforms and OCIO** – see [View transforms](#view-transforms-colour).
+
+### Export, print and video
+
+- **Export (Ctrl+E):** save the current frame, a frame range, the whole sequence or all
+  images of the folder as PNG, JPEG, TIFF, OpenEXR, TGA, DPX or BMP. Colours either as seen
+  on screen (view transform / OCIO, exposure, gamma, channel) or as raw values; optional
+  alpha, 1/2, 1/4 or 1/8 size (optionally marked in the name: `shot_half.0001.png` or
+  `shot_1024x1024.0001.png`), one stereo eye. For multilayer EXRs export the current layer
+  or every layer into its own file (e.g. `shot.1001_Depth.exr`). Runs in the background
+  with a progress window, and never overwrites the source images. A **Will be written as**
+  box at the bottom lists exactly what you get: file names, folder, format and bit depth,
+  channels (RGB / RGBA and the kind of alpha), pixel size, compression and colour handling –
+  for videos also codec, encoder (GPU / CPU), length, quality, 360° metadata and sound.
+- **Animated GIF / WebP** (Export ▸ Format): the range as one animation – width, every n-th frame, frame rate,
+  loop; GIF with one shared palette and optional dithering, WebP High / Good / Small / Lossless.
+- **Print and PDF (Ctrl+P):** print the current frame (as seen on screen) or the 3D view on an
+  A4 page, or save it as a PDF. The page orientation follows the image; file name, frame and
+  date are printed below it.
+- **Trim to In / Out** (Ctrl+Alt+T or right-click on the timeline): copy the In / Out frames to a folder (as
+  they are or numbered anew), or move the other frames into `_trimmed` (Restore puts them back); for videos a
+  fast (no re-encoding) or frame-exact cut saved as a new file.
+
+### Textures and files
+
+- **Tileable textures (Tile…, Ctrl+T):** see a picture – or any texture of a 3D model – repeated
+  2×2 / 3×3, offset it by half, make it seamless or split a packed map (ORM …) into channels;
+  saved as a new file.
+  See [Tileable textures](#tileable-textures).
+- **Normal maps – Flip green** (Maps ▸ Flip green, Ctrl+Alt+G): OpenGL (+Y: Blender, Substance, Unity) ↔
+  DirectX (−Y: Unreal, 3ds Max). Export writes the flipped map and can swap _GL / _DX in the names – a quick
+  converter for single textures or whole folders. A note in the corner tells which way the name says it points.
+- **Rename files (F2):** rename all frames of a sequence or one file – new name, find / replace,
+  text before / after, separator, case, and frame numbers (keep, shift to e.g. 1001, or renumber
+  with a step; number of digits). Preview of every new name, clash check, renamed copies to
+  another folder, Undo; the attached sound, remembered look, Open Recent and session files follow.
+  See [Renaming files](#renaming-files).
+- **Channel-packed maps:** view, extract and pack ORM / ARM / RMA / MRA / Unity Mask Map textures – see
+  [Channel-packed maps](#channel-packed-maps-orm-and-others).
+- **Sessions:** each sequence remembers its look; a whole review can be saved as an `.exrv` file – see
+  [Remembered looks and session files](#remembered-looks-and-session-files).
+
+### Controls (sequences and images)
 
 | Input | Action |
 |---|---|
@@ -295,6 +322,13 @@ If you move the folder later, run `install.bat` again.
 | Alt + X | Clear In / Out |
 | Ctrl + Shift + F | Freeze B (in A/B compare) |
 | Ctrl + P | Print (the PDF… button saves a PDF) |
+| Ctrl + Shift + N / G / S | NaN / fireflies, Flicker, Scopes |
+| Ctrl + Shift + M | Metadata window |
+| Ctrl + Shift + B | Burn-in on / off (its arrow: settings) |
+| Ctrl + Shift + K | Contact sheet |
+| Ctrl + Alt + T | Trim to In / Out |
+| Ctrl + Shift + U | Performance panel (📊 in the status bar) |
+| Ctrl + Alt + / | Purge memory: empty the frame caches |
 
 ### 360° view
 
@@ -311,380 +345,6 @@ view.
 For top/bottom or side-by-side stereo renders, choose one eye in **Stereo** first.
 
 ![Looking around a 360° equirectangular render](docs/screenshots/EXRView5.gif)
-
-### 3D models
-
-Open or drag in a model file. The timeline and image tools are hidden while a model is shown;
-opening an image sequence switches back.
-
-![Quick look at a 3D model](docs/screenshots/EXRView7.gif)
-
-| Input | Action |
-|---|---|
-| Left-drag | Orbit |
-| Middle-drag / Alt + left-drag / Shift + left-drag | Pan |
-| Mouse wheel | Zoom |
-| Double-click / F | Frame the model |
-| Q / W / E / R | Select / Move / Rotate / Scale (gizmo in the view) |
-| K | Measure lengths and areas; again: hide / show (Enter / Esc ends, Backspace takes a point back, Ctrl+C copies as text) |
-| D | Display mode: Shaded, Shaded + Wire, Wireframe, Normals, X-Ray (see-through faces with the model's edges), Bounding box, Shaded + Bounding box (with the size along X / Y / Z in the units in use) |
-| Space | Animated models (characters with a skeleton, moving parts): play / pause the animation – the animation bar under the 3D view |
-| L | PBR on / off: all texture maps at once, lit by an HDRI (PBR button; its arrow: settings, HDRI, ground, normal map OpenGL / DirectX) |
-| Shift + L | The HDRI behind the model on / off (PBR) |
-| Shift + right-drag | Turn the HDRI around the model (PBR) |
-| T / G | Textures / grid on or off. The grid lies at the world's 0 (Y = 0, with the axes) – Ctrl+B puts the model on it; the arrow of the Grid button switches it to *under the model*; the arrow also sets the **grid colour** and strength |
-| Colour (button) | The model's colour where no texture is shown: material colour, greys, clay, blue-grey or any other |
-| Texture list (next to Textures, PBR off) | Show the model with another of its maps: Base colour, Normal, Roughness / Metallic, Occlusion, Emissive ... The glTF Roughness / Metallic map can also be shown one channel at a time: Roughness (G), Metallic (B) |
-| X | Coloured X / Y / Z world axes at 0, 0, 0 on or off (labelled *World 0, 0, 0*; the pivot has its own small axes, labelled *Pivot*, joined to 0, 0, 0 by a dashed line when apart, with its distance from 0, 0, 0 along X / Y / Z; the small axes in the bottom-left corner are always shown) |
-| U | Z-up: stand up models that use Z as up (e.g. from 3ds Max) |
-| P | Show / hide the pivots (in 3D; with images P is the 360° view) |
-| Shift + P | Pivot on any of the 27 points of the bounding box (corners, edge middles, face centres, centre) |
-| Insert | Move / turn the pivot by hand: the Move gizmo moves only the pivot, Rotate turns its axes; Shift+click on the model puts the pivot on that point |
-| V | Snap vertex on / off: moving with the gizmo, the pivot sticks to a vertex near the cursor (other objects' vertices when moving objects) |
-| O | Outliner on the left: a tree of the objects (show / hide, select; click empty space to select none) with their LOD levels under them (in 3D; with images O is the out point) |
-| Click / Ctrl + click | Select an object / add or remove one (click an empty place to clear) |
-| Ctrl + Z | Undo a pivot or move change |
-| Ctrl + B | Drop to origin: pivot to the bottom, move to 0, 0, 0, reset transforms (selected objects, or the whole model) |
-| Ctrl + E | Export the model (FBX, OBJ, GLB / glTF, USD / USDZ) – Export everywhere, as with images |
-| Ctrl + Shift + E | Save the 3D view as an image |
-| Ctrl + Shift + U | Performance panel: RAM, CPU, GPU, disk (📊 in the status bar) |
-| Ctrl + Alt + P | Purge memory: empty the frame caches |
-| ⏱ (status bar) | Work time per sequence / model – carries on when reopened; projects, CSV |
-| Ctrl + Shift + R | Record the 3D view: an animation → video (MP4, ProRes) or PNG / JPEG sequence, with burn-in |
-| Ctrl + Shift + P | Asset preview (thumbnail next to the model; Turn / Tilt or drag in the picture) |
-| Ctrl + Shift + T | Turntable (MP4, GIF, WebP, PNG sequence, sprite sheet) |
-| Ctrl + Shift + X | Textures: find missing ones, set maps by hand |
-| Ctrl + Shift + L | LODs and collision (fewer-triangle levels, UCX / UBX collision, FBX for Unreal) |
-| Ctrl + Shift + W | Auto UV – unwrap the model or the selected objects (smart projection / xatlas) |
-| Ctrl + Shift + J | Bake – move the textures from one UV set to another |
-| Ctrl + T | Tileable texture: any texture of the model |
-| H / Shift + H / Alt + H | Hide the selected objects / hide all but the selected / show all objects |
-| Right-click | Model info and warnings (e.g. textures that were not found) |
-| Ctrl + Shift + E | Save view: PNG / JPEG up to 4× the window size, optionally with a transparent background, with or without grid and axes |
-| Ctrl + P | Print the 3D view (PDF… button: save as PDF) |
-
-**PBR** (the PBR button next to Textures, or L): all the model's maps at once – base colour, normal map,
-roughness (or glossiness), metallic, occlusion or ORM (R = occlusion, G = roughness, B = metallic), emissive
-and opacity (cut-outs) – lit by an HDRI, like in a game engine. There is no ray tracing, so it is instant:
-diffuse light comes from the HDRI, reflections from its blurred levels (blurrier on rougher surfaces), and a
-filmic tone curve keeps bright highlights soft. The arrow next to the button: **PBR settings…** (light – the
-built-in soft studio or your own .hdr / .exr, a list of recent ones; turn the light; exposure; the HDRI behind
-the model with blur; normal map Auto (by the _GL / _DX name) / OpenGL / DirectX and its strength; occlusion
-on / off; *Show* one input on its own – base colour, normals, roughness, metallic, occlusion, emissive, opacity – to check the
-maps), **HDRI behind the model** (Shift+L) and **Ground**: a soft contact shadow under the model and a dark
-floor instead of the lower half of the HDRI, so nothing lights the model from below and it stands on the
-ground. **Floor seen** (next to Ground, and in the PBR menu) switches the dark floor in the background on / off –
-off keeps only the shadow over the HDRI as it is (a shadow catcher). Shift + right-drag turns the HDRI. Asset previews and turntables can use the PBR look too (with or
-without the ground shadow).
-
-**Animated models** (FBX, GLB / glTF – characters with a skeleton, e.g. from Mixamo, Blender, 3ds Max, Unreal,
-or objects that move): an animation bar appears under the 3D view – play / pause (Space), the take (when the
-file has several, e.g. Idle, Walk, Run), a time slider with the time and frame, speed (×0.1 – ×2), frame rate
-(the file's, or 24 – 60 fps with a warning that the speed is then not natural), Loop, Ping-Pong,
-**Root motion / In place**, **Follow**, **Bones** (draws the skeleton over the model) and **Rest pose**.
-The animation has the same timeline as sequences: In (I) / Out (Alt+O), markers (Ctrl+M, Alt+← / →), click
-or drag to scrub – and **Shift + left-drag** in the 3D view scrubs too. Record, Turntable and Asset preview use
-In – Out and the markers.
-For a walk or run that moves the character (e.g. Mixamo without *In Place*): **Root motion** – it really
-walks, and each loop goes on from where the last one ended, so you can see whether the feet slide; **In
-place** – it walks on the spot (the side sway stays), like Mixamo's *In Place*, from the same file. **Follow**
-moves the camera along with the character; the grid stays put and grows with the walk. The moving bone
-(Hips, root …) is found by itself; for takes that do not move the character these choices are greyed out.
-To open animated models without their animation – in the rest pose, as plain still models – choose **Still**
-in the arrow of Open… (*Animated 3D models open as*) or in 3D settings; an open model is opened again the new
-way. The model info (right-click) lists the takes. The pose is only shown – exports, checks and
-*Changes since opening* use the model in its rest pose. Not supported yet: blend shapes / morph targets
-(facial expressions). Move / Rotate / Scale are off for animated models (the animation places the parts on
-every frame); export asks for the pose – Rest pose or the frame shown (still meshes, any format) – or writes the model
-**animated** as FBX, GLB or glTF: skeleton, skin and all takes (or the take shown, In – Out). Animated FBX
-keys every frame and writes one take (Animation Stack) each, in the axes / units chosen for the program.
-
-FBX and OBJ files that also contain lines or splines (e.g. from 3ds Max) are loaded too:
-the lines are skipped, and binary FBX files that the main library cannot read are opened
-with a built-in FBX reader, which also reads textures embedded in the FBX.
-
-**Units and grid:** FBX, USD, DAE and glTF files store their units, and EXR View reads them.
-OBJ, STL, PLY and 3DS files contain only numbers, so choose what one unit means in the
-**Units** list (e.g. cm for a 3ds Max export). The grid then uses round real sizes
-(1 mm, 1 cm, 10 cm, 1 m, ...), its cell size is shown in the bottom-left corner, and the
-model info shows the size in real units.
-
-Textures are looked for next to the model and in `textures` / `maps` subfolders. If the
-file does not link any textures at all (typical for Quixel Megascans FBX), images named like
-the model are used: `Rock_Low.fbx` → `Rock_Low_4K_BaseColor.jpg`, `_Normal`, `_Roughness`,
-`_AO`, `_Metallic`, `_Opacity`, `_Displacement`. USD
-files use their own up axis automatically. MaterialX materials are not read (the model is
-shown in grey).
-
-**Check model** (in the 3D toolbar) opens a narrow panel on the right of the 3D view and lists,
-with ✓ / ⚠ and numbers: open edges, non-manifold edges, flipped neighbours (normals),
-degenerate and duplicate faces, separate and tiny loose parts, meshes without UVs, overlapping /
-mirrored / zero-area UVs, UVs outside 0–1, UV seams, n-gons and loose vertices (read from OBJ,
-binary FBX and USD files; glTF keeps only triangles). Tick a line to see the problem in the 3D
-view in its own colour (faintly also through the model); **Show all in 3D** at the top ticks
-or unticks them all. **Copy report** puts it all on the clipboard. **Save report…** writes it to a text file next to the model
-(e.g. `model_check.txt`). The results are saved (in `%LOCALAPPDATA%\EXRView\check`, up to 1 GB, oldest
-removed first): opening the same, unchanged file again shows the check at once – a note says so, and
-**Check again** works it out anew. A changed file is always checked again. Mirrored or overlapping UVs and open edges can be on purpose (symmetric models,
-planes, leaves) – they are shown, not judged.
-
-**Fix** (at the bottom of the Problems tab) repairs the simple things, on the selected objects or else
-the whole model: **Remove degenerate faces**, **Remove duplicate faces** (one copy stays), **Remove tiny
-loose parts**, **Turn flipped faces round** (neighbouring faces are made to agree; each piece faces the
-way its vertex normals – or most of its surface – point, and vertex normals that end up pointing
-against their faces are turned too), **Remove unused vertices**, or **Fix all of these**. Each entry
-shows how many were found; the check runs again afterwards. Ctrl+Z undoes, **Model ▸ Export…** saves the
-fixed model. Open edges, non-manifold edges and UV problems are left to a 3D program.
-
-Under the list, **Since opening** shows what changed since the model was opened – per object how it
-was moved (where its pivot went), rotated (angle, and the axis when it is X, Y or Z) and scaled –,
-triangles, LODs, textures, collision – and how the problem counts changed compared with the first check
-(e.g. *Degenerate faces: 12 → 0*). **Copy report** includes it.
-
-Above the list, next to the size: the model's **volume** when it is closed (≈ when only a few edges
-are open) and its **surface** area – for an open model or one without thickness, the surface alone –
-in the units chosen in the toolbar (mm³ / cm³ / m³, mm² / cm² / m²).
-
-**Leaving a changed model.** When you open another file, open a session or quit, and the model was
-changed (moved, scaled, fixed, LODs, collision, textures, pivot) but not exported, EXR View asks first and
-shows the *Since opening* list: **Export…**, **Close without exporting** or **Cancel**. After an export
-(Model ▸ Export… or the LOD export) it does not ask again – until you change something more.
-**Back to the file** drops the changes on purpose and does not ask.
-
-To see the problems better: **Lines** (Normal / Thick / Extra thick – thick also outlines marked faces),
-**Dark edge** (a dark rim around lines and dots so they stand out on any colour), and your own colour
-per problem – double-click a line in the list to pick it, right-click to reset one or all colours.
-The settings are remembered.
-
-The **Budget** tab of the same panel adds up what the model costs in Unreal, for a chosen target
-(Desktop / console, Mobile (Android), VR): triangles and GPU vertices per LOD, draw calls (objects ×
-materials), each texture with its size, the compression Unreal gives that kind of map (BC1 / BC5 /
-BC7 …, ASTC on mobile) and its memory with mips – not the file size –, the total, the collision and
-the UVs (lightmap UV or not). **Worth a look** lists what is over the usual limits for the target
-(too many triangles, 4K maps on mobile, no LODs, no collision …). **Since opening** lists what changed
-since the model was opened: triangles, LODs, draw calls, texture memory, maps added or taken off,
-missing textures, collision shapes, moved / scaled. **Copy as text** puts it on the clipboard.
-
-![Check model panel and the bounding box with the size along X / Y / Z](docs/screenshots/EXRView_04.jpg)
-
-**UV map** (in the 3D toolbar) splits the view: the model on the left, its UV map on the right –
-drag the bar between them to change the sizes (double-click or right-click it for the default
-sizes). **Background** puts the UV checker, one of the model's texture maps (base colour, normal,
-roughness …) or any picture behind the UVs; the list next to it shows one channel as grey (e.g. Roughness = G
-and Metallic = B of a glTF metallic-roughness map, or the channels of an ORM picture). The slider next to it fades the background so the UVs stand out. **Alpha** shows what is transparent (empty areas and the background picture's own alpha) over a
-checkerboard. Buttons switch **Wire**, **Solid** (every island in
-its own colour), **Overlaps** (tinted red) and the **0–1 frame**; the colour square sets the wire colour. Wheel zooms, dragging pans, double-click
-fits. Below: Islands, Seams, Space used, Overlap, Mirrored faces, Outside 0–1 and UV sets.
-With several materials a list picks which UVs are shown – **All materials** (first) shows every UV of the model in one picture.
-**Save…** writes the UV map as an image – PNG, TGA, TIFF or EXR with a transparent background
-(alpha), or JPEG – at 512 to 8192 px, for the 0–1 tile (to paint textures over) or all tiles,
-with the wire (colour and width), solid islands, overlaps, background and frame as you choose.
-
-**Auto UV** (next to UV map, Ctrl+Shift+W) unwraps the model – or the selected objects – automatically:
-**Smart projection** (built in, like Blender's *Smart UV Project*: faces within an angle limit become one island,
-projected flat) or **xatlas** (fewer seams, comes with the 3D models part of install.bat, Python 3.10 – 3.13).
-All islands keep the surface's real size (the same texel density everywhere), none is mirrored or overlaps, and
-they are packed by their real shapes (small ones in the gaps of big ones) into the UV square with a padding in pixels for the chosen texture size – all objects in one
-square, or each object in its own. The result goes to **UV 1** (replacing it – the old textures will not fit) or
-to a **new UV set** (e.g. lightmap UVs for Unreal). Every triangle stays; vertices on the seams are split.
-Animated models are unwrapped in the rest pose and keep their skin weights. The view keeps the textures you had
-(a model without textures gets the UV checker). Ctrl+Z undoes; Export writes the UVs.
-
-**Bake** (next to Auto UV, Ctrl+Shift+J) moves the model's textures from one UV set to another – e.g. after
-Auto UV added a UV 2: every map (base colour, normal, ORM / roughness / metallic, AO, emissive …) is redrawn
-for the new UVs. Each texel is traced back through its triangle to the old UVs, so the result is exact; tangent-
-space normal maps are turned into the new UVs' tangent frame (OpenGL or DirectX as set in PBR settings). The
-islands get a padding in pixels, the size is each texture's own or one you choose, and the new textures are
-saved as PNG (`Model_Material_BaseColor.png` …) and put on the model; optionally the new UVs become UV 1, so
-model, textures and exports fit together at once. Ctrl+Z undoes. (Baking from a separate high-poly model comes
-next.)
-
-![UV map with the base colour map behind the UVs, texel density, and the model in Shaded + Bounding box](docs/screenshots/EXRView_03.jpg)
-
-**Lines** (next to Display) sets the line colour: one for Shaded + Wire, one shared by Wireframe
-and X-Ray – e.g. black outlines when the model is light or textures are off.
-
-**UV checker:** *UV checker* in the texture list puts a test texture on the model to see stretching,
-seams, texel density, rotation and mirrored UVs. *UV checker settings…* (or **Settings…** next to the
-UV map background) opens a window with a preview: **Checker** (two colours), **Color grid** or **Grid lines**;
-2×2 – 256×256 cells; cell labels (A1 …), direction arrows (+V up) and subdivision lines on / off; the colours;
-the size (512 – 8192 px); **Save PNG…** to use it as a texture in 3ds Max, Blender or Unreal. The same
-checker is used on the model and in the UV map.
-
-![UV checker settings, the rotate gizmo and the UV map with a faded checker background](docs/screenshots/EXRView_06.jpg)
-
-**Picture…** in the same list puts any picture of yours (PNG, JPG, TGA, TIFF, EXR …) on the model
-as a temporary texture – an orange note in the viewport and the status bar says it is not one of
-the model's maps. The last picture stays in the list for the next models.
-
-**Objects** (in the 3D toolbar) lists the separate objects of the model, with the names from the 3D
-program, each with a tick to show or hide it: filter by name, All / None / Invert, Fit to the objects
-shown, and double-click an object to show only that one. Two locks per object: the **orange lock** keeps
-it from being selected (clicks in the view go through it to what is behind), the **red lock** keeps it
-from being moved (gizmo, Ctrl+B, Move to 0,0,0 – locked objects stay where they are). Click a lock to
-turn it on or off (on a selected row: for all the selected rows); **Lock selected** and **Unlock all**
-are under the list. The header row above the list does the same for all objects at once: its box
-shows or hides every object, its two locks lock or unlock every object.
-
-**Texel density** (in the UV map): pixels per metre for the texture size of the material's base colour
-map or one you pick, shown as the average with the low and high end – for the model, the selected object
-or one UDIM tile. **Heatmap in 3D** colours the model against its average or a target (e.g. 1024 px/m):
-blue = too few pixels, green = about right, red = too many, magenta = no UV area.
-
-**Settings** in 3D: the background colour, the largest texture size (2048 – 16384 px; bigger maps are made
-smaller when a model opens) and how much room the saved model checks may take (with Clear saved checks).
-
-**Selecting:** click an object in the 3D view (or its name in the Objects list) to select it – it is
-tinted orange; Ctrl+click adds or removes objects, a click on an empty place clears. Check model and
-the UV map then show only that object (its UVs over the faint UVs of the others); **Whole model** goes back.
-A click on a UV island in the UV map selects its object too (click again for the next object sharing
-that UV space). While objects are hidden, a note in the 3D view says how many.
-
-**Model menu** (in the 3D toolbar): **Drop to origin** (Ctrl+B) – pivot to the lowest point, move to 0, 0, 0 and reset the transforms in one step (handy for models made by AI generators, which often have the pivot in the middle and float off the ground: one key and they stand on the ground at 0, 0, 0 with the pivot at the base); **Pivot** – bottom, centre, top, left, right, front, back, the world
-origin, the original one from the file, or **any of 27 box points…** (Shift+P: a small window with
-three 3 × 3 grids – top, middle and bottom of the bounding box – for the 8 corners, 12 edge middles, 6
-face centres and the centre; it stays open, a click sets the pivot), or **by hand** (Insert: the Move gizmo then
-moves only the pivot – *PIVOT ONLY* next to it, grid snap works – and **Shift+click** on the model puts
-the pivot on that point, snapping to corners; Insert again ends it; with **Snap vertex** (V, in the
-Snap button's menu) the dragged pivot sticks to the vertex nearest the cursor; **Rotate** (E) turns the pivot's
-axes – the object's own axes: the gizmo's *Local* setting follows them, and FBX / glTF exports write
-the object with that rotation, its vertices in its own axes. Unreal bakes a node's rotation into the
-vertices on import unless *Transform Vertex to Absolute* is off) – for the selected objects (each its own) or, with nothing
-selected, for the whole model; **Move to 0, 0, 0** moves them so the pivot is at the origin; **Show pivots**;
-**Undo** (Ctrl+Z) and **Back to the file**. The file itself is never changed.
-
-**Measure** (K, or the button next to Scale): click points on the model – each click goes on from the
-last point, so you can walk round an area. Every part shows its length (a single line also shows how far
-apart its ends are along X, Y and Z), a path with several parts its **total**. Click the **first point
-again** to close the outline: it is filled lightly and shows its **area** (in the chosen units², e.g.
-cm²) and perimeter; "≈" marks an outline that is not flat (its area is then the area of the outline
-seen face-on). Points snap to the nearest corner (a square marks it; a circle is a point on the surface);
-hold **Alt** to place a point anywhere on the surface. **Enter** or **Esc** ends the line, **Backspace**
-takes the last point back, Esc again clears all; **Ctrl+C** copies all lengths and areas as text.
-Press **Measure** (K) again to hide the measurements (the button says *Measure (hidden)*) and once more
-to see them again – they are not deleted. They stay while you orbit and show in Save view images.
-
-**Move / Rotate / Scale** (Q / W / E / R, or the buttons in the 3D toolbar): a gizmo on the selected
-objects (or, with nothing selected, the whole model) – arrows and plane squares to move, the centre
-circle to move freely along the screen, rings to rotate,
-axis boxes and a centre box (uniform) to scale; rotation and scale turn around each object's pivot. Every
-change goes straight into the vertices; Ctrl+Z undoes. **World / Local** axes; one **Snap** button (coloured
-while any is on) with grid steps, vertices (V), rotate steps (1 – 90°) and scale steps (1 – 50 %), each on / off with
-its step size.
-
-**Convert a folder of 3D models…** (Model menu, or the arrow next to Open – also without a model open):
-every model in a folder (and its subfolders, if you like) written in another format in one go – FBX, OBJ,
-GLB, glTF, USD / USDA / USDZ – with the same choices for all: which kinds of files to take (OBJ, FBX,
-GLB / glTF, USD, others), FBX axes and units, **pivots** (keep, drop to origin like Ctrl+B, or each
-object's bottom / centre / top / world origin), each object at 0, 0, 0, the units the files are in, and
-the **simple fixes** (degenerate and duplicate faces, unused vertices). The subfolders are made again in
-the output folder (by default *<folder>_converted*); files already there are skipped or replaced. A
-progress bar and a list show each file (✓ converted, ✗ failed with the reason, – skipped); the list is
-also saved as *convert_report.txt* in the output folder. Textures go along at full size.
-
-**Export…** (in the top bar next to Open, Ctrl+E) writes **FBX** (7.4 binary – or text, if you tick it), **OBJ + MTL**, **GLB**, **glTF**, **USD**, **USDA** or
-**USDZ**: the whole model, only the objects shown, the selected objects, or every object to its own file
-(named after the object). Each object is written at its pivot (OBJ has no pivots: vertices stay where they
-are); optionally every object is put at 0, 0, 0. Textures go along when the model has them – the original
-files are copied next to the export (packed into GLB / USDZ). glTF is converted to Y-up metres; FBX is converted to the program it is for – Z up in centimetres (3ds Max,
-Unreal), Z up in metres (Blender), Y up in centimetres (Maya) or Y up in metres (Unity) – so objects
-import with no rotation and 100 % scale.
-
-![An exported FBX in 3ds Max: at 0, 0, 0 with the pivot at the base, 100 % scale](docs/screenshots/EXRView_08.jpg)
-
-![An exported FBX ("Z up, metres – Blender") in Blender: at 0, 0, 0, no rotation, scale 1](docs/screenshots/EXRView_07.jpg)
-
-**UV sets and UDIMs:** a model with several UV sets (for example a lightmap UV) gets a *UV 1 / UV 2*
-list next to the texture list – textures, the checker and pictures use that set. The UV map can
-show one set at a time or all sets overlaid (each in its own colours). Models using UDIM tiles show
-the tile borders and numbers (1001, 1002 …) on the UV map; a list shows all tiles or one tile on its
-own – then islands, seams, mirrored faces, faces, space used and overlap are all for that tile.
-
-#### Textures
-
-Opening a model, EXR View looks for each texture where the file says, next to the model, in its
-`textures` / `maps` / `images` folders, then by the same name with **any picture extension**
-(`Wood_D.tga` → `Wood_D.png`) in the model's folder tree, its parent folder and folders you showed
-before. A model whose file names no textures at all (OBJ without .mtl, downloads, AI models) gets the
-pictures beside it whose **names** say which map they are (`Robot_BaseColor.png`, `_Normal`, `_ORM` …).
-The status bar says when something is still missing.
-
-**Model ▸ Textures…** (Ctrl+Shift+X) lists every material with its maps – found (and how), embedded,
-or ✗ missing with the file the model asks for:
-
-- **Look in folder…** finds the missing pictures in a folder and its subfolders; the folder is
-  remembered and searched for later models too.
-- **Find by name…** gives the materials the pictures of a folder by their names (BaseColor / Albedo /
-  Diffuse, Normal, Roughness, Metallic, AO, ORM, Emissive, Height, Opacity …).
-- **Choose…** (or double-click), **drag a picture from Explorer onto a row**, **Add map ▾**, **Remove**.
-
-The view updates at once, and exports (FBX, OBJ, glTF / GLB, USD) carry the maps as now shown.
-
-#### LODs
-
-**Model ▸ LODs…** (Ctrl+Shift+L) makes levels with fewer triangles – for Unreal (meshes with
-translucent materials, mobile / VR projects, where Nanite does not help), Unity and others:
-
-- **LODs** 2 – 8 (LOD0 is the model as it is) and the **share of triangles** for each level
-  (100 / 50 / 25 / 12 % by default); the triangle count is shown next to each.
-- **Make LODs**, then click **LOD0 … LODn** (in the LODs window or in the **Outliner**, O) to see
-  each level in the view. Made LODs stay while the model is open – close and reopen the window,
-  they are still there; moving or changing the model drops them. An FBX with LODs (`…_LODs.fbx`, or
-  objects named `…_LOD0`, `_LOD1` …) opens showing LOD0, with the same buttons for the other levels. UV seams and sharp
-  edges are kept (MeshLab's quadric edge collapse); **Keep open borders** keeps open edges in
-  shape (when a low share cannot be reached that way, the borders are held but allowed to move). Only the first UV set is kept in LOD1 and up. Very low shares on models made of many
-  small parts can lose pieces – check each level with Show.
-- **Export…**: one **FBX with a LOD Group** – in Unreal tick *Import Mesh LODs* and all levels go
-  into one Static Mesh – or **one FBX per level** (`Name_LOD0.fbx` …), for Unreal / 3ds Max,
-  Blender, Maya or Unity; suggested Unreal screen sizes are shown. **Folder…** makes and exports
-  LODs for every model in a folder.
-- Needs the optional *LODs for 3D models* part (PyMeshLab, about 55 MB) – choose it in `install.bat`.
-
-#### Collision for Unreal
-
-In the same window (**Model ▸ LODs and collision…**), **Collision for Unreal** adds simple collision
-to the FBX: a **box**, **sphere** or **capsule** per object, a **convex hull** per object, or
-**convex hulls per loose part** (parts smaller than a set share of the object are skipped). Hulls
-keep at most the set number of points (8 – 255; 8 – 32 is usual). The shapes are shown as green
-wire in the view. They are written as `UBX_` / `USP_` / `UCP_` / `UCX_<mesh>_01 …` meshes next to the
-mesh – with LODs next to the LOD Group, named after LOD0 – which Unreal's importer turns into the
-mesh's simple collision. Without LODs, Export writes the model with its collision
-(`Name_collision.fbx`). Box, sphere and capsule work without PyMeshLab; convex hulls need it. The collision is also listed in the **Outliner**: tick / untick the *Collision* row to show or hide it, and untick a single shape to leave it out of the view and of the FBX.
-
-#### Asset previews
-
-**Save view ▾ ▸ Asset preview…** (Ctrl+Shift+P) makes a square thumbnail of the model for an asset
-library (Connecter and others pick up `Chair.png` next to `Chair.fbx`):
-
-- **Size** 256 – 2048 px, **background** transparent, one colour or a gradient.
-- **Angle**: 3/4 view from above (front right or left), front, or the current view.
-- **Object fills the frame** crops to the object and centres it with a margin.
-- **Model's base colour textures** shows the colour textures whatever map the viewport shows;
-  the display mode (Shaded, Wire …) is taken from the 3D toolbar. Grid, axes, selection and pivots
-  are left out.
-- **Save preview** for the open model, or **Folder…** for every model in a folder (with subfolders):
-  each one is opened, rendered and saved next to itself; models that already have a picture are
-  skipped unless *Replace existing pictures* is ticked. A model's own texture is never replaced –
-  the preview is then saved as `Name_preview.png`.
-
-#### Turntables
-
-**Save view ▾ ▸ Turntable…** (Ctrl+Shift+T) renders the model going round:
-
-- **Rotate**: the camera goes round and the light stays on the object (its dark side comes into
-  view), or the object turns under a studio light that stays in place.
-- **Length** in frames and fps (30 by default), **direction** (clockwise / counter-clockwise seen
-  from above), **camera height** and the **start** angle (0° front, 90° right side).
-- **Size** square (512 – 2048), 16:9 (HD, Full HD) or vertical 9:16; **background** transparent, one
-  colour or a gradient; **object fills the frame** – one crop that holds the object in every frame.
-- **Save as** any of: **MP4** (H.264), **animated GIF**, **animated WebP** (smaller, with real
-  transparency), a **PNG sequence** (with transparency, for After Effects) and a **sprite sheet**
-  (all frames in one picture, at most 8192 px, with a .txt listing columns, rows and fps).
-  MP4 and GIF cannot be transparent – a transparent background becomes the background colour.
-- Saved next to the model (`Chair_turntable.mp4`, `Chair_turntable.gif`, `Chair_turntable/` …) or in
-  a chosen folder; **Folder…** renders a turntable for every model in a folder.
-- The slider under the preview looks through the turn. GIF / WebP are made with Pillow (run `install.bat`
-  again after updating), or with ffmpeg when Pillow is missing.
 
 ### Tips for large (8K / 360 stereo) sequences
 
@@ -980,13 +640,465 @@ the model's folder), *Pack channels* and *Pack folder* start next to the model, 
 inside a GLB or FBX. A glTF metallic-roughness map is saved as `_ORM` (R = AO, G = Roughness,
 B = Metallic), so *Extract channels* splits it right away.
 
-### Colour
+### View transforms (colour)
 
 - **Linear (raw):** no transform.
 - **sRGB, Rec.709, Gamma 2.2:** standard display curves.
 - **OCIO:** choose the input colour space, display and view. Unreal Engine renders are
   usually *Linear Rec.709 (sRGB)*. The built-in config includes ACES 2.0 and
   Un-tone-mapped views. Use **Config…** to load your own `.ocio` file.
+
+## 3D models
+
+Open or drag in a model file. The image tools are hidden while a model is shown (an animated model gets
+its own animation bar and timeline); opening an image sequence switches back.
+
+![Quick look at a 3D model](docs/screenshots/EXRView7.gif)
+
+At a glance:
+
+- **Formats:** OBJ, FBX, GLB / glTF, USD / USDA / USDC / USDZ, STL, PLY, DAE and 3DS – opened the same way as
+  an image.
+- **Viewing:** shaded, wire, X-Ray, normals and bounding box (with sizes); **PBR** with all maps lit by an HDRI
+  and a ground shadow; one map at a time, a UV checker or any picture; grid, axes, units; normals worked out by
+  angle for files that have none. PBR has no ray tracing – it is a fast look, not a final renderer.
+- **Animated models:** skinned characters and moving objects play, with takes, speed, stepped playback, root
+  motion / in place, bones, a timeline with In / Out and markers, and recording to video.
+- **Objects:** Outliner, selecting, hiding, locks, move / rotate / scale gizmo with snapping, pivots (27 box
+  points or by hand), Drop to origin, measuring lengths and areas.
+- **Checking:** Check model (open edges, flipped faces, UV problems …) with simple fixes, an Unreal budget,
+  the UV map with texel density, UDIMs and UV sets.
+- **UVs and textures:** **Auto UV** (unwrap), **Bake** (textures to the new UVs), a texture finder, tileable
+  textures.
+- **Game-ready assets:** LODs, Unreal collision, export to FBX (also animated), OBJ, GLB / glTF (also animated)
+  and USD, converting whole folders.
+- **Pictures of the model:** Save view, asset previews, turntables, Record view, print and PDF.
+
+### Controls (3D)
+
+| Input | Action |
+|---|---|
+| Left-drag | Orbit |
+| Middle-drag / Alt + left-drag / Shift + left-drag | Pan |
+| Mouse wheel | Zoom |
+| Double-click / F | Frame the model |
+| Q / W / E / R | Select / Move / Rotate / Scale (gizmo in the view) |
+| K | Measure lengths and areas; again: hide / show (Enter / Esc ends, Backspace takes a point back, Ctrl+C copies as text) |
+| D | Display mode: Shaded, Shaded + Wire, Wireframe, Normals, X-Ray (see-through faces with the model's edges), Bounding box, Shaded + Bounding box (with the size along X / Y / Z in the units in use) |
+| Space | Animated models (characters with a skeleton, moving parts): play / pause the animation – the animation bar under the 3D view |
+| L | PBR on / off: all texture maps at once, lit by an HDRI (PBR button; its arrow: settings, HDRI, ground, normal map OpenGL / DirectX) |
+| Shift + L | The HDRI behind the model on / off (PBR) |
+| Shift + right-drag | Turn the HDRI around the model (PBR) |
+| T / G | Textures / grid on or off. The grid lies at the world's 0 (Y = 0, with the axes) – Ctrl+B puts the model on it; the arrow of the Grid button switches it to *under the model*; the arrow also sets the **grid colour** and strength |
+| Colour (button) | The model's colour where no texture is shown: material colour, greys, clay, blue-grey or any other |
+| Texture list (next to Textures, PBR off) | Show the model with another of its maps: Base colour, Normal, Roughness / Metallic, Occlusion, Emissive ... The glTF Roughness / Metallic map can also be shown one channel at a time: Roughness (G), Metallic (B) |
+| X | Coloured X / Y / Z world axes at 0, 0, 0 on or off (labelled *World 0, 0, 0*; the pivot has its own small axes, labelled *Pivot*, joined to 0, 0, 0 by a dashed line when apart, with its distance from 0, 0, 0 along X / Y / Z; the small axes in the bottom-left corner are always shown) |
+| U | Z-up: stand up models that use Z as up (e.g. from 3ds Max) |
+| P | Show / hide the pivots (in 3D; with images P is the 360° view) |
+| Shift + P | Pivot on any of the 27 points of the bounding box (corners, edge middles, face centres, centre) |
+| Insert | Move / turn the pivot by hand: the Move gizmo moves only the pivot, Rotate turns its axes; Shift+click on the model puts the pivot on that point |
+| V | Snap vertex on / off: moving with the gizmo, the pivot sticks to a vertex near the cursor (other objects' vertices when moving objects) |
+| O | Outliner on the left: a tree of the objects (show / hide, select; click empty space to select none) with their LOD levels under them (in 3D; with images O is the out point) |
+| Click / Ctrl + click | Select an object / add or remove one (click an empty place to clear) |
+| Ctrl + Z | Undo a pivot or move change |
+| Ctrl + B | Drop to origin: pivot to the bottom, move to 0, 0, 0, reset transforms (selected objects, or the whole model) |
+| Ctrl + E | Export the model (FBX, OBJ, GLB / glTF, USD / USDZ) – Export everywhere, as with images |
+| Ctrl + Shift + E | Save the 3D view as an image |
+| Ctrl + Shift + U | Performance panel: RAM, CPU, GPU, disk (📊 in the status bar) |
+| Ctrl + Alt + / | Purge memory: empty the frame caches |
+| ⏱ (status bar) | Work time per sequence / model – carries on when reopened; projects, CSV |
+| Ctrl + Shift + R | Record the 3D view: an animation → video (MP4, ProRes) or PNG / JPEG sequence, with burn-in |
+| Ctrl + Shift + P | Asset preview (thumbnail next to the model; Turn / Tilt or drag in the picture) |
+| Ctrl + Shift + T | Turntable (MP4, GIF, WebP, PNG sequence, sprite sheet) |
+| Ctrl + Shift + X | Textures: find missing ones, set maps by hand |
+| Ctrl + Shift + L | LODs and collision (fewer-triangle levels, UCX / UBX collision, FBX for Unreal) |
+| Ctrl + Shift + W | Auto UV – unwrap the model or the selected objects (smart projection / xatlas) |
+| Ctrl + Shift + J | Bake – move the textures from one UV set to another |
+| Ctrl + T | Tileable texture: any texture of the model |
+| H / Shift + H / Alt + H | Hide the selected objects / hide all but the selected / show all objects |
+| Right-click | Model info and warnings (e.g. textures that were not found) |
+| Ctrl + Shift + E | Save view: PNG / JPEG up to 4× the window size, optionally with a transparent background, with or without grid and axes |
+| Ctrl + P | Print the 3D view (PDF… button: save as PDF) |
+
+### Viewing
+
+**PBR** (the PBR button next to Textures, or L): all the model's maps at once – base colour, normal map,
+roughness (or glossiness), metallic, occlusion or ORM (R = occlusion, G = roughness, B = metallic), emissive
+and opacity (cut-outs) – lit by an HDRI, like in a game engine. There is no ray tracing, so it is instant:
+diffuse light comes from the HDRI, reflections from its blurred levels (blurrier on rougher surfaces), and a
+filmic tone curve keeps bright highlights soft. The arrow next to the button: **PBR settings…** (light – the
+built-in soft studio or your own .hdr / .exr, a list of recent ones; turn the light; exposure; the HDRI behind
+the model with blur; normal map Auto (by the _GL / _DX name) / OpenGL / DirectX and its strength; occlusion
+on / off; *Show* one input on its own – base colour, normals, roughness, metallic, occlusion, emissive, opacity – to check the
+maps), **HDRI behind the model** (Shift+L) and **Ground**: a soft contact shadow under the model and a dark
+floor instead of the lower half of the HDRI, so nothing lights the model from below and it stands on the
+ground. **Floor seen** (next to Ground, and in the PBR menu) switches the dark floor in the background on / off –
+off keeps only the shadow over the HDRI as it is (a shadow catcher). Shift + right-drag turns the HDRI. Asset previews and turntables can use the PBR look too (with or
+without the ground shadow).
+
+**Lines** (next to Display) sets the line colour: one for Shaded + Wire, one shared by Wireframe
+and X-Ray – e.g. black outlines when the model is light or textures are off.
+
+**UV checker:** *UV checker* in the texture list puts a test texture on the model to see stretching,
+seams, texel density, rotation and mirrored UVs. *UV checker settings…* (or **Settings…** next to the
+UV map background) opens a window with a preview: **Checker** (two colours), **Color grid** or **Grid lines**;
+2×2 – 256×256 cells; cell labels (A1 …), direction arrows (+V up) and subdivision lines on / off; the colours;
+the size (512 – 8192 px); **Save PNG…** to use it as a texture in 3ds Max, Blender or Unreal. The same
+checker is used on the model and in the UV map.
+
+![UV checker settings, the rotate gizmo and the UV map with a faded checker background](docs/screenshots/EXRView_06.jpg)
+
+**Picture…** in the same list puts any picture of yours (PNG, JPG, TGA, TIFF, EXR …) on the model
+as a temporary texture – an orange note in the viewport and the status bar says it is not one of
+the model's maps. The last picture stays in the list for the next models.
+
+**Normals:** a file without normals (common for hard-surface models from some programs) is shaded with
+normals worked out by angle – smooth across edges flatter than 30°, hard across sharper ones. Check model ▸ Fix
+▸ *Normals (shading)* makes them again for any model: auto smooth 30° / 45° / 60°, flat or smooth.
+
+**Units and grid:** FBX, USD, DAE and glTF files store their units, and EXR View reads them.
+OBJ, STL, PLY and 3DS files contain only numbers, so choose what one unit means in the
+**Units** list (e.g. cm for a 3ds Max export). The grid then uses round real sizes
+(1 mm, 1 cm, 10 cm, 1 m, ...), its cell size is shown in the bottom-left corner, and the
+model info shows the size in real units.
+
+Textures are looked for next to the model and in `textures` / `maps` subfolders. If the
+file does not link any textures at all (typical for Quixel Megascans FBX), images named like
+the model are used: `Rock_Low.fbx` → `Rock_Low_4K_BaseColor.jpg`, `_Normal`, `_Roughness`,
+`_AO`, `_Metallic`, `_Opacity`, `_Displacement`. USD
+files use their own up axis automatically. MaterialX materials are not read (the model is
+shown in grey).
+
+FBX and OBJ files that also contain lines or splines (e.g. from 3ds Max) are loaded too:
+the lines are skipped, and binary FBX files that the main library cannot read are opened
+with a built-in FBX reader, which also reads textures embedded in the FBX.
+
+**Settings** in 3D: the background colour, the largest texture size (2048 – 16384 px; bigger maps are made
+smaller when a model opens) and how much room the saved model checks may take (with Clear saved checks).
+
+### Animated models
+
+**Animated models** (FBX, GLB / glTF – characters with a skeleton, e.g. from Mixamo, Blender, 3ds Max, Unreal,
+or objects that move): an animation bar appears under the 3D view. Its first row is laid out as the sequence
+bar – go to start / end (Home / End, In / Out first), previous / next frame (← / →), play backwards
+(Shift+Space) / play (Space), the frame number, frame rate, stepped playback, ♪, In, Out, Loop / Ping-Pong / Once
+and the timeline; the second row has what only animations have: the take (when the
+file has several, e.g. Idle, Walk, Run), the time and frame, speed (×0.1 – ×2), frame rate
+(the file's, or 12 – 60 fps with a warning that the speed is then not natural), **stepped playback** (On 2s / On 3s / 12 or 8 fps look – like hand-drawn animation, at natural speed), Loop, Ping-Pong,
+**Root motion / In place**, **Follow**, **Bones** (draws the skeleton over the model) and **Rest pose**.
+**♪ Sound** (for review, e.g. dialogue or music for the motion): *Attach sound…* (WAV, MP3, FLAC, … or the sound
+of a video), *Sound starts at…* (seconds of the animation), *Remove sound*. It is kept for that model file, plays
+along with the animation (restarted after a scrub or jump, looping with Loop) at ×1 and the file's frame rate –
+silent at other speeds, backwards and in Ping-Pong. The ♪ menu has *Sound on* (M) and a Volume slider (also the
+mouse wheel over ♪) – one volume for sequences and 3D.
+The animation has the same timeline as sequences: In (I) / Out (Alt+O), markers (Ctrl+M, Alt+← / →), click
+or drag to scrub – and **Shift + left-drag** in the 3D view scrubs too. Record, Turntable and Asset preview use
+In – Out and the markers.
+For a walk or run that moves the character (e.g. Mixamo without *In Place*): **Root motion** – it really
+walks, and each loop goes on from where the last one ended, so you can see whether the feet slide; **In
+place** – it walks on the spot (the side sway stays), like Mixamo's *In Place*, from the same file. **Follow**
+moves the camera along with the character; the grid stays put and grows with the walk. The moving bone
+(Hips, root …) is found by itself; for takes that do not move the character these choices are greyed out.
+To open animated models without their animation – in the rest pose, as plain still models – choose **Still**
+in the arrow of Open… (*Animated 3D models open as*) or in 3D settings; an open model is opened again the new
+way. The model info (right-click) lists the takes. The pose is only shown – exports, checks and
+*Changes since opening* use the model in its rest pose. Not supported yet: blend shapes / morph targets
+(facial expressions). Move / Rotate / Scale are off for animated models (the animation places the parts on
+every frame); export asks for the pose – Rest pose or the frame shown (still meshes, any format) – or writes the model
+**animated** as FBX, GLB or glTF: skeleton, skin and all takes (or the take shown, In – Out). Animated FBX
+keys every frame and writes one take (Animation Stack) each, in the axes / units chosen for the program.
+
+### Objects, pivots and moving
+
+**Objects** (in the 3D toolbar) lists the separate objects of the model, with the names from the 3D
+program, each with a tick to show or hide it: filter by name, All / None / Invert, Fit to the objects
+shown, and double-click an object to show only that one. Two locks per object: the **orange lock** keeps
+it from being selected (clicks in the view go through it to what is behind), the **red lock** keeps it
+from being moved (gizmo, Ctrl+B, Move to 0,0,0 – locked objects stay where they are). Click a lock to
+turn it on or off (on a selected row: for all the selected rows); **Lock selected** and **Unlock all**
+are under the list. The header row above the list does the same for all objects at once: its box
+shows or hides every object, its two locks lock or unlock every object.
+
+**Selecting:** click an object in the 3D view (or its name in the Objects list) to select it – it is
+tinted orange; Ctrl+click adds or removes objects, a click on an empty place clears. Check model and
+the UV map then show only that object (its UVs over the faint UVs of the others); **Whole model** goes back.
+A click on a UV island in the UV map selects its object too (click again for the next object sharing
+that UV space). While objects are hidden, a note in the 3D view says how many.
+
+**Model menu** (in the 3D toolbar): **Drop to origin** (Ctrl+B) – pivot to the lowest point, move to 0, 0, 0 and reset the transforms in one step (handy for models made by AI generators, which often have the pivot in the middle and float off the ground: one key and they stand on the ground at 0, 0, 0 with the pivot at the base); **Pivot** – bottom, centre, top, left, right, front, back, the world
+origin, the original one from the file, or **any of 27 box points…** (Shift+P: a small window with
+three 3 × 3 grids – top, middle and bottom of the bounding box – for the 8 corners, 12 edge middles, 6
+face centres and the centre; it stays open, a click sets the pivot), or **by hand** (Insert: the Move gizmo then
+moves only the pivot – *PIVOT ONLY* next to it, grid snap works – and **Shift+click** on the model puts
+the pivot on that point, snapping to corners; Insert again ends it; with **Snap vertex** (V, in the
+Snap button's menu) the dragged pivot sticks to the vertex nearest the cursor; **Rotate** (E) turns the pivot's
+axes – the object's own axes: the gizmo's *Local* setting follows them, and FBX / glTF exports write
+the object with that rotation, its vertices in its own axes. Unreal bakes a node's rotation into the
+vertices on import unless *Transform Vertex to Absolute* is off) – for the selected objects (each its own) or, with nothing
+selected, for the whole model; **Move to 0, 0, 0** moves them so the pivot is at the origin; **Show pivots**;
+**Undo** (Ctrl+Z) and **Back to the file**. The file itself is never changed.
+
+**Move / Rotate / Scale** (Q / W / E / R, or the buttons in the 3D toolbar): a gizmo on the selected
+objects (or, with nothing selected, the whole model) – arrows and plane squares to move, the centre
+circle to move freely along the screen, rings to rotate,
+axis boxes and a centre box (uniform) to scale; rotation and scale turn around each object's pivot. Every
+change goes straight into the vertices; Ctrl+Z undoes. **World / Local** axes; one **Snap** button (coloured
+while any is on) with grid steps, vertices (V), rotate steps (1 – 90°) and scale steps (1 – 50 %), each on / off with
+its step size.
+
+**Measure** (K, or the button next to Scale): click points on the model – each click goes on from the
+last point, so you can walk round an area. Every part shows its length (a single line also shows how far
+apart its ends are along X, Y and Z), a path with several parts its **total**. Click the **first point
+again** to close the outline: it is filled lightly and shows its **area** (in the chosen units², e.g.
+cm²) and perimeter; "≈" marks an outline that is not flat (its area is then the area of the outline
+seen face-on). Points snap to the nearest corner (a square marks it; a circle is a point on the surface);
+hold **Alt** to place a point anywhere on the surface. **Enter** or **Esc** ends the line, **Backspace**
+takes the last point back, Esc again clears all; **Ctrl+C** copies all lengths and areas as text.
+Press **Measure** (K) again to hide the measurements (the button says *Measure (hidden)*) and once more
+to see them again – they are not deleted. They stay while you orbit and show in Save view images.
+
+### Check model, Fix and Budget
+
+**Check model** (in the 3D toolbar) opens a narrow panel on the right of the 3D view and lists,
+with ✓ / ⚠ and numbers: open edges, non-manifold edges, flipped neighbours (normals),
+degenerate and duplicate faces, separate and tiny loose parts, meshes without UVs, overlapping /
+mirrored / zero-area UVs, UVs outside 0–1, UV seams, n-gons and loose vertices (read from OBJ,
+binary FBX and USD files; glTF keeps only triangles). Tick a line to see the problem in the 3D
+view in its own colour (faintly also through the model); **Show all in 3D** at the top ticks
+or unticks them all. **Copy report** puts it all on the clipboard. **Save report…** writes it to a text file next to the model
+(e.g. `model_check.txt`). The results are saved (in `%LOCALAPPDATA%\EXRView\check`, up to 1 GB, oldest
+removed first): opening the same, unchanged file again shows the check at once – a note says so, and
+**Check again** works it out anew. A changed file is always checked again. Mirrored or overlapping UVs and open edges can be on purpose (symmetric models,
+planes, leaves) – they are shown, not judged.
+
+**Fix** (at the bottom of the Problems tab) repairs the simple things, on the selected objects or else
+the whole model: **Remove degenerate faces**, **Remove duplicate faces** (one copy stays), **Remove tiny
+loose parts**, **Turn flipped faces round** (neighbouring faces are made to agree; each piece faces the
+way its vertex normals – or most of its surface – point, and vertex normals that end up pointing
+against their faces are turned too), **Remove unused vertices**, or **Fix all of these**. Each entry
+shows how many were found; the check runs again afterwards. Ctrl+Z undoes, **Model ▸ Export…** saves the
+fixed model. Open edges, non-manifold edges and UV problems are left to a 3D program.
+
+Under the list, **Since opening** shows what changed since the model was opened – per object how it
+was moved (where its pivot went), rotated (angle, and the axis when it is X, Y or Z) and scaled –,
+triangles, LODs, textures, collision – and how the problem counts changed compared with the first check
+(e.g. *Degenerate faces: 12 → 0*). **Copy report** includes it.
+
+Above the list, next to the size: the model's **volume** when it is closed (≈ when only a few edges
+are open) and its **surface** area – for an open model or one without thickness, the surface alone –
+in the units chosen in the toolbar (mm³ / cm³ / m³, mm² / cm² / m²).
+
+To see the problems better: **Lines** (Normal / Thick / Extra thick – thick also outlines marked faces),
+**Dark edge** (a dark rim around lines and dots so they stand out on any colour), and your own colour
+per problem – double-click a line in the list to pick it, right-click to reset one or all colours.
+The settings are remembered.
+
+The **Budget** tab of the same panel adds up what the model costs in Unreal, for a chosen target
+(Desktop / console, Mobile (Android), VR): triangles and GPU vertices per LOD, draw calls (objects ×
+materials), each texture with its size, the compression Unreal gives that kind of map (BC1 / BC5 /
+BC7 …, ASTC on mobile) and its memory with mips – not the file size –, the total, the collision and
+the UVs (lightmap UV or not). **Worth a look** lists what is over the usual limits for the target
+(too many triangles, 4K maps on mobile, no LODs, no collision …). **Since opening** lists what changed
+since the model was opened: triangles, LODs, draw calls, texture memory, maps added or taken off,
+missing textures, collision shapes, moved / scaled. **Copy as text** puts it on the clipboard.
+
+**Leaving a changed model.** When you open another file, open a session or quit, and the model was
+changed (moved, scaled, fixed, LODs, collision, textures, pivot) but not exported, EXR View asks first and
+shows the *Since opening* list: **Export…**, **Close without exporting** or **Cancel**. After an export
+(Model ▸ Export… or the LOD export) it does not ask again – until you change something more.
+**Back to the file** drops the changes on purpose and does not ask.
+
+![Check model panel and the bounding box with the size along X / Y / Z](docs/screenshots/EXRView_04.jpg)
+
+### UV map, texel density and UV sets
+
+**UV map** (in the 3D toolbar) splits the view: the model on the left, its UV map on the right –
+drag the bar between them to change the sizes (double-click or right-click it for the default
+sizes). **Background** puts the UV checker, one of the model's texture maps (base colour, normal,
+roughness …) or any picture behind the UVs; the list next to it shows one channel as grey (e.g. Roughness = G
+and Metallic = B of a glTF metallic-roughness map, or the channels of an ORM picture). The slider next to it fades the background so the UVs stand out. **Alpha** shows what is transparent (empty areas and the background picture's own alpha) over a
+checkerboard. Buttons switch **Wire**, **Solid** (every island in
+its own colour), **Overlaps** (tinted red) and the **0–1 frame**; the colour square sets the wire colour. Wheel zooms, dragging pans, double-click
+fits. Below: Islands, Seams, Space used, Overlap, Mirrored faces, Outside 0–1 and UV sets.
+With several materials a list picks which UVs are shown – **All materials** (first) shows every UV of the model in one picture.
+**Save…** writes the UV map as an image – PNG, TGA, TIFF or EXR with a transparent background
+(alpha), or JPEG – at 512 to 8192 px, for the 0–1 tile (to paint textures over) or all tiles,
+with the wire (colour and width), solid islands, overlaps, background and frame as you choose.
+
+**Texel density** (in the UV map): pixels per metre for the texture size of the material's base colour
+map or one you pick, shown as the average with the low and high end – for the model, the selected object
+or one UDIM tile. **Heatmap in 3D** colours the model against its average or a target (e.g. 1024 px/m):
+blue = too few pixels, green = about right, red = too many, magenta = no UV area.
+
+**UV sets and UDIMs:** a model with several UV sets (for example a lightmap UV) gets a *UV 1 / UV 2*
+list next to the texture list – textures, the checker and pictures use that set. The UV map can
+show one set at a time or all sets overlaid (each in its own colours). Models using UDIM tiles show
+the tile borders and numbers (1001, 1002 …) on the UV map; a list shows all tiles or one tile on its
+own – then islands, seams, mirrored faces, faces, space used and overlap are all for that tile.
+
+![UV map with the base colour map behind the UVs, texel density, and the model in Shaded + Bounding box](docs/screenshots/EXRView_03.jpg)
+
+### Auto UV and Bake
+
+**Auto UV** (next to UV map, Ctrl+Shift+W) unwraps the model – or the selected objects – automatically:
+**Smart projection** (built in, like Blender's *Smart UV Project*: faces within an angle limit become one island,
+projected flat) or **xatlas** (fewer seams, comes with the 3D models part of install.bat, Python 3.10 – 3.13).
+All islands keep the surface's real size (the same texel density everywhere), none is mirrored or overlaps, and
+they are packed by their real shapes (small ones in the gaps of big ones) into the UV square with a padding in pixels for the chosen texture size – all objects in one
+square, or each object in its own. The result goes to **UV 1** (replacing it – the old textures will not fit) or
+to a **new UV set** (e.g. lightmap UVs for Unreal). Every triangle stays; vertices on the seams are split.
+Animated models are unwrapped in the rest pose and keep their skin weights. The view keeps the textures you had
+(a model without textures gets the UV checker). Ctrl+Z undoes; Export writes the UVs.
+
+**Bake** (next to Auto UV, Ctrl+Shift+J) moves the model's textures from one UV set to another – e.g. after
+Auto UV added a UV 2: every map (base colour, normal, ORM / roughness / metallic, AO, emissive …) is redrawn
+for the new UVs. Each texel is traced back through its triangle to the old UVs, so the result is exact; tangent-
+space normal maps are turned into the new UVs' tangent frame (OpenGL or DirectX as set in PBR settings). The
+islands get a padding in pixels, the size is each texture's own or one you choose, and the new textures are
+saved as PNG (`Model_Material_BaseColor.png` …) and put on the model; optionally the new UVs become UV 1, so
+model, textures and exports fit together at once. Ctrl+Z undoes. (Baking from a separate high-poly model comes
+next.)
+
+The whole way, step by step: **Auto UV** with *Write to: Add as a new UV set* (UV 2 appears; the textures stay on
+UV 1) → **Bake** from UV 1 to UV 2 with *Then make the new UVs UV 1* ticked → the baked textures are on the model,
+the new UVs are now **UV 1 (new · baked)** and the old ones **UV 2 (old)** → **Export**. The UV set lists name the
+sets this way, and *Since opening* lists every step.
+
+### Textures
+
+Opening a model, EXR View looks for each texture where the file says, next to the model, in its
+`textures` / `maps` / `images` folders, then by the same name with **any picture extension**
+(`Wood_D.tga` → `Wood_D.png`) in the model's folder tree, its parent folder and folders you showed
+before. A model whose file names no textures at all (OBJ without .mtl, downloads, AI models) gets the
+pictures beside it whose **names** say which map they are (`Robot_BaseColor.png`, `_Normal`, `_ORM` …).
+The status bar says when something is still missing.
+
+**Model ▸ Textures…** (Ctrl+Shift+X) lists every material with its maps – found (and how), embedded,
+or ✗ missing with the file the model asks for:
+
+- **Look in folder…** finds the missing pictures in a folder and its subfolders; the folder is
+  remembered and searched for later models too.
+- **Find by name…** gives the materials the pictures of a folder by their names (BaseColor / Albedo /
+  Diffuse, Normal, Roughness, Metallic, AO, ORM, Emissive, Height, Opacity …).
+- **Choose…** (or double-click), **drag a picture from Explorer onto a row**, **Add map ▾**, **Remove**.
+
+The view updates at once, and exports (FBX, OBJ, glTF / GLB, USD) carry the maps as now shown.
+
+### LODs
+
+**Model ▸ LODs…** (Ctrl+Shift+L) makes levels with fewer triangles – for Unreal (meshes with
+translucent materials, mobile / VR projects, where Nanite does not help), Unity and others:
+
+- **LODs** 2 – 8 (LOD0 is the model as it is) and the **share of triangles** for each level
+  (100 / 50 / 25 / 12 % by default); the triangle count is shown next to each.
+- **Make LODs**, then click **LOD0 … LODn** (in the LODs window or in the **Outliner**, O) to see
+  each level in the view. Made LODs stay while the model is open – close and reopen the window,
+  they are still there; moving or changing the model drops them. An FBX with LODs (`…_LODs.fbx`, or
+  objects named `…_LOD0`, `_LOD1` …) opens showing LOD0, with the same buttons for the other levels. UV seams and sharp
+  edges are kept (MeshLab's quadric edge collapse); **Keep open borders** keeps open edges in
+  shape (when a low share cannot be reached that way, the borders are held but allowed to move). Only the first UV set is kept in LOD1 and up. Very low shares on models made of many
+  small parts can lose pieces – check each level with Show.
+- **Export…**: one **FBX with a LOD Group** – in Unreal tick *Import Mesh LODs* and all levels go
+  into one Static Mesh – or **one FBX per level** (`Name_LOD0.fbx` …), for Unreal / 3ds Max,
+  Blender, Maya or Unity; suggested Unreal screen sizes are shown. **Folder…** makes and exports
+  LODs for every model in a folder.
+- Needs the optional *LODs for 3D models* part (PyMeshLab, about 55 MB) – choose it in `install.bat`.
+
+### Collision for Unreal
+
+In the same window (**Model ▸ LODs and collision…**), **Collision for Unreal** adds simple collision
+to the FBX: a **box**, **sphere** or **capsule** per object, a **convex hull** per object, or
+**convex hulls per loose part** (parts smaller than a set share of the object are skipped). Hulls
+keep at most the set number of points (8 – 255; 8 – 32 is usual). The shapes are shown as green
+wire in the view. They are written as `UBX_` / `USP_` / `UCP_` / `UCX_<mesh>_01 …` meshes next to the
+mesh – with LODs next to the LOD Group, named after LOD0 – which Unreal's importer turns into the
+mesh's simple collision. Without LODs, Export writes the model with its collision
+(`Name_collision.fbx`). Box, sphere and capsule work without PyMeshLab; convex hulls need it. The collision is also listed in the **Outliner**: tick / untick the *Collision* row to show or hide it, and untick a single shape to leave it out of the view and of the FBX.
+
+### Export and converting folders
+
+**Export…** (in the top bar next to Open, Ctrl+E) writes **FBX** (7.4 binary – or text, if you tick it), **OBJ + MTL**, **GLB**, **glTF**, **USD**, **USDA** or
+**USDZ**: the whole model, only the objects shown, the selected objects, or every object to its own file
+(named after the object). Each object is written at its pivot (OBJ has no pivots: vertices stay where they
+are); optionally every object is put at 0, 0, 0. Textures go along when the model has them – the original
+files are copied next to the export (packed into GLB / USDZ). glTF is converted to Y-up metres; FBX is converted to the program it is for – Z up in centimetres (3ds Max,
+Unreal), Z up in metres (Blender), Y up in centimetres (Maya) or Y up in metres (Unity) – so objects
+import with no rotation and 100 % scale.
+
+![An exported FBX in 3ds Max: at 0, 0, 0 with the pivot at the base, 100 % scale](docs/screenshots/EXRView_08.jpg)
+
+![An exported FBX ("Z up, metres – Blender") in Blender: at 0, 0, 0, no rotation, scale 1](docs/screenshots/EXRView_07.jpg)
+
+**Convert a folder of 3D models…** (Model menu, or the arrow next to Open – also without a model open):
+every model in a folder (and its subfolders, if you like) written in another format in one go – FBX, OBJ,
+GLB, glTF, USD / USDA / USDZ – with the same choices for all: which kinds of files to take (OBJ, FBX,
+GLB / glTF, USD, others), FBX axes and units, **pivots** (keep, drop to origin like Ctrl+B, or each
+object's bottom / centre / top / world origin), each object at 0, 0, 0, the units the files are in, and
+the **simple fixes** (degenerate and duplicate faces, unused vertices). The subfolders are made again in
+the output folder (by default *<folder>_converted*); files already there are skipped or replaced. A
+progress bar and a list show each file (✓ converted, ✗ failed with the reason, – skipped); the list is
+also saved as *convert_report.txt* in the output folder. Textures go along at full size.
+
+### Asset previews
+
+**Save view ▾ ▸ Asset preview…** (Ctrl+Shift+P) makes a square thumbnail of the model for an asset
+library (Connecter and others pick up `Chair.png` next to `Chair.fbx`):
+
+- **Size** 256 – 2048 px, **background** transparent, one colour or a gradient.
+- **Angle**: 3/4 view from above (front right or left), front, or the current view.
+- **Object fills the frame** crops to the object and centres it with a margin.
+- **Model's base colour textures** shows the colour textures whatever map the viewport shows;
+  the display mode (Shaded, Wire …) is taken from the 3D toolbar. Grid, axes, selection and pivots
+  are left out.
+- **Save preview** for the open model, or **Folder…** for every model in a folder (with subfolders):
+  each one is opened, rendered and saved next to itself; models that already have a picture are
+  skipped unless *Replace existing pictures* is ticked. A model's own texture is never replaced –
+  the preview is then saved as `Name_preview.png`.
+- **Pose** (animated models): the rest pose, the frame shown, or one picture per marker; the **PBR look** with
+  the HDRI as background can be used too.
+
+### Turntables
+
+**Save view ▾ ▸ Turntable…** (Ctrl+Shift+T) renders the model going round:
+
+- **Rotate**: the camera goes round and the light stays on the object (its dark side comes into
+  view), or the object turns under a studio light that stays in place.
+- **Length** in frames and fps (30 by default), **direction** (clockwise / counter-clockwise seen
+  from above), **camera height** and the **start** angle (0° front, 90° right side).
+- **Size** square (512 – 2048), 16:9 (HD, Full HD) or vertical 9:16; **background** transparent, one
+  colour or a gradient; **object fills the frame** – one crop that holds the object in every frame.
+- **Save as** any of: **MP4** (H.264), **animated GIF**, **animated WebP** (smaller, with real
+  transparency), a **PNG sequence** (with transparency, for After Effects) and a **sprite sheet**
+  (all frames in one picture, at most 8192 px, with a .txt listing columns, rows and fps).
+  MP4 and GIF cannot be transparent – a transparent background becomes the background colour.
+- Saved next to the model (`Chair_turntable.mp4`, `Chair_turntable.gif`, `Chair_turntable/` …) or in
+  a chosen folder; **Folder…** renders a turntable for every model in a folder.
+- The slider under the preview looks through the turn. GIF / WebP are made with Pillow (run `install.bat`
+  again after updating), or with ffmpeg when Pillow is missing.
+- **Animation** (animated models): the pose shown, the rest pose, or the animation played once or looped while
+  it turns; the PBR look and HDRI background as in the viewport.
+
+### Record view
+
+**● Record…** on the animation bar (Ctrl+Shift+R) records the 3D view of an animated model: **PNG / JPEG
+sequences**, **MP4** (H.264 / H.265) or **ProRes**, at the window size or a chosen one, for the whole take or
+In – Out, optionally with a **burn-in** (time, frame, speed, fps, take). Stepped playback is recorded as shown.
+MP4 / ProRes take the **sound** attached with ♪ (a checkbox; only at ×1 – a shorter sound is filled with silence).
+
+## Tools for both modes
+
+- **Performance panel** (📊 in the status bar, Ctrl+Shift+U): RAM (EXR View, its cache, the computer), CPU, GPU
+  load, VRAM and temperature, disk reads. The numbers turn **orange / red** when they get high, and the whole
+  panel (and the 📊 button) does too when the GPU gets hot (78 / 85 °C), VRAM is nearly full or the computer's
+  RAM runs low (under 10 % / 5 % free). **Purge memory** (Ctrl+Alt+/, as in After Effects) empties the frame
+  caches.
+- **Work time** (⏱ in the status bar): how long you have worked on each sequence or model – it carries on when
+  the file is opened again; projects, a list per day and CSV export. Kept in `%LOCALAPPDATA%\ExrView\worktime.json`.
+- **Appearance** (Settings): theme (dark, dark grey, black), accent colour (or your own), how buttons
+  that are on look (filled / accent frame / both), frames around buttons and lists, text size.
+- **Settings** (right end of the second toolbar): RAM cache, threads, default frame rate; in 3D also the
+  background, the largest texture size and the room for saved model checks.
+- **Print and PDF**, **Export** and **Open Recent** work in both modes.
 
 ## Troubleshooting
 
@@ -1000,6 +1112,7 @@ B = Metallic), so *Extract channels* splits it right away.
 | File | Purpose |
 |---|---|
 | `core.py` | Sequence detection, frame loading (OpenImageIO, half-float) and a RAM cache. Worker threads always pick the most important missing frame: the playhead first, then forward, then a little behind. |
+| `glyphs.py` | The transport buttons (⏮ ◀| ◀ ▶ |▶ ⏭ ⏸) drawn by the program, the same on every computer. |
 | `color.py` | OCIO display/view transforms baked into a 65³ 3D LUT with a log2 shaper. |
 | `exrview.py` | Qt UI (PySide6) and the OpenGL viewer (GLSL view transforms, checker compositing). |
 | `grade.py` | Colour adjust: CDL maths, GLSL, the Grade panel, .cube / .cdl files. |
@@ -1014,6 +1127,13 @@ B = Metallic), so *Extract channels* splits it right away.
 | `video_export.py` | MP4 / MOV writing with ffmpeg, NVENC detection, 360° metadata. |
 | `audio.py` | Sound: decoding with ffmpeg, playback with Qt Multimedia, the sound clock. |
 | `model3d.py`, `view3d.py`, `fbxreader.py` | 3D model loading and drawing. |
+| `pbr.py` | The PBR look: HDRI light, maps, ground shadow. |
+| `anim3d.py` | Animated models: skeleton, skinning, takes, the animation bar. |
+| `gltf_anim.py`, `fbx_anim.py`, `fbx_bin.py` | Animated GLB / glTF and FBX export; FBX text → binary. |
+| `uvunwrap.py`, `bake.py` | Auto UV (smart projection, xatlas, shape packing) and Bake (textures to another UV set). |
+| `lods.py`, `collision.py` | LODs and Unreal collision. |
+| `viewrec.py`, `turntable.py`, `preview.py` | Record view, turntables and asset previews. |
+| `perf.py`, `worktime.py` | Performance panel and work time tracker. |
 | `launcher/` | Source of `EXRView.exe` (see `launcher/BUILD.md`). |
 
 Run it directly with: `python exrview.py [file_or_folder]`
@@ -1032,6 +1152,8 @@ These are installed by `install.bat` from PyPI:
 - [assimp-py](https://pypi.org/project/assimp-py/) / [Assimp](https://github.com/assimp/assimp) (BSD-3-Clause)
 - [usd-core / OpenUSD](https://github.com/PixarAnimationStudios/OpenUSD) (Tomorrow Open Source Technology License)
 - [Pillow](https://python-pillow.org) (MIT-CMU) – GIF / WebP turntables
+- [psutil](https://github.com/giampaolo/psutil) (BSD-3-Clause) – the performance panel
+- [xatlas](https://github.com/jpcy/xatlas) / [xatlas-python](https://github.com/mworchel/xatlas-python) (MIT) – Auto UV, optional (Python 3.10 – 3.13)
 - [PyMeshLab](https://github.com/cnr-isti-vclab/PyMeshLab) / [MeshLab](https://www.meshlab.net) (GPL-3.0) – LODs; optional,
   installed only when chosen in `install.bat` and not part of EXR View's own (MIT) code
 

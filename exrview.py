@@ -32,7 +32,7 @@ import model_export
 import gizmo
 
 APP_NAME = "EXR View"
-VERSION = "2.32.4"
+VERSION = "2.37.3"
 
 IMG_PATTERNS = " ".join("*" + x for x in sorted(core.IMAGE_EXTS)) + " *.EXR"
 VIDEO_PATTERNS = " ".join("*" + x for x in sorted(core.VIDEO_EXTS))
@@ -716,7 +716,8 @@ class Viewer(QOpenGLWidget):
             return
         import burnin
         import types
-        o = types.SimpleNamespace(burn=b, seq=w.seq, fps=w.sp_fps.value())
+        o = types.SimpleNamespace(burn=b, seq=w.seq, fps=w.sp_fps.value(),
+                                  step=w.cb_step.currentText() if w.cb_step.currentData() else "")
         text = burnin.text_for(o, w.cur)
         if not text:
             return
@@ -3535,7 +3536,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_perf.setText("📊")
         self.btn_perf.setCheckable(True)
         self.btn_perf.setAutoRaise(True)
-        self.btn_perf.setToolTip("Performance: RAM, CPU, GPU, disk – and Purge memory (Ctrl+Shift+U)")
+        self.btn_perf.setToolTip("Performance panel: RAM, CPU, GPU, disk – show / hide: Ctrl+Shift+U\nPurge memory: Ctrl+Alt+/")
         self.btn_perf.toggled.connect(self.toggle_perf)
         sb.addPermanentWidget(self.btn_perf, 0)
         if self.settings.value("perf_on", "false") in (True, "true"):
@@ -3940,6 +3941,8 @@ class MainWindow(QtWidgets.QMainWindow):
         tb2.addWidget(self.ck_full_paused)
         self._full = None                    # (key, FrameData): the paused frame at full resolution
         self._full_want = None
+        self._full_b = None                  # the same for B (A|B compare)
+        self._full_b_want = None
         self._full_sig = _FullSignal()
         self._full_sig.done.connect(self._full_loaded)
         self._full_timer = QtCore.QTimer(self)
@@ -3980,9 +3983,10 @@ class MainWindow(QtWidgets.QMainWindow):
         h = QtWidgets.QHBoxLayout(self.transport)
         h.setContentsMargins(6, 4, 6, 4)
 
+        import glyphs
+
         def btn(text, tip, fn):
-            b = QtWidgets.QToolButton()
-            b.setText(text)
+            b = glyphs.GlyphButton(text)
             b.setToolTip(tip)
             b.setAutoRaise(True)
             b.setMinimumWidth(30)
@@ -4011,6 +4015,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sp_fps.setValue(float(self.settings.value("fps", 30)))
         self.sp_fps.valueChanged.connect(self._update_timer)
         h.addWidget(self.sp_fps)
+        self.cb_step = QtWidgets.QComboBox()             # stepped playback (hand-drawn look)
+        for label, v in (("Every frame", 0), ("On 2s", 2), ("On 3s", 3), ("12 fps look", -12), ("8 fps look", -8)):
+            self.cb_step.addItem(label, v)
+        self.cb_step.setToolTip("Stepped playback, like hand-drawn animation: On 2s holds every frame for two\n"
+                                "(24 fps → 12 drawings a second), On 3s for three; '12 / 8 fps look' shows 12 / 8\n"
+                                "different frames a second whatever the FPS. The speed stays natural. Export can\n"
+                                "bake it into the files.")
+        self.cb_step.view().setMinimumWidth(120)
+        self.cb_step.setCurrentIndex(max(0, self.cb_step.findData(int(self.settings.value("seq_step", 0)))))
+        self.cb_step.currentIndexChanged.connect(self._seq_step_changed)
+        if self.cb_step.currentData():
+            self.cb_step.setStyleSheet("QComboBox { color: #ffffff; background: #c46f12; border: 1px solid #f0a040; }")
+        h.addWidget(self.cb_step)
 
         self.btn_sound = QtWidgets.QToolButton()
         self.btn_sound.setText("♪")
@@ -4143,7 +4160,11 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("Ctrl+Shift+T", lambda: self.show_turntable() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+R", lambda: self.show_record() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+U", lambda: self.toggle_perf())
-        sc("Ctrl+Alt+P", self.purge_memory)
+        sc("Ctrl+Alt+/", self.purge_memory)               # as Purge All Memory in After Effects
+        s_np = QtGui.QShortcut(QtGui.QKeySequence(QtCore.Qt.CTRL | QtCore.Qt.ALT | QtCore.Qt.KeypadModifier
+                                                  | QtCore.Qt.Key_Slash), self)
+        s_np.setContext(QtCore.Qt.ApplicationShortcut)    # the / on the number pad too
+        s_np.activated.connect(self.purge_memory)
         sc("Ctrl+Shift+P", lambda: self.show_asset_preview() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+E", lambda: self._lit("saveview", lambda: exporter.save_3d_view(self))
            if self.viewer.model is not None else None)
@@ -6006,6 +6027,12 @@ class MainWindow(QtWidgets.QMainWindow):
         m.uv_labels = labels
         # a new set (lightmap UVs): the textures keep using the set shown so far; UV 1 replaced: shown
         self._refresh_uv_sets(None if o["target"] == "add" else 0)
+        keep = self.cb_map3d.currentText()               # a model that had no UVs gets the checker / pictures now
+        self._fill_map_combo(m)
+        if keep and self.cb_map3d.findText(keep) >= 0:
+            self.cb_map3d.blockSignals(True)
+            self.cb_map3d.setCurrentIndex(self.cb_map3d.findText(keep))
+            self.cb_map3d.blockSignals(False)
         has_tex = any((mt.maps or mt.texture is not None) for mt in m.materials)
         if not has_tex:                                  # nothing else to see the UVs with: the checker
             k = self.cb_map3d.findText(view3d.CHECKER_PREFIX)
@@ -6150,6 +6177,41 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(f"Baked {n_maps} map(s) – {where}; PNG in {o['folder']} – Ctrl+Z undoes, "
                                      "Export takes them along", 15000)
 
+    def renormal_model(self, angle):
+        """Check model ▸ Fix ▸ Normals: new normals from the faces (smooth by angle, flat or smooth) on the
+        selected objects, else the whole model – one Undo step."""
+        import meshfix
+        m = self.viewer.model
+        if m is None or getattr(m, "skeleton", None) is not None:
+            return
+        idx = sorted(self.sel_meshes) if self.sel_meshes else list(range(len(m.meshes)))
+        snap = {i: meshfix.snapshot(m.meshes[i]) for i in idx}
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            for i in idx:
+                me = m.meshes[i]
+                vmap, nrm, ind = model3d.auto_smooth(me.positions, me.indices, max(0.01, float(angle)))
+                n_old = len(me.positions)
+                me.positions = np.ascontiguousarray(me.positions[vmap], np.float32)
+                me.normals = np.ascontiguousarray(nrm, np.float32)
+                me.uv_list = [np.ascontiguousarray(u[vmap], np.float32) for u in (getattr(me, "uv_list", []) or [])
+                              if u is not None and len(u) == n_old]
+                me.uvs = me.uv_list[0] if me.uv_list else None
+                me.indices = np.ascontiguousarray(ind, np.uint32)
+        except Exception as ex:                          # noqa: BLE001
+            for i, s in snap.items():
+                meshfix.restore(m.meshes[i], s)
+            QtWidgets.QApplication.restoreOverrideCursor()
+            QtWidgets.QMessageBox.warning(self, APP_NAME, f"Normals could not be made (nothing was changed):\n{ex}")
+            return
+        QtWidgets.QApplication.restoreOverrideCursor()
+        self.edit_undo.append(("geom", snap, getattr(m, "loose_removed", False)))
+        what = ("flat" if angle <= 0.01 else "smooth" if angle >= 180 else f"auto smooth {angle:g}°")
+        m.uv_changes = list(getattr(m, "uv_changes", []) or []) + [f"Normals: {what}"]
+        self._after_geom_change()
+        who = "" if not self.sel_meshes else f" ({self.sel_name})"
+        self.statusBar().showMessage(f"Normals{who}: {what} – Ctrl+Z undoes, Export saves", 8000)
+
     def _after_geom_change(self):
         m = self.viewer.model
         n = len(m.meshes)
@@ -6188,6 +6250,8 @@ class MainWindow(QtWidgets.QMainWindow):
             uvunwrap.restore(self.viewer.model, entry[1], entry[2])
             if len(entry) > 3:
                 self.viewer.model.uv_labels = entry[3]
+            self._fill_map_combo(self.viewer.model)
+            self._apply_3d()
             if getattr(self.viewer.model, "uv_changes", None):
                 self.viewer.model.uv_changes = self.viewer.model.uv_changes[:-1]
             self._after_geom_change()
@@ -6198,6 +6262,9 @@ class MainWindow(QtWidgets.QMainWindow):
             import meshfix
             for i, s in entry[1].items():
                 meshfix.restore(self.viewer.model.meshes[i], s)
+            ch = getattr(self.viewer.model, "uv_changes", None)
+            if ch and ch[-1].startswith("Normals:"):
+                self.viewer.model.uv_changes = ch[:-1]
             self.viewer.model.loose_removed = entry[2]
             self._after_geom_change()
             self.statusBar().showMessage("Undone", 3000)
@@ -6536,6 +6603,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer.r3d.map_name = pbr.PBR_KEY if self.pbr3d else (names[0] if names else "Base colour")
         if not names and self.cb_map3d.count():
             self.cb_map3d.setCurrentIndex(-1)     # no maps: nothing chosen until a checker is picked
+        self.act_map3d.setVisible(self.cb_map3d.count() > 0)        # e.g. a model without UVs got some
 
     def textures_changed(self):
         """After maps were found or set in the Textures window: show them (same view, same objects)."""
@@ -9262,6 +9330,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def go_start(self):
         """Home: to In when it is set (and not there yet), otherwise to the first frame."""
+        if self._anim_on():
+            self.anim_bar.go_edge(False)
+            return
         if not self.seq:
             return
         lo = self.play_range_full()[0]
@@ -9269,6 +9340,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def go_end(self):
         """End: to Out when it is set (and not there yet), otherwise to the last frame."""
+        if self._anim_on():
+            self.anim_bar.go_edge(True)
+            return
         if not self.seq:
             return
         hi = self.play_range_full()[1]
@@ -9435,6 +9509,12 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.cache_b.set_playhead(bi, direction)
         fd = self.cache_b.get(bi)
+        if fd is not None and fd.error is None and self._full_b_active():
+            key = self._full_b_key()
+            if self._full_b is not None and self._full_b[0] == key:
+                fd = self._full_b[1]                     # Full when paused: B at full resolution too
+            elif self._full_b_want != key:
+                self._full_timer.start()
         if fd is not None and fd.error:
             prob = prob or f"B: frame {self.seq_b.frames[bi]} unreadable"
         self.viewer.b_missing = prob
@@ -9715,6 +9795,28 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"This sequence has {n} saved session{'s' if n > 1 else ''} – open one with 'Sessions ({n})' "
                 "at the bottom right (or Open… ▾ → Sessions of this sequence).", 10000)
 
+    # ---------- stepped playback ----------
+    def held_index(self, i, first=0):
+        """The frame shown at index i with stepped playback on (counted from index first)."""
+        v = int(self.cb_step.currentData() or 0) if hasattr(self, "cb_step") else 0
+        if not v or self.seq is None:
+            return i
+        k = i - first
+        if v > 0:
+            k = (k // v) * v
+        else:
+            fps = float(self.sp_fps.value() or 30.0)
+            k = int(round(np.floor(k * (-v) / fps + 1e-6) * fps / (-v)))
+        return max(0, min(len(self.seq) - 1, first + k))
+
+    def _seq_step_changed(self, *_):
+        on = bool(self.cb_step.currentData())
+        self.settings.setValue("seq_step", int(self.cb_step.currentData() or 0))
+        self.cb_step.setStyleSheet("QComboBox { color: #ffffff; background: #c46f12; border: 1px solid #f0a040; }"
+                                   if on else "")
+        self.shown_index = -1
+        self.show_current()
+
     # ---------- navigation ----------
     def goto(self, i, direction=None):
         if not self.seq:
@@ -9767,7 +9869,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.sp_frame.blockSignals(False)
             self.update_timeline()
             return
-        fd = self.cache.get(self.cur)
+        fd = self.cache.get(self.held_index(self.cur))     # stepped playback: the held frame
         if fd is not None and fd.error is None and self._full_active():
             key = self._full_key()
             if self._full is not None and self._full[0] == key:
@@ -10656,7 +10758,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._vol_slider = None
 
     def eventFilter(self, obj, ev):
-        if obj is getattr(self, "btn_sound", None) and ev.type() == QtCore.QEvent.Wheel:
+        if obj in (getattr(self, "btn_sound", None), getattr(getattr(self, "anim_bar", None), "bt_snd", None)) \
+                and ev.type() == QtCore.QEvent.Wheel:
             d = ev.angleDelta().y()
             if d:
                 self.change_volume(0.05 if d > 0 else -0.05)
@@ -10669,6 +10772,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_sound_button_text()
         vol = f"\nVolume {int(round(self.audio.volume * 100))} %  (wheel over ♪ or Shift+↑ / Shift+↓)"
         self.btn_sound.setToolTip(self.btn_sound.toolTip() + vol)
+        ab = getattr(self, "anim_bar", None)
+        if ab is not None and getattr(ab, "sk", None) is not None:
+            ab._snd_button()                           # the 3D ♪ shows the volume / mute too
 
     def _update_sound_button_text(self):
         t = self.track
@@ -10751,6 +10857,16 @@ class MainWindow(QtWidgets.QMainWindow):
         a.setChecked(self.sound_on)
         a.setEnabled(t is not None)
         a.triggered.connect(self.toggle_sound)
+        self.add_volume_row(m)
+        m.addSeparator()
+        if t is not None:
+            info = m.addAction(("From the video: " if t.from_video else "Attached: ") + t.name
+                               + ("" if not t.ready else f"   ({t.seconds:.1f} s)" if t.pcm is not None else "   (no sound)"))
+            info.setEnabled(False)
+        self._sound_menu_rest(m, t)
+
+    def add_volume_row(self, m):
+        """The Volume slider row of a ♪ menu (sequences and the 3D animation bar share the volume)."""
         wa = QtWidgets.QWidgetAction(m)
         box = QtWidgets.QWidget()
         hl = QtWidgets.QHBoxLayout(box)
@@ -10776,11 +10892,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._vol_slider = sl
         wa.setDefaultWidget(box)
         m.addAction(wa)
-        m.addSeparator()
-        if t is not None:
-            info = m.addAction(("From the video: " if t.from_video else "Attached: ") + t.name
-                               + ("" if not t.ready else f"   ({t.seconds:.1f} s)" if t.pcm is not None else "   (no sound)"))
-            info.setEnabled(False)
+
+    def _sound_menu_rest(self, m, t):
         a = m.addAction("Show waveform on the timeline\tS")
         a.setCheckable(True)
         a.setChecked(self.settings.value("wave_show", "true") in (True, "true"))
@@ -10808,6 +10921,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.sound_on:
             self.audio.stop()
         self._update_sound_button()
+        ab = getattr(self, "anim_bar", None)
+        if ab is not None and ab.sk is not None:
+            ab._snd_button()
+            self.statusBar().showMessage("Sound on" if self.sound_on else "Sound off (M)", 1500)
 
     def attach_sound(self):
         if not self.seq:
@@ -10931,7 +11048,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def toggle_play(self, d):
         if self.viewer.model is not None and getattr(self, "anim_bar", None) is not None and self.anim_bar.sk:
-            self.anim_bar.toggle()                         # Space: play / pause the 3D animation
+            self.anim_bar.toggle(d)                        # Space / Shift+Space: play / pause the 3D animation
             return
         if not self.seq:
             return
@@ -10969,23 +11086,47 @@ class MainWindow(QtWidgets.QMainWindow):
         return (id(self.seq), self.cur, self.cache.layer, self.seq.paths[self.cur] if 0 <= self.cur < len(self.seq)
                 else "")
 
+    def _full_b_active(self):
+        cb = self.cache_b
+        return (self.ck_full_paused.isChecked() and not self.playing and self.seq_b is not None and cb is not None
+                and cb.proxy > 1 and self.freeze_b is None and getattr(self.seq_b, "video", None) is None
+                and self.viewer.model is None)
+
+    def _full_b_key(self):
+        bi = self.b_idx()
+        return (id(self.seq_b), bi, self.cache_b.layer,
+                self.seq_b.paths[bi] if 0 <= bi < len(self.seq_b) else "")
+
     def on_full_paused(self, on):
         self.settings.setValue("full_paused", bool(on))
         self._full = None
         self._full_want = None
+        self._full_b = None
+        self._full_b_want = None
         self.shown_index = -1
+        self.shown_b = -1
         if self.seq:
             self.show_current()
+        if self.seq_b is not None:
+            self._sync_b()
 
     def _full_request(self):
-        """Read the current frame again at full size, in the background."""
-        if not self._full_active():
+        """Read the current frame (A, and B when compared) again at full size, in the background."""
+        jobs = []
+        if self._full_active():
+            key = self._full_key()
+            if not (self._full is not None and self._full[0] == key):
+                self._full_want = key
+                jobs.append(("a", key, self.seq, self.cur, self.cache.layer))
+        if self._full_b_active():
+            bi = self.b_idx()
+            key = self._full_b_key()
+            if bi >= 0 and not (self._full_b is not None and self._full_b[0] == key):
+                self._full_b_want = key
+                jobs.append(("b", key, self.seq_b, bi, self.cache_b.layer))
+        if not jobs:
             return
-        key = self._full_key()
-        if self._full is not None and self._full[0] == key:
-            return
-        self._full_want = key
-        seq, i, layer, sig = self.seq, self.cur, self.cache.layer, self._full_sig
+        sig = self._full_sig
 
         q = getattr(self, "_full_q", None)
         if q is None:                                      # one reader thread, kept for the session
@@ -10995,22 +11136,33 @@ class MainWindow(QtWidgets.QMainWindow):
 
             def worker():
                 while True:
-                    job = q.get()
+                    batch = q.get()
                     while not q.empty():                   # only the newest request matters
-                        job = q.get()
-                    k, s, ix, ly, sg = job
-                    try:
-                        fdx = core.load_index(s, ix, 1, ly)
-                    except Exception:                      # noqa: BLE001
-                        fdx = None
-                    sg.done.emit((k, fdx))
-                    del job, s, fdx
+                        batch = q.get()
+                    jl, sg = batch
+                    for tag, k, s, ix, ly in jl:
+                        try:
+                            fdx = core.load_index(s, ix, 1, ly)
+                        except Exception:                  # noqa: BLE001
+                            fdx = None
+                        sg.done.emit((tag, k, fdx))
+                        del s, fdx
+                    del batch, jl
 
             threading.Thread(target=worker, name="exr-full-paused", daemon=True).start()
-        q.put((key, seq, i, layer, sig))
+        q.put((jobs, sig))
 
     def _full_loaded(self, res):
-        key, fd = res
+        tag, key, fd = res
+        if tag == "b":
+            if self._full_b_want == key:
+                self._full_b_want = None
+            if fd is None or fd.error or not self._full_b_active() or key != self._full_b_key():
+                return
+            self._full_b = (key, fd)
+            self.shown_b = -1
+            self._sync_b()
+            return
         if self._full_want == key:
             self._full_want = None
         if fd is None or fd.error or not self._full_active() or key != self._full_key():
@@ -11063,6 +11215,7 @@ class MainWindow(QtWidgets.QMainWindow):
         p = [1, 2, 4, 8][i]
         self._clear_freeze()
         self._full = None
+        self._full_b = None
         self.settings.setValue("proxy", p)
         self.cache.set_proxy(p)
         if self.cache_b is not None:

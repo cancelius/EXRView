@@ -375,33 +375,58 @@ def make_bar(main):
             vb = QtWidgets.QVBoxLayout(self)
             vb.setContentsMargins(6, 3, 6, 3)
             vb.setSpacing(2)
-            h = QtWidgets.QHBoxLayout()
+            h = QtWidgets.QHBoxLayout()                     # row 1: as the sequence bar (transport … timeline)
+            h.setSpacing(4)
             vb.addLayout(h)
+            h2 = QtWidgets.QHBoxLayout()                    # row 2: what only animations have
+            vb.addLayout(h2)
             # the same timeline as for sequences: In / Out, markers, click and drag to scrub
             self.tl = type(main.timeline)(self)
             self.tl.scrubbed.connect(self._scrubbed)
             self.tl.markerMenu.connect(self._tl_menu)
             self.tl.markerEdit.connect(self.edit_marker)
-            vb.addWidget(self.tl)
+            self.play_dir = 1                               # 1 forward, -1 backward (◀)
             self.marks = {}                                 # take index -> {"in", "out", "markers"}
             self.bt_in = QtWidgets.QToolButton()
             self.bt_in.setText("In")
             self.bt_in.setCheckable(True)
+            self.bt_in.setAutoRaise(True)
             self.bt_in.setToolTip("In: the animation starts here (I) – exports and playback use In – Out.\n"
                                   "Click again to clear it; Alt+X clears In and Out")
             self.bt_in.clicked.connect(lambda: self.set_in() if self.bt_in.isChecked() else self.clear_in_out(out=False))
             self.bt_out = QtWidgets.QToolButton()
             self.bt_out.setText("Out")
             self.bt_out.setCheckable(True)
+            self.bt_out.setAutoRaise(True)
             self.bt_out.setToolTip("Out: the animation ends here (Alt+O; O is the Outliner in 3D).\n"
                                    "Click again to clear it")
             self.bt_out.clicked.connect(lambda: self.set_out() if self.bt_out.isChecked() else self.clear_in_out(in_=False))
-            self.bt_play = QtWidgets.QToolButton()
-            self.bt_play.setText("▶")
-            self.bt_play.setCheckable(True)
-            self.bt_play.setFixedWidth(34)                  # ▶ and ❚❚ the same width: nothing next to it jumps
-            self.bt_play.setToolTip("Play / pause the animation (Space)")
-            self.bt_play.toggled.connect(self.set_playing)
+            import glyphs
+
+            def tbtn(text, tip, fn):                        # the same buttons as the sequence transport
+                b = glyphs.GlyphButton(text)
+                b.setToolTip(tip)
+                b.setAutoRaise(True)
+                b.setMinimumWidth(30)
+                b.clicked.connect(fn)
+                return b
+            self.bt_first = tbtn("⏮", "Go to start (Home) – to In when set; press again for the first frame",
+                                 lambda: self.go_edge(False))
+            self.bt_prev = tbtn("◀|", "Previous frame (← or ,)", lambda: self.step(-1))
+            self.bt_rev = tbtn("◀", "Play backwards (Shift+Space)", lambda: self.toggle(-1))
+            self.bt_play = tbtn("▶", "Play / pause the animation (Space)", lambda: self.toggle(1))
+            self.bt_next = tbtn("|▶", "Next frame (→ or .)", lambda: self.step(1))
+            self.bt_last = tbtn("⏭", "Go to end (End) – to Out when set; press again for the last frame",
+                                lambda: self.go_edge(True))
+            self.sp_frame = QtWidgets.QSpinBox()
+            self.sp_frame.setRange(1, 1)
+            self.sp_frame.setToolTip("Frame number")
+            self.sp_frame.setKeyboardTracking(False)
+            self.sp_frame.valueChanged.connect(self._frame_spin)
+            self.cb_loop = QtWidgets.QComboBox()            # as the sequence bar: Loop / Ping-Pong / Once
+            for lab in ("Loop", "Ping-Pong", "Once"):
+                self.cb_loop.addItem(lab)
+            self.cb_loop.setToolTip("Loop, Ping-Pong (forward, then backward) or play Once")
             self.cb_take = QtWidgets.QComboBox()
             self.cb_take.setToolTip("The animations (takes) in the file")
             self.cb_take.currentIndexChanged.connect(self._take_changed)
@@ -431,6 +456,16 @@ def make_bar(main):
                                    "as when a file is imported with the wrong frame rate")
             self.cb_fps.currentIndexChanged.connect(self._fps_changed)
             self.cb_fps.view().setMinimumWidth(130)
+            self.cb_step = QtWidgets.QComboBox()
+            for label, v in (("Every frame", 0), ("On 2s", 2), ("On 3s", 3), ("12 fps look", -12),
+                             ("8 fps look", -8)):
+                self.cb_step.addItem(label, v)
+            self.cb_step.setToolTip("Stepped playback, like hand-drawn animation: On 2s holds every pose for two\n"
+                                    "frames (24 fps → 12 drawings a second), On 3s for three; '12 / 8 fps look' "
+                                    "shows\n12 / 8 poses a second whatever the frame rate. The speed stays natural.")
+            self.cb_step.view().setMinimumWidth(120)
+            self.cb_step.setCurrentIndex(max(0, self.cb_step.findData(int(s.value("anim_step", 0)))))
+            self.cb_step.currentIndexChanged.connect(self._step_changed)
             self.lb_fps = QtWidgets.QLabel()
             self.lb_fps.setStyleSheet("color:#f0a040;")
             self.ck_loop = QtWidgets.QCheckBox("Loop")
@@ -441,6 +476,8 @@ def make_bar(main):
             self.ck_pp.setChecked(s.value("anim_pingpong", "false") in (True, "true"))
             self.ck_pp.toggled.connect(lambda on: (s.setValue("anim_pingpong", on), self._reset_walk()))
             self.ck_loop.toggled.connect(self.ck_pp.setEnabled)
+            self.cb_loop.setCurrentIndex(2 if not self.ck_loop.isChecked() else (1 if self.ck_pp.isChecked() else 0))
+            self.cb_loop.currentIndexChanged.connect(self._loop_mode)
             self.dir = 1
             self.cb_place = QtWidgets.QComboBox()
             self.cb_place.addItem("Root motion", "root")
@@ -465,15 +502,32 @@ def make_bar(main):
             self.bt_rec.setText("● Record…")
             self.bt_rec.setToolTip("Record the 3D view of the animation as a video or a picture sequence (Ctrl+Shift+R)")
             self.bt_rec.clicked.connect(main.show_record)
+            self.bt_snd = QtWidgets.QToolButton()          # a sound to the animation (for review)
+            self.bt_snd.setText("♪")
+            self.bt_snd.setAutoRaise(True)
+            self.bt_snd.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+            self.snd_menu = QtWidgets.QMenu(self)
+            self.snd_menu.aboutToShow.connect(self._fill_snd_menu)
+            self.bt_snd.setMenu(self.snd_menu)
+            self.bt_snd.installEventFilter(main)            # the mouse wheel over ♪ sets the volume
+            self.snd = None                                 # audio.Track of this model
+            self.snd_offset = 0.0                           # the sound starts at this animation time (s)
             self.bt_rest = QtWidgets.QToolButton()
             self.bt_rest.setText("Rest pose")
             self.bt_rest.setCheckable(True)
             self.bt_rest.setToolTip("The model as it is without animation (bind pose)")
             self.bt_rest.toggled.connect(lambda _=None: (setattr(self, "_recentre", True), self._reset_walk()))
             self.slider.hide()                              # (kept for older code; the timeline is below)
-            for w in (self.bt_play, self.cb_take, self.bt_in, self.bt_out, self.lbl, self.cb_speed, self.cb_fps, self.lb_fps, self.ck_loop, self.ck_pp, self.cb_place,
+            self.bt_snd.setStyleSheet("")
+            for w in (self.bt_first, self.bt_prev, self.bt_rev, self.bt_play, self.bt_next, self.bt_last,
+                      self.sp_frame, self.cb_fps, self.cb_step, self.bt_snd, self.bt_in, self.bt_out, self.cb_loop):
+                h.addWidget(w)
+            h.addWidget(self.tl, 1)
+            self.ck_loop.hide()                             # (kept: the Loop / Ping-Pong list sets them)
+            self.ck_pp.hide()
+            for w in (self.cb_take, self.lbl, self.cb_speed, self.lb_fps, self.cb_place,
                       self.ck_follow, self.ck_bones, self.ck_info, self.bt_rest, self.bt_rec):
-                h.addWidget(w, 1 if w is self.lbl else 0)
+                h2.addWidget(w, 1 if w is self.lbl else 0)
             self.timer = QtCore.QTimer(self)
             self.timer.setInterval(15)
             self.timer.timeout.connect(self._tick)
@@ -516,6 +570,7 @@ def make_bar(main):
                         self.sk.skins[mi].edge_ids = model3d.feature_edges(me.positions, me.indices, ids=True)
                     except Exception:                  # noqa: BLE001
                         pass
+            self._load_sound(model)
             self.show()
             self.apply()
             r = main.viewer.r3d
@@ -547,7 +602,7 @@ def make_bar(main):
             self.cb_fps.blockSignals(True)
             self.cb_fps.clear()
             self.cb_fps.addItem(f"File {f:g} fps" if f else "File (fps ?)", 0.0)
-            for v in (24, 25, 30, 50, 60):
+            for v in (12, 24, 25, 30, 50, 60):
                 self.cb_fps.addItem(f"{v} fps", float(v))
             k = self.cb_fps.findData(keep) if keep else 0
             self.cb_fps.setCurrentIndex(max(0, k))
@@ -576,12 +631,32 @@ def make_bar(main):
             """Speed or frame rate other than the file's: the box turns orange (its open list stays dark)."""
             k = self.fps()[1] if self.sk is not None else 1.0
             for cb, odd in ((self.cb_speed, float(self.cb_speed.currentData() or 1) != 1.0),
-                            (self.cb_fps, abs(k - 1.0) > 1e-3)):
+                            (self.cb_fps, abs(k - 1.0) > 1e-3),
+                            (self.cb_step, bool(self.cb_step.currentData()))):
                 cb.setStyleSheet(self.ORANGE if odd else "")
                 cb.view().setStyleSheet(self.LIST if odd else "")
                 w = cb.view().window()                      # the popup frame around the list
                 if w is not None and w is not cb.window():
                     w.setStyleSheet("background: #2a2a2d;" if odd else "")
+
+        def _step_changed(self, *_):
+            main.settings.setValue("anim_step", int(self.cb_step.currentData() or 0))
+            self._mark_speed()
+            if self.sk is not None:
+                self.apply()
+
+        def pose_time(self, t):
+            """The time whose pose is shown at t: stepped playback holds each pose for a few frames."""
+            v = int(self.cb_step.currentData() or 0) if hasattr(self, "cb_step") else 0
+            if not v:
+                return t
+            if v > 0:
+                a = self.anim()
+                ff = (a.file_fps if a is not None else None) or self.fps()[0]
+                step = v / max(ff, 1e-6)
+            else:
+                step = 1.0 / float(-v)
+            return np.floor(t / step + 1e-6) * step
 
         def _fps_changed(self, *_):
             self._mark_speed()
@@ -633,26 +708,62 @@ def make_bar(main):
             return 2 if getattr(main.viewer.r3d, "z_up", False) else 1
 
         # ---- time ----
-        def set_playing(self, on):
+        def set_playing(self, on, d=None):
             on = bool(on) and self.sk is not None
-            if self.bt_play.isChecked() != on:
-                self.bt_play.blockSignals(True)
-                self.bt_play.setChecked(on)
-                self.bt_play.blockSignals(False)
-            self.bt_play.setText("❚❚" if on else "▶")
+            if d is not None:
+                self.play_dir = -1 if d < 0 else 1
+            back = on and self.play_dir < 0
+            self.bt_play.setText("⏸" if on and not back else "▶")
+            self.bt_rev.setText("⏸" if back else "◀")
             if on:
                 self.bt_rest.setChecked(False)
                 lo, hi = self.play_bounds()
-                if self.t < lo - 1e-6 or self.t >= hi - 1e-6:      # outside In – Out (or at the end): from In
+                if back:
+                    if self.t <= lo + 1e-6 or self.t > hi + 1e-6:  # at the start (or outside): from Out
+                        self.t = hi
+                        self.loops = 0
+                elif self.t < lo - 1e-6 or self.t >= hi - 1e-6:      # outside In – Out (or at the end): from In
                     self.t = lo
                     self.loops = 0
                 self.clock.start()
                 self.timer.start()
             else:
                 self.timer.stop()
+                self._snd_stop()
 
-        def toggle(self):
-            self.set_playing(not self.timer.isActive())
+        def toggle(self, d=1):
+            """▶ / ◀ (Space / Shift+Space): pause when playing that way, otherwise play that way."""
+            d = -1 if d < 0 else 1
+            if self.timer.isActive() and self.play_dir == d:
+                self.set_playing(False)
+            else:
+                self.set_playing(True, d)
+
+        def go_edge(self, end):
+            """Home / End: to In / Out when set (and not there yet), otherwise to the first / last frame."""
+            a = self.anim()
+            if a is None:
+                return
+            self.set_playing(False)
+            self.bt_rest.setChecked(False)
+            lo, hi = self.play_bounds()
+            edge, full = (hi, a.duration) if end else (lo, 0.0)
+            self.t = edge if self.range_idx() is not None and abs(self.t - edge) > 1e-6 else full
+            self.loops = 0
+            self.apply()
+
+        def _frame_spin(self, v):
+            if getattr(self, "_setting", False) or self.anim() is None:
+                return
+            self.set_playing(False)
+            self.bt_rest.setChecked(False)
+            self.t = self.t_of(v - 1)
+            self.loops = 0
+            self.apply()
+
+        def _loop_mode(self, i):
+            self.ck_loop.setChecked(i != 2)
+            self.ck_pp.setChecked(i == 1)
 
         def _tick(self):
             a = self.anim()
@@ -663,7 +774,7 @@ def make_bar(main):
             span = max(hi - lo, 1e-6)
             pp = self.ck_loop.isChecked() and self.ck_pp.isChecked()
             if not pp:
-                self.dir = 1
+                self.dir = self.play_dir
             self.t += dt * float(self.cb_speed.currentData()) * self.fps()[1] * self.dir
             if pp:                                         # forward, back, forward … (the walk goes back too)
                 while self.t > hi or self.t < lo:
@@ -678,6 +789,14 @@ def make_bar(main):
                 else:
                     self.t = hi
                     self.set_playing(False)
+            elif self.t < lo:                              # backwards past the start
+                if self.ck_loop.isChecked():
+                    self.loops -= int((hi - self.t) // span)
+                    self.t = hi - (hi - self.t) % span
+                else:
+                    self.t = lo
+                    self.set_playing(False)
+            self._snd_sync()
             self.apply()
 
         # ---- In / Out and markers (per take, remembered per model) ----
@@ -915,6 +1034,150 @@ def make_bar(main):
             self.apply()
             return keep
 
+        # ---- sound (for review): one file per model, played along at the natural speed ----
+        def _snd_key(self):
+            m = main.viewer.model
+            return os.path.normcase(os.path.abspath(m.path)) if m is not None and getattr(m, "path", "") else ""
+
+        def _snd_map(self):
+            import json
+            try:
+                return json.loads(main.settings.value("anim_sound", "{}") or "{}")
+            except Exception:                              # noqa: BLE001
+                return {}
+
+        def _snd_save(self, entry):
+            import json
+            mp = self._snd_map()
+            if entry is None:
+                mp.pop(self._snd_key(), None)
+            else:
+                mp[self._snd_key()] = entry
+            main.settings.setValue("anim_sound", json.dumps(mp))
+
+        def _load_sound(self, model):
+            import audio
+            self._snd_stop()
+            self.snd, self.snd_offset = None, 0.0
+            e = self._snd_map().get(self._snd_key())
+            if e and os.path.exists(e.get("path", "")):
+                self.snd = audio.Track(e["path"], 0)
+                self.snd_offset = float(e.get("offset", 0.0))
+                audio.load_async(self.snd, lambda tr: None)
+            self._snd_button()
+
+        def _snd_button(self):
+            on = self.snd is not None
+            muted = on and not main.sound_on
+            self.bt_snd.setStyleSheet("QToolButton { color: #777; text-decoration: line-through; }" if muted else
+                                      "QToolButton { color: #6fd36f; font-weight: bold; }" if on else "")
+            self.bt_snd.setToolTip((f"Sound: {self.snd.name} – starts at {self.snd_offset:g} s of the animation.\n"
+                                    "It plays along at × 1 and the file's frame rate (silent at other speeds or "
+                                    "backwards).\nM: sound on / off · mouse wheel: volume "
+                                    f"({int(round(main.audio.volume * 100))} %)" + ("\nSound is OFF (M)" if muted else "")
+                                    if on else
+                                    "Attach a sound file to this animation (for review) – kept for this model"))
+
+        def _fill_snd_menu(self):
+            m = self.snd_menu
+            m.clear()
+            a = m.addAction("Sound on\tM")
+            a.setCheckable(True)
+            a.setChecked(main.sound_on)
+            a.triggered.connect(main.toggle_sound)
+            main.add_volume_row(m)
+            m.addSeparator()
+            m.addAction("Attach sound…").triggered.connect(self._attach_sound)
+            a = m.addAction("Sound starts at…")
+            a.setEnabled(self.snd is not None)
+            a.triggered.connect(self._snd_set_offset)
+            a = m.addAction("Remove sound")
+            a.setEnabled(self.snd is not None)
+            a.triggered.connect(self._snd_remove)
+            if self.snd is not None:
+                m.addSeparator()
+                st = ("loading …" if not self.snd.ready else (f"error: {self.snd.error}" if self.snd.pcm is None else
+                      f"{self.snd.name}  ({self.snd.seconds:.1f} s)"))
+                i = m.addAction(st)
+                i.setEnabled(False)
+                if not main.audio.available:
+                    i = m.addAction("(no sound device found)")
+                    i.setEnabled(False)
+
+        def _attach_sound(self):
+            import audio
+            import core
+            if self.sk is None:
+                return
+            pats = " ".join("*" + x for x in sorted(audio.AUDIO_EXTS | core.VIDEO_EXTS))
+            m = main.viewer.model
+            p, _ = QtWidgets.QFileDialog.getOpenFileName(main, "Sound for this animation",
+                                                         os.path.dirname(m.path) if m is not None else "",
+                                                         f"Sound or video ({pats});;All (*)")
+            if not p:
+                return
+            self._snd_save({"path": p, "offset": 0.0})
+            self._load_sound(m)
+            main.statusBar().showMessage(f"Sound attached: {os.path.basename(p)} – it starts with the animation "
+                                         "(♪ ▸ Sound starts at… to move it)", 7000)
+
+        def _snd_set_offset(self):
+            if self.snd is None:
+                return
+            v, ok = QtWidgets.QInputDialog.getDouble(main, "Sound start", "The sound starts at (seconds of the "
+                                                     "animation):", self.snd_offset, -36000, 36000, 3)
+            if ok:
+                self.snd_offset = float(v)
+                self._snd_save({"path": self.snd.path, "offset": self.snd_offset})
+                self._snd_stop()
+                self._snd_button()
+
+        def _snd_remove(self):
+            self._snd_stop()
+            self.snd = None
+            self._snd_save(None)
+            self._snd_button()
+
+        def _snd_usable(self):
+            s = self.snd
+            if s is None or not s.ready or s.pcm is None or not main.sound_on or not main.audio.available:
+                return False
+            if self.bt_rest.isChecked() or self.dir < 0:
+                return False
+            k = self.fps()[1]
+            return abs(float(self.cb_speed.currentData() or 1.0) - 1.0) < 1e-6 and abs(k - 1.0) < 1e-3
+
+        def _snd_stop(self):
+            if getattr(self, "_snd_playing", False):
+                main.audio.stop()
+                self._snd_playing = False
+
+        def _snd_sync(self):
+            """While playing: the sound runs with the animation; restarted after a jump or when it drifts."""
+            if not self.timer.isActive() or not self._snd_usable():
+                self._snd_stop()
+                return
+            lo, hi = self.play_bounds()
+            want = self.t - self.snd_offset                # sound time for the frame shown
+            loop = None
+            if self.ck_loop.isChecked() and not self.ck_pp.isChecked():
+                loop = (max(0.0, lo - self.snd_offset), max(0.0, hi - self.snd_offset))
+            if want < 0 or want >= self.snd.seconds and loop is None:
+                self._snd_stop()                           # before the sound starts / after it ended
+                return
+            if getattr(self, "_snd_playing", False) and main.audio.playing():
+                pos = main.audio.position()
+                if pos is None:
+                    return
+                d = pos - want
+                if loop is not None and hi > lo:           # around the loop's end the two can be a lap apart
+                    span = hi - lo
+                    d = (d + span / 2) % span - span / 2
+                if abs(d) < 0.12:
+                    return
+            main.audio.stop()
+            self._snd_playing = bool(main.audio.play(self.snd, want, loop))
+
         def set_time(self, t):
             """For exports: the pose at t seconds (no camera jumps, no playback)."""
             self.t = float(t)
@@ -970,10 +1233,11 @@ def make_bar(main):
             if m is None or getattr(m, "skeleton", None) is not self.sk:
                 return
             a = None if self.bt_rest.isChecked() else self.anim()
-            G = globals_at(self.sk, a, self.t)
+            tp = self.pose_time(self.t)                    # stepped playback: the held pose
+            G = globals_at(self.sk, a, tp)
             off = np.zeros(3)
             if a is not None and self.cb_place.isEnabled():
-                off = place_offset(self.sk, a, self.t, G, self.cb_place.currentData(), self.loops, self._up())
+                off = place_offset(self.sk, a, tp, G, self.cb_place.currentData(), self.loops, self._up())
                 if off.any():
                     G = G.copy()
                     G[:, :3, 3] += off
@@ -1008,6 +1272,12 @@ def make_bar(main):
                     self.tl.update()
             fps, k = self.fps()
             kf = (a.file_fps or fps) if a is not None else fps     # frames are the file's keys
+            if a is not None:
+                n = int(dur * kf + 1e-6) + 1
+                self._setting = True
+                self.sp_frame.setRange(1, max(1, n))
+                self.sp_frame.setValue(min(n, int(self.t * kf + 1e-6) + 1))
+                self._setting = False
             self.lbl.setText("rest pose" if a is None else
                              f"{self.t / k:5.2f} / {dur / k:.2f} s   ·   frame {int(self.t * kf + 1e-6) + 1} / "
                              f"{int(dur * kf + 1e-6) + 1}")
@@ -1077,7 +1347,8 @@ def make_bar(main):
             sp = float(self.cb_speed.currentData() or 1.0)
             return [f"{self.t / k:6.2f} s", f"Frame {int(self.t * kf + 1e-6) + 1} / {int(a.duration * kf + 1e-6) + 1}",
                     f"Speed × {sp:g}" + ("  ⚠" if sp != 1.0 else ""),
-                    f"{fps:g} fps" + (f"  ⚠ × {k:.2f}" if abs(k - 1.0) > 1e-3 else "")]
+                    f"{fps:g} fps" + (f"  ⚠ × {k:.2f}" if abs(k - 1.0) > 1e-3 else "")
+                    + (f"  · {self.cb_step.currentText()}" if self.cb_step.currentData() else "")]
 
         def paint_info(self, p, w, h, scale=1.0, force=False, lines=None):
             """The big read-out in the top-left corner (Info on the bar; burn-in for recordings)."""

@@ -247,6 +247,52 @@ def _smooth_normals(pos, idx):
     return n / ln
 
 
+AUTO_SMOOTH_DEG = 30.0      # files without normals: edges sharper than this stay hard (like "Auto Smooth")
+
+
+def auto_smooth(pos, idx, angle_deg=AUTO_SMOOTH_DEG):
+    """Normals for a mesh whose file has none: smooth across edges flatter than angle_deg, hard across sharper
+    ones (hard-surface models keep their real shape). Returns (vertex map, normals, new indices): vertices are
+    split where a hard edge needs two normals."""
+    P = np.asarray(pos, np.float64)
+    T = np.asarray(idx, np.int64).reshape(-1, 3)
+    if not len(T):
+        return np.arange(len(P)), _smooth_normals(pos, idx), np.asarray(idx, np.uint32)
+    a, b, c = P[T[:, 0]], P[T[:, 1]], P[T[:, 2]]
+    cr = np.cross(b - a, c - a)
+    fn = cr / np.maximum(np.linalg.norm(cr, axis=1, keepdims=True), 1e-30)
+    # corner angles as weights (an even fan does not lean towards its small faces)
+    def ang(u, v):
+        uu = u / np.maximum(np.linalg.norm(u, axis=1, keepdims=True), 1e-30)
+        vv = v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-30)
+        return np.arccos(np.clip((uu * vv).sum(1), -1, 1))
+    w = np.stack([ang(b - a, c - a), ang(c - b, a - b), ang(a - c, b - c)], 1).reshape(-1)
+    span = float(np.ptp(P, axis=0).max()) if len(P) else 1.0
+    key = np.round(P / max(span * 1e-7, 1e-12)).astype(np.int64)
+    _u, wid = np.unique(key, axis=0, return_inverse=True)
+    wid = wid.reshape(-1)
+    cv = wid[T].reshape(-1)                            # welded vertex of every corner
+    cf = np.repeat(np.arange(len(T)), 3)               # its face
+    order = np.argsort(cv, kind="stable")
+    starts = np.flatnonzero(np.r_[True, cv[order][1:] != cv[order][:-1]])
+    sizes = np.diff(np.r_[starts, len(order)])
+    cos_lim = float(np.cos(np.radians(angle_deg)))
+    cn = np.zeros((len(cv), 3))
+    for s in np.unique(sizes):                         # groups of the same size together
+        g = starts[sizes == s]
+        M = order[g[:, None] + np.arange(s)[None, :]]  # (groups, s) corner indices
+        N = fn[cf[M]]                                  # (groups, s, 3)
+        Wt = w[M][..., None]
+        d = np.einsum("gik,gjk->gij", N, N) >= cos_lim  # which neighbours a corner smooths with
+        cn[M] = np.einsum("gij,gjk->gik", d.astype(np.float64), N * Wt)
+    cn /= np.maximum(np.linalg.norm(cn, axis=1, keepdims=True), 1e-30)
+    q = np.round(cn * 1e4).astype(np.int64)
+    k2 = np.concatenate([T.reshape(-1, 1), q], 1)
+    uk, first, inv = np.unique(k2, axis=0, return_index=True, return_inverse=True)
+    vmap = T.reshape(-1)[first]
+    return vmap, cn[first].astype(np.float32), inv.reshape(-1).astype(np.uint32)
+
+
 def _decode_image_bytes(data):
     """PNG/JPG/... bytes -> uint8 RGBA (top row first)."""
     from PySide6 import QtGui
@@ -580,7 +626,8 @@ def _load_assimp(path, model):
     ap = assimp_py
     # no PreTransformVertices: it merges every object with the same material into one mesh and loses
     # the object names – the node transforms are applied below instead
-    flags = (ap.Process_Triangulate | ap.Process_GenSmoothNormals |
+    # no GenSmoothNormals: a file without normals gets them here, smooth by angle (hard edges stay hard)
+    flags = (ap.Process_Triangulate |
              ap.Process_JoinIdenticalVertices | ap.Process_SortByPType | ap.Process_FlipUVs)
     try:
         sc = ap.import_file(path, flags)
@@ -714,13 +761,22 @@ def _load_assimp(path, model):
             model.warnings.append("Textures found by their names beside the model (see Model ▸ Textures…)")
 
     anim_map = []                                # (model mesh, assimp mesh, node name, mirrored) for animation
+    animated_file = bool(LOAD_ANIMATION and getattr(sc, "animations", None))
     for obj_name, M, mi, node_name in _node_meshes(sc):
         m = sc.meshes[mi]
         if m.num_indices != m.num_faces * 3 or m.num_vertices == 0:
             continue                             # points / lines
         pos = np.asarray(m.vertices, np.float32).reshape(-1, 3)
         idx = np.asarray(m.indices, np.uint32)
-        nrm = np.asarray(m.normals, np.float32).reshape(-1, 3) if m.normals else _smooth_normals(pos, idx)
+        vsplit = None
+        if m.normals:
+            nrm = np.asarray(m.normals, np.float32).reshape(-1, 3)
+        elif animated_file:                      # the skin works on the file's vertices: no splitting
+            nrm = _smooth_normals(pos, idx)
+        else:
+            vsplit, nrm, idx = auto_smooth(pos, idx)
+            pos = np.ascontiguousarray(pos[vsplit])
+            model.auto_smoothed = True
         if not np.allclose(M, np.identity(4), atol=1e-9):
             A = M[:3, :3]
             pos = (pos.astype(np.float64) @ A.T + M[:3, 3]).astype(np.float32)
@@ -738,6 +794,8 @@ def _load_assimp(path, model):
             ncomp = m.num_uv_components[0] if m.num_uv_components else 2
             t = np.asarray(m.texcoords[0], np.float32).reshape(-1, max(1, ncomp))
             uv = t[:, :2] if t.shape[1] >= 2 else None
+            if uv is not None and vsplit is not None:
+                uv = np.ascontiguousarray(uv[vsplit])
         anim_map.append((len(model.meshes), mi, node_name, bool(np.linalg.det(M[:3, :3]) < 0)))
         me = Mesh(obj_name or m.name, pos, nrm, uv, idx, min(m.material_index, len(model.materials) - 1))
         me.node_pivot = M[:3, 3].astype(np.float64).copy()       # the object's pivot in the file
@@ -748,6 +806,8 @@ def _load_assimp(path, model):
                 try:
                     nc = m.num_uv_components[j] if m.num_uv_components and len(m.num_uv_components) > j else 2
                     tj = np.asarray(m.texcoords[j], np.float32).reshape(-1, max(1, nc))
+                    if vsplit is not None:
+                        tj = tj[vsplit]
                     if tj.shape[1] >= 2 and len(tj) == len(pos):
                         me.uv_list.append(np.ascontiguousarray(tj[:, :2]))
                 except Exception:

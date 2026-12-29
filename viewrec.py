@@ -74,12 +74,16 @@ class RecordDialog(QtWidgets.QDialog):
         self.ck_axes.setChecked(r3.show_axes)
         self.ck_bones = QtWidgets.QCheckBox("Bones")
         self.ck_bones.setChecked(ab.ck_bones.isChecked())
-        self.ck_burn = QtWidgets.QCheckBox("Burn-in: time, frame, speed, fps")
+        self.ck_burn = QtWidgets.QCheckBox("Burn-in: time, frame, speed, fps, stepped")
         self.ck_burn.setToolTip("The big read-out (as Info on the animation bar) written into every frame")
         self.ck_burn.setChecked(s.value("rec_burn", "true") in (True, "true"))
         self.ck_alpha = QtWidgets.QCheckBox("Transparent background (PNG)")
         self.ck_alpha.setChecked(s.value("rec_alpha", "false") in (True, "true"))
-        for i, w in enumerate((self.ck_grid, self.ck_axes, self.ck_bones, self.ck_burn, self.ck_alpha)):
+        self.ck_snd = QtWidgets.QCheckBox("Sound (♪ on the animation bar)")
+        self.ck_snd.setChecked(s.value("rec_snd", "true") in (True, "true"))
+        self.ck_snd.toggled.connect(self._update)
+        for i, w in enumerate((self.ck_grid, self.ck_axes, self.ck_bones, self.ck_burn, self.ck_alpha,
+                               self.ck_snd)):
             inc.addWidget(w, i // 2, i % 2)
         form.addRow("Include", inc)
         row = QtWidgets.QHBoxLayout()
@@ -128,6 +132,16 @@ class RecordDialog(QtWidgets.QDialog):
         n = int(real * float(self.cb_fps.currentData()) + 1e-6) + 1
         return n, t0, rate
 
+    def _sound(self, t0, rate):
+        """(file, start in the file) for the MP4 / MOV, or None: the animation's sound at × 1 only."""
+        ab = self.main.anim_bar
+        s = getattr(ab, "snd", None)
+        if s is None or not self.ck_snd.isChecked() or self._fmt() == "png" or not os.path.exists(s.path):
+            return None
+        if abs(rate - 1.0) > 1e-3:
+            return None                                  # slowed / sped up: the sound would not match
+        return (s.path, t0 - ab.snd_offset)
+
     def _size(self):
         wh = self.cb_size.currentData()
         if wh is None:
@@ -156,6 +170,11 @@ class RecordDialog(QtWidgets.QDialog):
                          f"= {(n - 1) / self.cb_fps.currentData():.2f} s")
             if abs(rate - 1.0) > 1e-3:
                 notes.append(f"⚠ the animation plays at × {rate:.2f} (speed / frame rate on the bar)")
+            s = getattr(self.main.anim_bar, "snd", None)
+            self.ck_snd.setEnabled(s is not None and f != "png" and f != "jpg")
+            if s is not None and self.ck_snd.isChecked() and not seq:
+                notes.append(f"sound: {s.name}" if abs(rate - 1.0) <= 1e-3 else
+                             "⚠ no sound: it is written only at × 1 and the file's frame rate")
         notes.append("the camera as in the viewport (with Follow, it goes along with the character)")
         notes.append("a folder of numbered pictures: Name_0001.png …" if seq else "written with ffmpeg")
         self.lbl.setText("• " + "<br>• ".join(notes))
@@ -199,7 +218,7 @@ class RecordDialog(QtWidgets.QDialog):
             return
         for k, val in (("rec_size", self.cb_size.currentIndex()), ("rec_range", self.cb_range.currentData()),
                        ("rec_fmt", f), ("rec_burn", self.ck_burn.isChecked()),
-                       ("rec_alpha", self.ck_alpha.isChecked()),
+                       ("rec_alpha", self.ck_alpha.isChecked()), ("rec_snd", self.ck_snd.isChecked()),
                        ("rec_dir", os.path.dirname(out) if not seq else os.path.dirname(out.rstrip("/\\")))):
             s.setValue(k, val)
         proc = None
@@ -210,7 +229,9 @@ class RecordDialog(QtWidgets.QDialog):
                 QtWidgets.QMessageBox.warning(self, "Record", "ffmpeg was not found – run install.bat again")
                 return
             enc, _desc = vx.pick_encoder(f, True, W)
-            cmd = vx.ffmpeg_command(exe, enc, W, H, fps, vx.QUALITIES[0][1], out)
+            snd = self._sound(t0, rate)
+            cmd = vx.ffmpeg_command(exe, enc, W, H, fps, vx.QUALITIES[0][1], out,
+                                    sound=snd, gain=self.main.audio.volume if snd else 1.0, pad_audio=True)
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, **vx._no_window())
         transparent = f == "png" and self.ck_alpha.isChecked()
         keep = (ab.t, ab.loops, ab.dir, ab.timer.isActive())

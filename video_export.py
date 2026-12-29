@@ -86,7 +86,7 @@ def pick_encoder(family, use_gpu, width):
     return "libx265", "H.265 – x265 (CPU)"
 
 
-def ffmpeg_command(exe, enc, w, h, fps, quality, out, faststart=True, sound=None, gain=1.0):
+def ffmpeg_command(exe, enc, w, h, fps, quality, out, faststart=True, sound=None, gain=1.0, pad_audio=False):
     """sound: (file, start seconds in that file) or None; gain: the sound level (1.0 = as in the file)."""
     q = str(int(quality))
     src = ["-f", "rawvideo", "-pix_fmt", "rgb48le" if enc == "prores_ks" else "rgb24",
@@ -100,8 +100,13 @@ def ffmpeg_command(exe, enc, w, h, fps, quality, out, faststart=True, sound=None
             src += ["-itsoffset", f"{-t0:.6f}", "-i", path]     # the sound starts later than the picture
         acodec = ["-c:a", "pcm_s16le"] if enc == "prores_ks" else ["-c:a", "aac", "-b:a", "256k"]
         amap = ["-map", "0:v:0", "-map", "1:a:0?"] + acodec + ["-shortest"]
+        af = []
         if abs(float(gain) - 1.0) > 1e-3:
-            amap += ["-af", f"volume={max(0.0, float(gain)):.3f}"]
+            af.append(f"volume={max(0.0, float(gain)):.3f}")
+        if pad_audio:                              # a sound shorter than the picture: silence, not a cut
+            af.append("apad")
+        if af:
+            amap += ["-af", ",".join(af)]
     pad = "pad=ceil(iw/2)*2:ceil(ih/2)*2"         # 4:2:0 needs even sizes
     tags = ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
     if enc == "prores_ks":

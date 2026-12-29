@@ -269,7 +269,7 @@ def since_opening(main, target="desktop"):
         ch.append(f"UV sets {was['uvsets']} → {now['uvsets']}")
     ch += list(getattr(m, "uv_changes", []) or [])    # Auto UV runs (each one undone with its Undo)
     if now["verts"] != was["verts"] and now["tris"] == was["tris"]:
-        ch.append(f"Vertices {fmtn(was['verts'])} → {fmtn(now['verts'])} (split on UV seams)")
+        ch.append(f"Vertices {fmtn(was['verts'])} → {fmtn(now['verts'])} (split on UV seams / hard edges)")
     if getattr(m, "skeleton", None) is not None:
         # an animated model: its points are the pose on the animation bar, and it cannot be moved, turned or
         # scaled here – comparing them would only report the animation as "moved" / "size changed"

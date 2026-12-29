@@ -46,6 +46,8 @@ class ExportOptions:
     def __init__(self):
         self.seq = None            # source sequence
         self.indices = []          # frames (indices into seq) to export
+        self.step = ""             # the stepped playback's name for the burn-in (when baked)
+        self.hold = None           # stepped playback baked: {frame written: frame whose picture it shows}
         self.paths = []            # their files (for messages)
         self.out_dir = ""
         self.fmt = "PNG"
@@ -165,9 +167,10 @@ def target_path(seq, i, opts, layer=None):
 def jobs_for(opts):
     """(index, target, layer) for every file to write."""
     seq = opts.seq
+    hold = getattr(opts, "hold", None) or {}           # stepped playback baked: the held frame's picture
     if opts.layers:
-        return [(i, target_path(seq, i, opts, l), l) for i in opts.indices for l in opts.layers]
-    return [(i, target_path(seq, i, opts), opts.layer) for i in opts.indices]
+        return [(hold.get(i, i), target_path(seq, i, opts, l), l) for i in opts.indices for l in opts.layers]
+    return [(hold.get(i, i), target_path(seq, i, opts), opts.layer) for i in opts.indices]
 
 
 # ------------------------------------------------------------- pixel processing
@@ -405,6 +408,14 @@ class ExportDialog(QtWidgets.QDialog):
             self.r_rng.setChecked(True)
             self.r_rng.setText("In / Out:  from")
         form.addRow("Export", rng)
+        self.ck_step = None
+        if int(getattr(main, "cb_step", None) and main.cb_step.currentData() or 0):
+            self.ck_step = QtWidgets.QCheckBox(f"Bake the stepped playback ({main.cb_step.currentText()}) into the "
+                                               "files")
+            self.ck_step.setToolTip("Every frame keeps its place (same length, same frame numbers), but shows the\n"
+                                    "frame held as on screen – counted from the first frame exported")
+            self.ck_step.setChecked(s.value("exp_step", "true") in (True, "true"))
+            form.addRow("", self.ck_step)
 
         # format
         self.cb_fmt = QtWidgets.QComboBox()
@@ -1078,6 +1089,14 @@ class ExportDialog(QtWidgets.QDialog):
         o.seq = m.seq
         o.indices = self.selected_indices()
         o.paths = [m.seq.paths[i] for i in o.indices]
+        o.hold = None
+        if self.ck_step is not None:
+            self.main.settings.setValue("exp_step", self.ck_step.isChecked())
+            if self.ck_step.isChecked() and o.indices:
+                i0 = o.indices[0]
+                o.hold = {i: m.held_index(i, i0) for i in o.indices}     # frame written -> frame shown
+                if m.cb_step.currentData():
+                    o.step = m.cb_step.currentText()                     # for the burn-in
         o.out_dir = self.ed_dir.text().strip()
         o.fmt = self.cb_fmt.currentText()
         o.flip_g = bool(m.viewer.flip_g)
@@ -1232,6 +1251,9 @@ class _VideoBridge(QtCore.QObject):
 def _run_video_export(main, opts, workers):
     bridge = _VideoBridge()
     proc = _Processor(opts)
+    hold = getattr(opts, "hold", None)
+    if hold:                                           # stepped playback baked: held frames repeat
+        opts.indices = [hold.get(i, i) for i in opts.indices]
     job = vx.VideoJob(opts, proc, workers, bridge.progress.emit, bridge.finished.emit)
     total = len(opts.indices)
     prog = QtWidgets.QProgressDialog(f"Writing {os.path.basename(opts.video_path)}…", "Cancel", 0, total, main)

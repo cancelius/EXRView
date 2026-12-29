@@ -8,7 +8,7 @@ POSITIONS = [("bl", "Bottom left"), ("bc", "Bottom centre"), ("br", "Bottom righ
              ("tl", "Top left"), ("tc", "Top centre"), ("tr", "Top right")]
 SIZES = [(0.022, "Small"), (0.032, "Medium"), (0.048, "Large")]
 FIELDS = [("frame", "Frame number"), ("tc", "Timecode"), ("file", "File name"), ("seq", "Sequence name"),
-          ("date", "Date"), ("text", "Your text")]
+          ("date", "Date"), ("step", "Stepped playback"), ("text", "Your text")]
 
 
 def timecode(index, fps):
@@ -33,6 +33,8 @@ def text_for(o, i):
             parts.append(os.path.basename(seq.paths[i]) if seq is not None and i < len(seq.paths) else "")
         elif key == "seq":
             parts.append(getattr(seq, "label", ""))
+        elif key == "step":
+            parts.append(getattr(o, "step", "") or "")
         elif key == "date":
             parts.append(datetime.date.today().isoformat())
         elif key == "text":
