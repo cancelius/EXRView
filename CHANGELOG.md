@@ -1,5 +1,109 @@
 # Changelog
 
+## 2.43.3
+- The Display list's tooltip names both keys: D the next mode, Shift+D the previous one.
+- README: the Retopology part tells what goes wrong with models from ComfyUI and other AI tools and what Retopo
+  does about it, that it is one click (retopology, UVs and baking), and what it suits (assets) and what not (a
+  hero character seen close up); the 3D overview lists Retopo, Merge, simple meshes, sound and camera views.
+
+## 2.43.2
+- Retopo names the new mesh **…_LP** – a high-poly tail (_HP, _HighPoly, _high, _sculpt …) or a count (_200k)
+  dropped first: Axe_HighPoly → Axe_LP, Coat_200k → Coat_LP.
+- **Shift+D** (3D): the display modes backwards – one key back from Shaded + Wire to Shaded (for pictures
+  Shift+D still opens the Draw tools).
+
+## 2.43.1
+- Retopo *Only the outside* is now **Auto / Yes / No**; Auto uses it only for messy meshes (edges shared by more
+  than two triangles, as AI models have) – a clean model with a real inside (a coat and its lining) keeps it.
+- Retopo closes the small holes Instant Meshes leaves (quads, a triangle for an odd count): a coat now comes
+  out closed; quads and triangles are kept apart for the wireframe, the counts and FBX / OBJ export.
+- **F2** renames the selected 3D object (it clashed with F2 for renaming sequence files and did nothing).
+- Model info (right-click): **Changes since opening** – Retopo, Auto UV, Bake, renames … with their times, at
+  once (no model check).
+
+## 2.43.0
+- **Retopo: no more holes in AI models** – *Only the outside* (on by default) leaves out what can't be seen
+  from outside: inner layers under the skin (a thickness) and loose bits inside, which made Instant Meshes tear
+  holes (an AI axe: 1 182 hole edges → 82). The baking traces only to the outside too. New faces are turned
+  to look outwards (they were partly inside-out).
+- **Times**: Retopo, Auto UV and Bake say how long they took (status bar and Since opening).
+- **Rename objects**: F2 in the Outliner, or right-click ▸ Rename… (pivots, axes and locks follow; Undo).
+- The Retopo button moved to the end of the toolbar (after Bake).
+
+## 2.42.2
+- Grid *under the model*: it stays under the objects that are shown – it followed where the camera looks, so
+  after panning (or hiding objects, e.g. the original after Retopo) it could end up beside or in front of the
+  model.
+
+## 2.42.1
+- Outliner: a **Faces** column (quads or triangles of each object, e.g. 3.0k quads; the tooltip has the exact
+  vertices, quads and triangles) and a foldable **Details** box under the list – objects, vertices, quads,
+  triangles and materials of the selection, else of all shown objects.
+- Model info (right-click): a **Faces** row for models with quad meshes (quads + triangles).
+
+## 2.42.0
+- **Retopology** (toolbar *Retopo*, Ctrl+Shift+Q): a new, light mesh over a heavy one (AI models, scans) – for
+  the whole model or the selected objects. **Quads** (Instant Meshes, optional sharp edges) or **Triangles**
+  (quadric simplification), about the number of faces you set. Optionally (default) new UVs and the
+  original's look baked onto it: all its maps plus its surface detail as a normal map (rays along the normals,
+  Embree). The original stays hidden as "… (original)"; animated parts are left as they are; one Undo step.
+- Quad meshes: the wireframe shows quads (no diagonals); FBX and OBJ export write real quads.
+- install.bat: the 3D part adds pynanoinstantmeshes, fast-simplification and embreex.
+
+## 2.41.2
+- README: says plainly what the 3D mode is – a viewer with a few useful tools, not a full 3D program (no
+  modelling, sculpting, rigging or animating).
+
+## 2.41.1
+- **Merge places characters by where they look**: In front of it / Behind it / On its right / On its left follow
+  the open character's facing (from its left / right joints), not the world axes – Mixamo characters that
+  look along −Z were put behind. New **Looking**: towards it (face to face, the default), the way it looks, or
+  as in its file; plus a further turn and the **distance between them** (80 cm in front, 30 cm beside).
+- Simple meshes: a plane went black (or lost its colour) after new sizes – a flat shape lost its up axis.
+- The ground shadow (PBR) follows new sizes of a simple mesh at once.
+
+## 2.41.0
+- **Simple meshes** (Model ▸ Simple meshes, Shift+A): box, plane, sphere, cylinder, cone, capsule with sizes
+  in the units shown; placed on the floor where the view looks; double-click for new sizes (keeps where it
+  stands and how it is turned); Delete removes it; all with Undo.
+- **Animated scenes: still objects can be moved** – Move / Rotate / Scale, pivots and Drop to origin work on
+  still objects (simple meshes, props); the animated parts stay locked.
+- **Animated FBX / glTF export takes still meshes along** (simple meshes, merged props) beside the skeleton.
+  Exporting selected objects that are all still writes a still file.
+- **Freeze pose** now says so in the viewport (FROZEN POSE …) with a *Back to the animation* button.
+- The animation read-out (time, frame, speed) sits below the notes at the top instead of on them
+  (e.g. TEMPORARY PICTURE).
+
+## 2.40.0
+- **Camera views** (3D): Ctrl+0 … 9 keeps the view, 0 … 9 (also the numpad) glides back to it – as in Unreal.
+  Kept per model file. For pictures 1 / 2 still zoom 1:1 / 2:1 and 0 still resets the exposure.
+- **Merge another model…** (Model menu, Ctrl+Shift+I): a second file, still or animated, put into the open
+  model – beside it (right / left / front / behind) or where its file has it, turned about the up axis, its
+  take and a start delay chosen; units and up axis matched. Both play together; Export saves both (animated
+  FBX and glTF with both skeletons); Ctrl+Z takes it out.
+- Animated FBX export: each skeleton gets its own armature node (needed for merged models).
+
+## 2.39.0
+- **Freeze pose** (animation bar): the animated model becomes a still mesh in the pose shown now – no bones,
+  no animation, like Unreal's *Make Static Mesh*. Export saves that pose; Ctrl+Z brings the animation back.
+  Since opening lists it ("Pose frozen: take, frame …").
+- **Textures found by name no longer come from other models**: a model whose materials name no textures took
+  any single set of maps in its folder (or a subfolder) – e.g. another model's baked textures beside it. Now a
+  set that is not named after the model or its material is used only when the model is alone in its folder.
+
+## 2.38.0
+- **PBR no longer switches Textures on**: PBR is the lighting (HDRI), Textures stays as you set it. With
+  Textures off the model is lit by the HDRI in its material colours; Textures on adds all its maps. Picking the
+  UV checker or a picture in the list still shows it. The status bar says which of the two you see.
+
+## 2.37.5
+- 3D settings: **Background** moved into the Appearance group (with its note, which had slipped under
+  Animated models).
+
+## 2.37.4
+- The launcher's source folder (launcher/: icons.py, app.ico, file.ico, launcher.rc) brought up to date with the
+  "EXRView" icons, for anyone building EXRView.exe themselves. The program itself is unchanged.
+
 ## 2.37.3
 - **3D ♪ menu: Sound on (M) and a Volume slider**, as for sequences (one volume for both modes); the mouse wheel
   over the 3D ♪ sets the volume too, and its tooltip shows it. While the sound is off the 3D ♪ turns grey and

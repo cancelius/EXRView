@@ -482,9 +482,10 @@ def map_kind_of(filename):
     return None
 
 
-def guess_maps(folder, names, depth=2):
+def guess_maps(folder, names, depth=2, any_set=True):
     """Pictures in a folder that belong to a material, by name: {map name: path}. names: words the files
-    may start with (the material's or the model's name); with none matching, a folder of one set counts."""
+    may start with (the material's or the model's name); with none matching, a folder of one set counts
+    (any_set=False: only pictures named after the material / model)."""
     idx = _image_index(folder, depth=depth)
     files = [p for paths in idx.values() for p in paths]
     want = [n.lower().replace(" ", "").replace("_", "").replace("-", "") for n in names if n]
@@ -497,7 +498,7 @@ def guess_maps(folder, names, depth=2):
         if any(w and flat.startswith(w) for w in want):
             out_named.setdefault(kind, p)
         out_any.setdefault(kind, p)
-    if out_named:
+    if out_named or not any_set:
         return out_named
     # one set of maps in the folder (one picture per kind): it is this material's
     kinds = {}
@@ -742,9 +743,17 @@ def _load_assimp(path, model):
     # model whose names say which map they are (Model_BaseColor.png, Model_Normal.png …)
     if not any(m.maps or m.missing for m in model.materials):
         stem = os.path.splitext(os.path.basename(path))[0]
+        # a set of maps named after nothing here counts only when this model is alone in its folder:
+        # beside other models (or in their texture folders) it is someone else's
+        try:
+            others = [f for f in os.listdir(model_dir) if os.path.splitext(f)[1].lower() in MODEL_EXTS
+                      and os.path.normcase(f) != os.path.normcase(os.path.basename(path))]
+        except OSError:
+            others = []
         for mat in model.materials:
             try:
-                got = guess_maps(model_dir, [mat.name, stem] + ([""] if len(model.materials) == 1 else []), depth=2)
+                got = guess_maps(model_dir, [mat.name, stem] + ([""] if len(model.materials) == 1 else []), depth=2,
+                                 any_set=not others)
             except Exception:                    # noqa: BLE001
                 got = {}
             for kind, f in got.items():

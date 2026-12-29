@@ -129,7 +129,7 @@ if "%OPT_3D%"=="1" set "OPT_OPENCV=1"
 call :part OPENCV "OpenCV - for video files and 3D models" requirements-opencv.txt "opencv-python-headless opencv-python"
 call :part VIDEO "Video export and sound" requirements-video.txt "imageio-ffmpeg"
 call :part OCIO "OCIO colour management" requirements-ocio.txt "opencolorio"
-call :part 3D "3D models" requirements-3d.txt "assimp-py usd-core xatlas"
+call :part 3D "3D models" requirements-3d.txt "assimp-py usd-core xatlas pynanoinstantmeshes fast-simplification embreex"
 call :part LOD "LODs for 3D models" requirements-lod.txt "pymeshlab"
 
 echo [4/5] Creating a desktop shortcut "EXR View"...

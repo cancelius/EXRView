@@ -86,6 +86,7 @@ def write(path, model, objs, z_up, mpu, fbx_z_up=True, fbx_metres=False, takes=N
 
     # ---- which meshes: skinned ones of the objects chosen, with every vertex still there
     parts = []                                          # (mesh, skin, Gm)
+    statics = []                                        # (mesh, obj): still parts (simple meshes, props)
     for obj in objs:
         for me in obj.meshes:
             try:
@@ -93,7 +94,10 @@ def write(path, model, objs, z_up, mpu, fbx_z_up=True, fbx_metres=False, takes=N
             except StopIteration:
                 continue
             skin = sk.skins.get(mi)
-            if skin is None or len(skin.bind_pos) != len(me.positions):
+            if skin is None:
+                statics.append((me, obj))
+                continue
+            if len(skin.bind_pos) != len(me.positions):
                 continue
             nd = getattr(skin, "node", -1)
             Gm = G_rest[nd] if nd is not None and 0 <= nd < len(G_rest) else np.identity(4)
@@ -130,19 +134,39 @@ def write(path, model, objs, z_up, mpu, fbx_z_up=True, fbx_metres=False, takes=N
         while p >= 0 and p not in need:
             p = sk.parent[p]
         return p
-    arm = None
-    top = min(used)
-    while _wp(top) in limb:
-        top = _wp(top)
-    if _wp(top) >= 0:
-        arm = _wp(top)
-        above, p = [], _wp(arm)
+    def _root(i):
+        while sk.parent[i] >= 0:
+            i = sk.parent[i]
+        return i
+
+    def _arm_of(joints):
+        """The node holding the skeleton these joints belong to, and the nodes above it."""
+        top = min(joints)
+        while _wp(top) in limb:
+            top = _wp(top)
+        if _wp(top) < 0:
+            return None, []
+        a_ = _wp(top)
+        above, p = [], _wp(a_)
         while p >= 0:
             above.append(p)
             p = _wp(p)
-        moving = any(a in an.channels for an in sk.anims for a in above)
-        if not moving:
-            need.difference_update(above)
+        return a_, above
+    # one armature per skeleton tree (a merged model can hold two characters)
+    part_arm = {}
+    trees = {}
+    for k, (_me, skin, _o, _g) in enumerate(parts):
+        trees.setdefault(_root(int(min(skin.joints))), []).append(k)
+    drop = set()
+    for _r, ks in trees.items():
+        js = {int(j) for k in ks for j in parts[k][1].joints}
+        a_, above = _arm_of(js)
+        for k in ks:
+            part_arm[k] = a_
+        if a_ is not None and not any(x in an.channels for an in sk.anims for x in above):
+            drop.update(above)
+    keep_nodes = {a_ for a_ in part_arm.values() if a_ is not None}
+    need.difference_update(drop - keep_nodes)
     order = [i for i in range(len(sk.names)) if i in need]
     node_names = set()
     model_id, attr_id = {}, {}
@@ -234,12 +258,13 @@ def write(path, model, objs, z_up, mpu, fbx_z_up=True, fbx_metres=False, takes=N
     # ---- meshes, skins, clusters
     # the meshes sit beside the skeleton, under the node that holds it (as rigged files have them); their
     # points stay in world space, so their own transform undoes that node's
-    mesh_trs = _trs_euler(np.linalg.inv(conj(G_rest[arm]))) if arm is not None else \
-        (np.zeros(3), np.zeros(3), np.ones(3))
     pose_nodes = []                                     # (model id, global matrix)
     bone_link = {}                                      # node -> TransformLink (converted)
     used_mesh_names = set()
-    for me, skin, obj, Gm in parts:
+    for k_part, (me, skin, obj, Gm) in enumerate(parts):
+        arm = part_arm.get(k_part)
+        mesh_trs = _trs_euler(np.linalg.inv(conj(G_rest[arm]))) if arm is not None else \
+            (np.zeros(3), np.zeros(3), np.ones(3))
         g, mo, skd = new_id(), new_id(), new_id()
         P = (Gm[:3, :3] @ skin.bind_pos.T).T + Gm[:3, 3]
         Nn = (np.linalg.inv(Gm[:3, :3]).T @ skin.bind_nrm.T).T
@@ -331,6 +356,62 @@ def write(path, model, objs, z_up, mpu, fbx_z_up=True, fbx_metres=False, takes=N
                       f"\t\tTransform: *16 {{\n\t\t\ta: {fmt(_colmajor(O), 12)}\n\t\t}}",
                       f"\t\tTransformLink: *16 {{\n\t\t\ta: {fmt(_colmajor(link), 12)}\n\t\t}}", "\t}"]
             conns += [f'\tC: "OO",{cl},{skd}', f'\tC: "OO",{model_id[node]},{cl}']
+
+    # ---- still parts (simple meshes, props): plain meshes in world space under the scene root
+    for me, obj in statics:
+        g, mo = new_id(), new_id()
+        P = conv(me.positions.astype(np.float64))
+        Nn = conv_n(me.normals.astype(np.float64))
+        Nn /= np.maximum(np.linalg.norm(Nn, axis=1, keepdims=True), 1e-12)
+        T = me.indices.reshape(-1, 3).astype(np.int64)
+        _kw, pidx = mx.weld(P)
+        first = np.zeros(int(pidx.max()) + 1 if len(pidx) else 0, np.int64)
+        first[pidx[::-1]] = np.arange(len(pidx))[::-1]
+        P = P[first]
+        Nn = Nn[T].reshape(-1, 3)
+        pvi = pidx[T].copy()
+        pvi[:, 2] = -pvi[:, 2] - 1
+        nm = q(me.name or obj.name or "mesh")
+        while nm in node_names or nm in used_mesh_names:
+            nm += "_mesh"
+        used_mesh_names.add(nm)
+        U = []
+        for uv in (getattr(me, "uv_list", []) or []):
+            uv = uv.astype(np.float64).copy()
+            uv[:, 1] = 1.0 - uv[:, 1]
+            U.append(uv)
+        s = [f'\tGeometry: {g}, "Geometry::{nm}", "Mesh" {{',
+             f"\t\tVertices: *{P.size} {{\n\t\t\ta: {fmt(P)}\n\t\t}}",
+             f"\t\tPolygonVertexIndex: *{pvi.size} {{\n\t\t\ta: {ifmt(pvi)}\n\t\t}}",
+             "\t\tGeometryVersion: 124",
+             "\t\tLayerElementNormal: 0 {", "\t\t\tVersion: 101", '\t\t\tName: ""',
+             '\t\t\tMappingInformationType: "ByPolygonVertex"', '\t\t\tReferenceInformationType: "Direct"',
+             f"\t\t\tNormals: *{Nn.size} {{\n\t\t\t\ta: {fmt(Nn, 6)}\n\t\t\t}}", "\t\t}"]
+        for k, uv in enumerate(U):
+            s += [f"\t\tLayerElementUV: {k} {{", "\t\t\tVersion: 101",
+                  f'\t\t\tName: "UVMap{"" if k == 0 else k + 1}"',
+                  '\t\t\tMappingInformationType: "ByPolygonVertex"', '\t\t\tReferenceInformationType: "IndexToDirect"',
+                  f"\t\t\tUV: *{uv.size} {{\n\t\t\t\ta: {fmt(uv)}\n\t\t\t}}",
+                  f"\t\t\tUVIndex: *{T.size} {{\n\t\t\t\ta: {ifmt(T)}\n\t\t\t}}", "\t\t}"]
+        s += ["\t\tLayerElementMaterial: 0 {", "\t\t\tVersion: 101", '\t\t\tName: ""',
+              '\t\t\tMappingInformationType: "AllSame"', '\t\t\tReferenceInformationType: "IndexToDirect"',
+              "\t\t\tMaterials: *1 {\n\t\t\t\ta: 0\n\t\t\t}", "\t\t}"]
+        for k in range(max(1, len(U))):
+            s += [f"\t\tLayer: {k} {{", "\t\t\tVersion: 100"]
+            if k == 0:
+                s += ['\t\t\tLayerElement:  {\n\t\t\t\tType: "LayerElementNormal"\n\t\t\t\tTypedIndex: 0\n\t\t\t}',
+                      '\t\t\tLayerElement:  {\n\t\t\t\tType: "LayerElementMaterial"\n\t\t\t\tTypedIndex: 0\n\t\t\t}']
+            if U:
+                s += [f'\t\t\tLayerElement:  {{\n\t\t\t\tType: "LayerElementUV"\n\t\t\t\tTypedIndex: {k}\n\t\t\t}}']
+            s += ["\t\t}"]
+        s += ["\t}"]
+        geos += s
+        mods += [f'\tModel: {mo}, "Model::{nm}", "Mesh" {{', "\t\tVersion: 232", "\t\tProperties70:  {",
+                 '\t\t\tP: "DefaultAttributeIndex", "int", "Integer", "",0', "\t\t}",
+                 "\t\tShading: T", '\t\tCulling: "CullingOff"', "\t}"]
+        conns += [f'\tC: "OO",{mo},0', f'\tC: "OO",{g},{mo}']
+        if me.material is not None and me.material < len(model.materials):
+            conns.append(f'\tC: "OO",{material(me.material)},{mo}')
 
     for i in order:                                     # the bind pose: bones as skinned, the rest at rest
         pose_nodes.append((model_id[i], bone_link.get(i, conj(G_rest[i]))))

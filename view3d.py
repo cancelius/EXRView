@@ -186,6 +186,7 @@ class ModelRenderer:
 
     # ---------- model ----------
     def set_model(self, model):
+        self.frozen_note = ""
         self.pbr.shadow_dirty = True
         self._release()
         self.model = model
@@ -499,7 +500,7 @@ class ModelRenderer:
         self._check_gpu = []
         self.check_hl = []
         for g in self.gpu:
-            bufs.extend(b for b in (g["pos"], g["nrm"], g["uv"], g["idx"], g.get("edges", 0)) if b)
+            bufs.extend(b for b in (g["pos"], g["nrm"], g["uv"], g["idx"], g.get("edges", 0), g.get("wire", 0)) if b)
             bufs.extend(b for b in g.get("uvs", []) if b)
         texs.extend(t for d in self.textures.values() for t in d.values())
         if self.grid:
@@ -1023,6 +1024,10 @@ class ModelRenderer:
         if self.overlay_cb:
             self.overlay_cb(painter, dpr)
         notes = []
+        self.notes_bottom = 0
+        self.frozen_rect = None
+        if getattr(self, "frozen_note", ""):
+            notes.append(self.frozen_note)
         if self.showing_picture():           # warn: this is not what the model really looks like
             import os
             notes.append(f"TEMPORARY PICTURE: {os.path.basename(self.picture_name())}"
@@ -1041,13 +1046,17 @@ class ModelRenderer:
             fm = QtGui.QFontMetrics(f3)
             y = 10
             for txt in notes:
-                r = QtCore.QRectF(10, y, fm.horizontalAdvance(txt) + 16, fm.height() + 8)
+                frozen = txt == getattr(self, "frozen_note", None)
+                r = QtCore.QRectF(10, y, fm.horizontalAdvance(txt) + 16, fm.height() + (14 if frozen else 8))
                 painter.setPen(QtCore.Qt.NoPen)
-                painter.setBrush(QtGui.QColor(0, 0, 0, 170))
+                painter.setBrush(QtGui.QColor(120, 40, 20, 220) if frozen else QtGui.QColor(0, 0, 0, 170))
                 painter.drawRoundedRect(r, 4, 4)
-                painter.setPen(QtGui.QColor(230, 170, 60))
+                painter.setPen(QtGui.QColor(255, 225, 190) if frozen else QtGui.QColor(230, 170, 60))
                 painter.drawText(r, QtCore.Qt.AlignCenter, txt)
+                if frozen:
+                    self.frozen_rect = (r.right() + 8, r.top(), r.height())
                 y += r.height() + 6
+            self.notes_bottom = y
             painter.setFont(f)
         # grid size and units, next to the corner gizmo
         if self.show_grid or self.units_note:
@@ -1117,7 +1126,14 @@ class ModelRenderer:
         self.to_delete = ([], [])
         self.gpu = []
         for m in self.model.meshes:
+            wire = None
+            if getattr(m, "poly_sizes", None) is not None:   # quads: the wireframe without the diagonals
+                import retopo
+                s_ = retopo.sizes_of(m)
+                wire = retopo.wire(m.indices, s_) if s_ is not None else None
             self.gpu.append({
+                "wire": self._vbo(wire, GL.GL_ELEMENT_ARRAY_BUFFER) if wire is not None and len(wire) else 0,
+                "wcount": len(wire) if wire is not None else 0,
                 "pos": self._vbo(m.positions), "nrm": self._vbo(m.normals),
                 "uv": self._vbo(m.uvs) if m.uvs is not None else 0,
                 "uvs": [self._vbo(np.ascontiguousarray(u, np.float32)) for u in getattr(m, "uv_list", [])[1:]],
@@ -1209,10 +1225,11 @@ class ModelRenderer:
                 cx = round(((lo[0] + hi[0]) / 2) / step) * step
                 cz = round(((lo[2] + hi[2]) / 2) / step) * step
                 y = float(rw[:, 1].min())
-            else:
-                cx = round(self.target[0] / step) * step
-                cz = round(self.target[2] / step) * step
-                y = lo[1]
+            else:                          # under the shown objects (not under where the camera looks)
+                vlo, vhi = self.visible_bounds()
+                cx = round(((vlo[0] + vhi[0]) / 2) / step) * step
+                cz = round(((vlo[2] + vhi[2]) / 2) / step) * step
+                y = vlo[1]
         lines = []
         for k in range(-n, n + 1):
             lines += [(cx + k * step, y, cz - n * step), (cx + k * step, y, cz + n * step),
@@ -1378,6 +1395,12 @@ class ModelRenderer:
             GL.glUniform3f(loc("color"), *(self.shaded_wire_color if disp == 1 else self.line_color))
             for g in vis:
                 bind_mesh(g)
+                if g.get("wire"):                         # quads: their own edges
+                    GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
+                    GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, g["wire"])
+                    GL.glDrawElements(GL.GL_LINES, g["wcount"], GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
+                    GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_LINE)
+                    continue
                 GL.glDrawElements(GL.GL_TRIANGLES, g["count"], GL.GL_UNSIGNED_INT, ctypes.c_void_p(0))
             GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
 

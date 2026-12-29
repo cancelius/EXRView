@@ -145,8 +145,9 @@ def apply(app, s):
     app.setStyleSheet("\n".join(x for x in css if x))
 
 
-def add_controls(form, main):
-    """The Appearance rows for a settings dialog (form layout); changes apply at once."""
+def add_controls(form, main, first=()):
+    """The Appearance rows for a settings dialog (form layout); changes apply at once.
+    first: (label, widget) rows of that dialog that belong here too (e.g. the 3D background), shown first."""
     s = main.settings
     app = QtWidgets.QApplication.instance()
 
@@ -161,6 +162,8 @@ def add_controls(form, main):
 
     hdr = QtWidgets.QLabel("<b>Appearance</b>")
     form.addRow(hdr)
+    for label, w in first:
+        form.addRow(label, w)
     cb_theme = combo(THEMES, "ui_theme", "dark")
     form.addRow("Theme", cb_theme)
     cb_acc = QtWidgets.QComboBox()

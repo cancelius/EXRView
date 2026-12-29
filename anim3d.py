@@ -512,6 +512,11 @@ def make_bar(main):
             self.bt_snd.installEventFilter(main)            # the mouse wheel over ♪ sets the volume
             self.snd = None                                 # audio.Track of this model
             self.snd_offset = 0.0                           # the sound starts at this animation time (s)
+            self.bt_freeze = QtWidgets.QToolButton()
+            self.bt_freeze.setText("Freeze pose")
+            self.bt_freeze.setToolTip("Make the model a still mesh in the pose shown now – no bones, no animation\n"
+                                      "(like Unreal's Make Static Mesh). Export then saves that pose; Ctrl+Z undoes.")
+            self.bt_freeze.clicked.connect(lambda: main.freeze_pose())
             self.bt_rest = QtWidgets.QToolButton()
             self.bt_rest.setText("Rest pose")
             self.bt_rest.setCheckable(True)
@@ -526,7 +531,7 @@ def make_bar(main):
             self.ck_loop.hide()                             # (kept: the Loop / Ping-Pong list sets them)
             self.ck_pp.hide()
             for w in (self.cb_take, self.lbl, self.cb_speed, self.lb_fps, self.cb_place,
-                      self.ck_follow, self.ck_bones, self.ck_info, self.bt_rest, self.bt_rec):
+                      self.ck_follow, self.ck_bones, self.ck_info, self.bt_rest, self.bt_freeze, self.bt_rec):
                 h2.addWidget(w, 1 if w is self.lbl else 0)
             self.timer = QtCore.QTimer(self)
             self.timer.setInterval(15)
@@ -1365,6 +1370,8 @@ def make_bar(main):
             bw = max(fm.horizontalAdvance(s) for s in lines) + 2 * pad
             bh = lh * len(lines) + 2 * pad
             x0, y0 = int(14 * scale), int(14 * scale)
+            if not force:                                  # below the notes at the top (picture, LOD …)
+                y0 = max(y0, int(getattr(main.viewer.r3d, "notes_bottom", 0) or 0) + 4)
             p.setRenderHint(QtGui.QPainter.Antialiasing)
             p.setPen(QtCore.Qt.NoPen)
             p.setBrush(QtGui.QColor(0, 0, 0, 150))

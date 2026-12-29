@@ -4,8 +4,10 @@ EXR View - a fast image sequence viewer for EXR renders.
 Run:  python exrview.py [file_or_folder]
 """
 import bisect
+import math
 import json
 import collections
+import copy
 import ctypes
 import os
 import sys
@@ -32,7 +34,7 @@ import model_export
 import gizmo
 
 APP_NAME = "EXR View"
-VERSION = "2.37.3"
+VERSION = "2.43.3"
 
 IMG_PATTERNS = " ".join("*" + x for x in sorted(core.IMAGE_EXTS)) + " *.EXR"
 VIDEO_PATTERNS = " ".join("*" + x for x in sorted(core.VIDEO_EXTS))
@@ -181,6 +183,28 @@ def _compile(src, kind):
 
 
 
+
+
+_HP_TAILS = ("_highpoly", "_high_poly", "-highpoly", " highpoly", "_hipoly", "_hi_poly", "_high", "_hp", "-hp",
+             " hp", ".hp", "_hi", "_sculpt", "_hires", "_hi_res", "_highres", "_high_res", "_raw", "_scan", "_dense")
+
+
+def lp_name(name, taken=()):
+    """The retopologised mesh's name: the high-poly tail (_HP, _HighPoly, _high …) dropped, _LP added."""
+    base = (name or "mesh").strip()
+    low = base.lower()
+    for tail in sorted(_HP_TAILS, key=len, reverse=True):
+        if low.endswith(tail) and len(base) > len(tail):
+            base = base[:-len(tail)]
+            break
+    import re
+    base = re.sub(r"[ _\-.]\d+(\.\d+)?[kKmM](_?(tris|polys|faces))?$", "", base) or base   # Coat_200k -> Coat
+    out = base.rstrip(" _-.") + "_LP"
+    k = 2
+    while out in taken:
+        out = f"{base.rstrip(' _-.')}_LP{k}"
+        k += 1
+    return out
 
 
 class _FullSignal(QtCore.QObject):
@@ -629,6 +653,12 @@ class Viewer(QOpenGLWidget):
             _gl_pixel_defaults()
             p = QtGui.QPainter(self)
             self.r3d.paint_overlay(p, self.width(), self.height(), dpr)
+            fr = getattr(self.r3d, "frozen_rect", None)
+            bt = getattr(self.window(), "btn_unfreeze", None)
+            if bt is not None and bt.isVisible() and fr is not None:
+                pos = QtCore.QPoint(int(fr[0]), int(fr[1] + (fr[2] - bt.sizeHint().height()) / 2))
+                if bt.pos() != pos:
+                    QtCore.QTimer.singleShot(0, lambda b=bt, q=pos: b.move(q))
             ab = getattr(self.window(), "anim_bar", None)
             if ab is not None and ab.sk is not None:
                 ab.paint_bones(p, self)
@@ -1941,6 +1971,12 @@ class Viewer(QOpenGLWidget):
         self.scrub_x0 = None
 
     def mouseDoubleClickEvent(self, e):
+        w = self.window()
+        if self.model is not None and e.button() == QtCore.Qt.LeftButton and \
+                any(getattr(self.model.meshes[i], "prim", None) for i in getattr(w, "sel_meshes", ()) if
+                    i < len(self.model.meshes)):
+            w.edit_simple_mesh()                      # double-click a simple mesh: its sizes
+            return
         ov = self.overlays
         if ov is not None and ov.s["rulers"] and self._guide_tools() and \
                 e.position().x() < overlays.RULER and e.position().y() < overlays.RULER:
@@ -2774,7 +2810,12 @@ class ExportModelDialog(QtWidgets.QDialog):
                 import anim3d
                 import contextlib
                 frame = self.cb_pose is not None and self.cb_pose.currentData() == "frame"
-                if self.cb_pose is not None and self.cb_pose.currentData() == "animated":
+                obs_ = [ob] if not isinstance(ob, list) else ob
+                sk_ = main.viewer.model.skeleton
+                ids_ = {id(me) for o_ in obs_ for me in getattr(o_, "meshes", [])}
+                any_anim = sk_ is not None and any(id(main.viewer.model.meshes[i]) in ids_ for i in sk_.skins
+                                                    if i < len(main.viewer.model.meshes))
+                if self.cb_pose is not None and self.cb_pose.currentData() == "animated" and any_anim:
                     import gltf_anim
                     takes = None
                     ab = main.anim_bar
@@ -2870,6 +2911,18 @@ class _ObjTree(QtWidgets.QTreeWidget):
         super().mouseDoubleClickEvent(e)
 
 
+def _short_n(n):
+    """1 234 -> 1.2k, 1 234 567 -> 1.23M (the Outliner's size column)."""
+    n = int(n)
+    if n >= 1_000_000:
+        return f"{n / 1e6:.2f}M"
+    if n >= 10_000:
+        return f"{n / 1e3:.0f}k"
+    if n >= 1_000:
+        return f"{n / 1e3:.1f}k"
+    return str(n)
+
+
 class ObjectsPanel(QtWidgets.QWidget):
     """The objects of a 3D model in a tree (the Outliner): a tick shows / hides an object, a click selects
     it; its LOD levels are shown under it as children – a click on one shows that level."""
@@ -2889,9 +2942,9 @@ class ObjectsPanel(QtWidgets.QWidget):
         self.ed.textChanged.connect(self._filter)
         lay.addWidget(self.ed)
         self.lst = _ObjTree()
-        self.lst.setColumnCount(3)
-        # the header row: one box for all ticks and one for each kind of lock
-        self.lst.setHeaderLabels(["All objects", "", ""])
+        self.lst.setColumnCount(4)
+        # the header row: one box for all ticks and one for each kind of lock; column 3 (shown second): sizes
+        self.lst.setHeaderLabels(["All objects", "", "", "Faces"])
         self.lst.setHeaderHidden(False)
         self.lst.setIconSize(QtCore.QSize(16, 16))
         hd = self.lst.header()
@@ -2900,6 +2953,8 @@ class ObjectsPanel(QtWidgets.QWidget):
         for c in (1, 2):
             hd.setSectionResizeMode(c, QtWidgets.QHeaderView.Fixed)
             hd.resizeSection(c, 24)
+        hd.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeToContents)
+        hd.moveSection(3, 1)                              # sizes right after the name, the locks at the end
         hd.setSectionsClickable(True)
         hd.setHighlightSections(False)
         hd.sectionClicked.connect(self._header_clicked)
@@ -2907,15 +2962,34 @@ class ObjectsPanel(QtWidgets.QWidget):
         hi.setToolTip(0, "Tick: show every object; untick: hide every object")
         hi.setToolTip(1, "Lock every object against selecting (orange) – or unlock them all")
         hi.setToolTip(2, "Lock every object against moving (red) – or unlock them all")
+        hi.setToolTip(3, "Faces of each object: quads (Retopo) or triangles – the tooltip has the vertices too")
         self.lst.lockClicked.connect(self._lock_clicked)
         self.lst.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.lst.setMinimumSize(200, 160)
         self.lst.setIndentation(16)
         self.lst.itemChanged.connect(self._changed)
         self.lst.itemDoubleClicked.connect(self._only)
+        self.lst.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.lst.customContextMenuRequested.connect(self._row_menu)
         self.lst.itemClicked.connect(self._clicked)
         self.lst.emptyClicked.connect(lambda: self.main.select_objects(set(), None))
         lay.addWidget(self.lst, 1)
+        # sizes of the selection (or of all shown objects), folded away with the arrow
+        self.bt_det = QtWidgets.QToolButton()
+        self.bt_det.setCheckable(True)
+        self.bt_det.setAutoRaise(True)
+        self.bt_det.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.bt_det.setChecked(main.settings.value("outl_details", "true") in (True, "true"))
+        self.lb_det = QtWidgets.QLabel()
+        self.lb_det.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.lb_det.setStyleSheet("color:#bbb; padding-left: 18px;")
+
+        def det_toggled(on):
+            main.settings.setValue("outl_details", bool(on))
+            self.update_details()
+        self.bt_det.toggled.connect(det_toggled)
+        lay.addWidget(self.bt_det)
+        lay.addWidget(self.lb_det)
         row = QtWidgets.QHBoxLayout()
         for txt, tip, fn in (("Show all", "Show every object (Alt+H)", lambda: self._set_all(True)),
                              ("Hide all", "Hide every object", lambda: self._set_all(False)),
@@ -2986,6 +3060,37 @@ class ObjectsPanel(QtWidgets.QWidget):
             out += self.groups[gi][1]
         return out
 
+    def update_details(self):
+        """The Details box: vertices, triangles and quads of the selected objects, else of all shown ones."""
+        on = self.bt_det.isChecked()
+        self.bt_det.setArrowType(QtCore.Qt.DownArrow if on else QtCore.Qt.RightArrow)
+        m = self.main.viewer.model
+        sel = set(getattr(self.main, "sel_meshes", set()) or set())
+        if m is None:
+            self.bt_det.setText("Details")
+            self.lb_det.setVisible(False)
+            return
+        hid = self.main.viewer.r3d.hidden
+        ix = sorted(sel) if sel else [i for i in range(len(m.meshes)) if i not in hid]
+        ms = [m.meshes[i] for i in ix if i < len(m.meshes)]
+        nv = sum(len(me.positions) for me in ms)
+        import retopo
+        cq = [retopo.counts(me) for me in ms]
+        nq, nt = sum(c[0] for c in cq), sum(c[1] for c in cq)
+        nmat = len({me.material for me in ms})
+        who = (self.main.sel_name or f"{len(ix)} selected") if sel else "Shown objects"
+        self.bt_det.setText(f"Details – {who}")
+        f = lambda n: f"{n:,}".replace(",", " ")
+        rows = [("Objects", f(len({me.name for me in ms}))), ("Vertices", f(nv))]
+        if nq:
+            rows.append(("Quads", f"{f(nq)}  ({f(2 * nq)} triangles)"))
+        if nt or not nq:
+            rows.append(("Triangles", f(nt)))
+        rows.append(("Materials", f(nmat)))
+        self.lb_det.setText("<table>" + "".join(f"<tr><td>{a}&nbsp;&nbsp;</td><td align='right'>{b}</td></tr>"
+                                                for a, b in rows) + "</table>")
+        self.lb_det.setVisible(on)
+
     def refresh(self):
         r3 = self.main.viewer.r3d
         hid = r3.hidden
@@ -3004,7 +3109,20 @@ class ObjectsPanel(QtWidgets.QWidget):
             else:
                 it.setCheckState(0, QtCore.Qt.Unchecked if all(i in hid for i in ix) else QtCore.Qt.Checked)
             tris = sum(self.groups[g][2] for g in gis)
-            it.setToolTip(0, f"{label}\n{tris:,} triangles".replace(",", " "))
+            mm = self.main.viewer.model
+            meshes_ = [mm.meshes[i] for i in ix if i < len(mm.meshes)] if mm is not None else []
+            nv = sum(len(me.positions) for me in meshes_)
+            import retopo
+            cq = [retopo.counts(me) for me in meshes_]
+            nq, nt = sum(c[0] for c in cq), sum(c[1] for c in cq)
+            parts_ = ([f"{_short_n(nq)} quads"] if nq else []) + ([f"{_short_n(nt)} tris"] if nt or not nq else [])
+            it.setText(3, " + ".join(parts_))
+            it.setForeground(3, QtGui.QColor(150, 152, 158))
+            it.setTextAlignment(3, QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            tip = (f"{label}\n{nv:,} vertices\n" + (f"{nq:,} quads ({2 * nq:,} triangles)\n" if nq else "")
+                   + (f"{nt:,} triangles" if nt or not nq else "")).replace(",", " ").rstrip()
+            it.setToolTip(0, tip)
+            it.setToolTip(3, tip)
             ls, lm = self._row_locked(pr, "sel"), self._row_locked(pr, "move")
             it.setIcon(1, lock_icon(LOCK_SEL_COLOUR, ls))
             it.setIcon(2, lock_icon(LOCK_MOVE_COLOUR, lm))
@@ -3056,6 +3174,7 @@ class ObjectsPanel(QtWidgets.QWidget):
         self._filter(self.ed.text())
         self._update_button()
         self.show_selection(getattr(self.main, "sel_meshes", set()))
+        self.update_details()
 
     # ---- locks (by object name; a file's LOD objects share the row's lock)
     def _row_names(self, prow):
@@ -3107,6 +3226,7 @@ class ObjectsPanel(QtWidgets.QWidget):
             elif st and st["mode"] == "file":                 # shown: only the level that is shown
                 hid.update(i for i in ix if i not in st["groups"][st["shown"]])
         self.main.viewer.r3d.hidden = hid
+        self.main.viewer.r3d._grid_dirty = True
         self.main.viewer.update()
         self._update_button()
 
@@ -3149,7 +3269,7 @@ class ObjectsPanel(QtWidgets.QWidget):
             hi.setIcon(col, lock_icon(colour, bool(names) and all(n in s for n in names)))
 
     def _header_clicked(self, col):
-        if not self.parents:
+        if not self.parents or col not in (0, 1, 2):
             return
         if col == 0:
             rows = self._visible_rows()
@@ -3199,6 +3319,32 @@ class ObjectsPanel(QtWidgets.QWidget):
             it.setCheckState(0, QtCore.Qt.Unchecked if it.checkState(0) == QtCore.Qt.Checked else QtCore.Qt.Checked)
         self.lst.blockSignals(False)
         self._apply()
+
+    def _row_menu(self, pos):
+        it = self.lst.itemAt(pos)
+        d = it.data(0, self.ROLE) if it is not None else None
+        if not d or d[0] != "obj":
+            return
+        mn = QtWidgets.QMenu(self)
+        mn.addAction("Rename…\tF2").triggered.connect(lambda: self.rename_row(it))
+        mn.addAction("Show only this one\tDouble-click").triggered.connect(lambda: self._only(it))
+        mn.exec(self.lst.viewport().mapToGlobal(pos))
+
+    def rename_row(self, item):
+        """F2 / right-click ▸ Rename…: a new name for an object (all its meshes) – one Undo step."""
+        d = item.data(0, self.ROLE) if item is not None else None
+        if not d or d[0] != "obj" or not (0 <= d[1] < len(self.parents)):
+            return
+        names = self._row_names(d[1])
+        if len(names) != 1:
+            self.main.statusBar().showMessage("Objects with LODs keep their names (…_LOD0, _LOD1 …)", 4000)
+            return
+        old = names[0]
+        new, ok = QtWidgets.QInputDialog.getText(self, "Rename", "New name:", text=old)
+        new = (new or "").strip()
+        if not ok or not new or new == old:
+            return
+        self.main.rename_object(old, new)
 
     def _only(self, item, _col=0):
         d = item.data(0, self.ROLE)
@@ -3268,6 +3414,7 @@ class ObjectsPanel(QtWidgets.QWidget):
             if n in names:
                 hid.update(ix)
         self.main.viewer.r3d.hidden = hid
+        self.main.viewer.r3d._grid_dirty = True
         self.refresh()
         self.main.viewer.update()
 
@@ -4105,7 +4252,8 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("F1", lambda: self._lit("about", self.show_about))
         sc("Ctrl+E", lambda: self._lit("export", self._do_export))
         sc("Ctrl+P", lambda: self._lit("print", lambda: exporter.print_view(self)))
-        sc("F2", lambda: self._lit("rename", lambda: rename.run_rename(self)))
+        sc("F2", lambda: self.rename_selected_object() if self.viewer.model is not None else
+           self._lit("rename", lambda: rename.run_rename(self)))
         sc("Ctrl+Alt+O", self.replace_a_dialog)
         sc("Shift+F", lambda: self.set_freeze("a", self.freeze_a is None))
         sc("Ctrl+'", lambda: self.act_overlays.toggle())
@@ -4137,12 +4285,24 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("Home", self.go_start)
         sc("End", self.go_end)
         sc("F", self.viewer.fit)
-        sc("1", lambda: self.viewer.set_zoom(1.0))
-        sc("2", lambda: self.viewer.set_zoom(2.0))
+        # 3D: Ctrl+0 … 9 keeps the camera view, 0 … 9 brings it back (as in Unreal); sequences: 1 / 2 zoom, 0 exposure
+        for k in range(10):
+            kp = QtGui.QShortcut(QtGui.QKeySequence(QtCore.QKeyCombination(QtCore.Qt.ControlModifier | QtCore.Qt.KeypadModifier, QtCore.Qt.Key(QtCore.Qt.Key_0.value + k))),
+                                 self)
+            kp.setContext(QtCore.Qt.ApplicationShortcut)
+            kp.activated.connect(lambda k=k: self.cam_bookmark(k, save=True))
+            sc(f"Ctrl+{k}", lambda k=k: self.cam_bookmark(k, save=True))
+            kp = QtGui.QShortcut(QtGui.QKeySequence(QtCore.QKeyCombination(QtCore.Qt.KeypadModifier, QtCore.Qt.Key(QtCore.Qt.Key_0.value + k))), self)
+            kp.setContext(QtCore.Qt.ApplicationShortcut)
+            kp.activated.connect(lambda k=k: self._digit_key(k))
+            if k > 2:
+                sc(str(k), lambda k=k: self._digit_key(k))
+        sc("1", lambda: self._digit_key(1))
+        sc("2", lambda: self._digit_key(2))
         sc("+", lambda: self.sl_exp.setValue(self.sl_exp.value() + 5))
         sc("=", lambda: self.sl_exp.setValue(self.sl_exp.value() + 5))
         sc("-", lambda: self.sl_exp.setValue(self.sl_exp.value() - 5))
-        sc("0", lambda: self.sl_exp.setValue(0))
+        sc("0", lambda: self._digit_key(0))
         sc("R", lambda: self.set_gizmo_mode("scale") if self.viewer.model is not None else self._chan_key(1))
         sc("E", lambda: self.set_gizmo_mode("rotate"))
         sc("G", lambda: self.act_grid3d.toggle() if self.viewer.model is not None else self._chan_key(2))
@@ -4178,9 +4338,15 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("N", lambda: self.show_notes(focus_text=True))
         sc("Alt+N", self.toggle_notes_shown)
         sc("Ctrl+Shift+M", lambda: self.show_metadata())
+        sc("Ctrl+Shift+I", lambda: self.merge_model() if self.viewer.model is not None else None)
+        sc("Shift+A", lambda: self.add_simple_mesh("box") if self.viewer.model is not None else None)
+        sc("Ctrl+Shift+Q", lambda: self.retopology() if self.viewer.model is not None else None)
+        sc("Delete", lambda: self.delete_simple_meshes() if self.viewer.model is not None else None)
         sc("Alt+M", self.toggle_meta_overlay)
         sc("Alt+D", self.draw_clicked)
-        sc("Shift+D", self.show_draw)
+        sc("Shift+D", lambda: self.cb_disp3d.setCurrentIndex(       # 3D: the display modes backwards
+            (self.cb_disp3d.currentIndex() - 1) % self.cb_disp3d.count()) if self.viewer.model is not None
+            else self.show_draw())
         sc("Alt+Shift+Left", lambda: self.jump_note(-1))
         sc("Alt+Shift+Right", lambda: self.jump_note(1))
         sc("H", lambda: self.hide_selected() if self.viewer.model is not None else None)
@@ -4363,7 +4529,8 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addWidget(QtWidgets.QLabel(" Display "))
         self.cb_disp3d = QtWidgets.QComboBox()
         self.cb_disp3d.addItems(view3d.DISPLAY_MODES)
-        self.cb_disp3d.setToolTip("Shaded / wireframe / normals / X-Ray / bounding box (D cycles)")
+        self.cb_disp3d.setToolTip("Shaded / wireframe / normals / X-Ray / bounding box\n"
+                                  "D: the next mode · Shift+D: back to the previous one")
         self.cb_disp3d.setCurrentIndex(int(self.settings.value("disp3d", 0)))
         self.cb_disp3d.currentIndexChanged.connect(self._apply_3d)
         tb.addWidget(self.cb_disp3d)
@@ -4396,6 +4563,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_pbr3d.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
         self.btn_pbr3d.setToolTip("PBR (L): all texture maps at once – base colour, normal, roughness, metallic,\n"
                                   "occlusion / ORM, emissive, opacity – lit by an HDRI (no ray tracing).\n"
+                                  "Textures switches the maps on / off (off: the material colours, lit by the HDRI).\n"
                                   "Shift + right-drag in the view turns the HDRI.\n"
                                   "The arrow: HDRI behind the model (Shift+L), ground, light, normal map GL / DX, settings")
         self.btn_pbr3d.clicked.connect(lambda on: self.toggle_pbr(on))
@@ -4409,7 +4577,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_tex3d.setToolTip("Show textures (T); the list next to it chooses which map –\n"
                                   "or a UV checker (large / medium / small) to see stretching and seams")
         self.act_tex3d.toggled.connect(self._apply_3d)
-        self.act_tex3d.toggled.connect(lambda _on: setattr(self, "_tex_on_by_pbr", False))   # your own choice stays
         self.cb_map3d = QtWidgets.QComboBox()
         self.cb_map3d.setToolTip("Which texture map of the model is shown: base colour, normal, roughness ...")
         self.cb_map3d.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -4565,6 +4732,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_bake.setToolTip("Bake the textures from one UV set to another (e.g. onto the UV 2 Auto UV made):\n"
                                  "every map, exact; normal maps turned into the new tangent frame (Ctrl+Shift+J)")
         self.act_bake.triggered.connect(self.bake_textures)
+        self.act_retopo = tb.addAction("Retopo")
+        self.act_retopo.setToolTip("Retopology: a new, light mesh over a heavy one (AI models, scans) – quads or\n"
+                                   "triangles – with new UVs and the original's look baked on (Ctrl+Shift+Q)")
+        self.act_retopo.triggered.connect(self.retopology)
         b = QtWidgets.QToolButton()
         b.setText("Save view")
         b.setToolTip("Save the 3D view as a PNG / JPEG image, up to 4× the window size, optionally with a\n"
@@ -5089,6 +5260,16 @@ class MainWindow(QtWidgets.QMainWindow):
         [] = nothing may move. Objects locked against moving are left out."""
         grp = self._edit_groups()
         locked = getattr(self, "lock_move", set())
+        m = self.viewer.model
+        sk = getattr(m, "skeleton", None) if m is not None else None
+        if sk is not None:                                # animated: the animation places its own parts
+            if grp is None:
+                return [], "Animated model: select a still object (e.g. a simple mesh) to move it"
+            still = [(n, ix) for n, ix in grp if not any(i in sk.skins for i in ix) and n not in locked]
+            if not still:
+                return [], "Animated parts can't be moved – the animation places them on every frame"
+            k = len(grp) - len(still)
+            return still, (f"{k} animated / locked object(s) left where they are" if k else "")
         if grp is None:
             if locked:
                 return [], "Some objects are locked against moving – select the objects to move"
@@ -5348,9 +5529,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.viewer.model is None:
             return
         if mode in ("move", "rotate", "scale") and getattr(self.viewer.model, "skeleton", None) is not None:
-            self.statusBar().showMessage("Animated model: Move / Rotate / Scale are off – the animation places the "
-                                         "parts again on every frame", 6000)
-            mode = "select"
+            self.statusBar().showMessage("Animated model: Move / Rotate / Scale work on still objects only (e.g. "
+                                         "simple meshes) – the animation places its own parts", 6000)
         r = self.viewer.r3d
         if mode not in ("move", "rotate") and getattr(self, "pivot_only", False):
             self.pivot_only = False
@@ -5387,7 +5567,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # the shortcut is only written in the menu (\t): a real one here would clash with the window's own
         hdr = menu.addAction(f"Pivot – {who}")
         hdr.setEnabled(False)
-        locked = getattr(m, "skeleton", None) is not None       # animated: the skeleton places the mesh
+        sk_ = getattr(m, "skeleton", None)                    # animated: the skeleton places its parts
+        locked = sk_ is not None and not (grp and not any(i in sk_.skins for _n, ix in grp for i in ix))
         first = len(menu.actions())
         for key, label in model_export.PIVOTS:
             a = menu.addAction("    " + label)
@@ -5406,7 +5587,7 @@ class MainWindow(QtWidgets.QMainWindow):
             for x in menu.actions()[first:]:
                 if not x.isSeparator():
                     x.setEnabled(False)
-            note = menu.addAction("    (off for animated models – the animation places the mesh)")
+            note = menu.addAction("    (animated parts: the animation places them – select a still object)")
             note.setEnabled(False)
         a = menu.addAction("Show pivots\tP")
         a.setCheckable(True)
@@ -5420,6 +5601,20 @@ class MainWindow(QtWidgets.QMainWindow):
         a.setEnabled(bool(getattr(m, "edited", False)))
         a.triggered.connect(lambda: self._reopen_model(m.path))
         menu.addSeparator()
+        import prims
+        sm = menu.addMenu("Simple meshes (box, sphere, cylinder …)")
+        for kk, lab in prims.KINDS:
+            sm.addAction(f"Add {lab.lower()}…" + ("\tShift+A" if kk == "box" else "")).triggered.connect(
+                lambda _=False, k=kk: self.add_simple_mesh(k))
+        sm.addSeparator()
+        has_sel_prim = any(getattr(m.meshes[i], "prim", None) for i in self.sel_meshes if i < len(m.meshes))
+        a = sm.addAction("Sizes of the selected simple mesh…\tDouble-click")
+        a.setEnabled(has_sel_prim)
+        a.triggered.connect(self.edit_simple_mesh)
+        a = sm.addAction("Delete the selected simple meshes\tDelete")
+        a.setEnabled(has_sel_prim)
+        a.triggered.connect(self.delete_simple_meshes)
+        menu.addAction("Merge another model…  (still or animated)\tCtrl+Shift+I").triggered.connect(self.merge_model)
         nmiss = sum(len(getattr(mt, "missing", {})) for mt in m.materials)
         menu.addAction("Textures…  (find missing, set maps)" + (f"  –  {nmiss} missing" if nmiss else "")
                        + "\tCtrl+Shift+X").triggered.connect(self.show_textures)
@@ -5483,22 +5678,12 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.pbr3d = (not self.pbr3d) if on is None else bool(on)
         self.settings.setValue("map3d_pbr", self.pbr3d)
-        if self.pbr3d and not self.act_tex3d.isChecked():
-            self._tex_on_by_pbr = True                  # PBR turned Textures on – PBR off turns them off again
-            self.act_tex3d.blockSignals(True)
-            self.act_tex3d.setChecked(True)
-            self.act_tex3d.blockSignals(False)
-        elif not self.pbr3d and getattr(self, "_tex_on_by_pbr", False):
-            self._tex_on_by_pbr = False
-            if self.act_tex3d.isChecked():
-                self.act_tex3d.blockSignals(True)
-                self.act_tex3d.setChecked(False)
-                self.act_tex3d.blockSignals(False)
-        elif self.pbr3d:
-            self._tex_on_by_pbr = False
+        # PBR is the lighting only: Textures stays as you set it (off: the material colours, lit by the HDRI)
         self._apply_3d()
-        self.statusBar().showMessage("PBR: all maps, lit by " + self.viewer.r3d.pbr.env_name
-                                     if self.pbr3d else "PBR off – the list shows one map", 2500)
+        self.statusBar().showMessage(("PBR: lit by " + self.viewer.r3d.pbr.env_name +
+                                      (" – with all maps" if self.act_tex3d.isChecked() else
+                                       " – material colours (Textures off)"))
+                                     if self.pbr3d else "PBR off – the list shows one map", 3000)
 
     def toggle_hdri_bg(self):
         """Shift+L: the HDRI behind the model (PBR)."""
@@ -5662,8 +5847,11 @@ class MainWindow(QtWidgets.QMainWindow):
         every frame, so such changes would not stay. True (with a note) when locked."""
         m = self.viewer.model
         if m is not None and getattr(m, "skeleton", None) is not None:
-            self.statusBar().showMessage("Animated model: pivot changes, Move to 0, 0, 0 and Drop to origin are off – "
-                                         "the animation places the mesh on every frame", 6000)
+            grp = self._edit_groups()
+            if grp and not any(i in m.skeleton.skins for _n, ix in grp for i in ix):
+                return False                              # only still objects selected (simple meshes, props)
+            self.statusBar().showMessage("Animated model: pivot changes, Move to 0, 0, 0 and Drop to origin work on "
+                                         "still objects only (e.g. simple meshes) – select one", 6000)
             return True
         return False
 
@@ -5903,6 +6091,7 @@ class MainWindow(QtWidgets.QMainWindow):
         r = self.viewer.r3d
         m.finish()
         m.edited = True
+        r.pbr.shadow_dirty = True                         # the ground shadow follows new sizes / parts
         r._release()
         r.pending_upload = True
         r._grid_dirty = True
@@ -6002,6 +6191,7 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             groups = [idx]
         snap, skins = uvunwrap.snapshot(m, idx)
+        t_uv = time.perf_counter()
         try:
             n_isl, added, changes = self._run_busy(
                 "Auto UV", "Unwrapping and packing the islands …",
@@ -6017,7 +6207,7 @@ class MainWindow(QtWidgets.QMainWindow):
         what = "new UV set" if o["target"] == "add" else "UV 1 replaced"
         who_ = "" if len(idx) == len(m.meshes) else f", {self.sel_name or f'{len(idx)} meshes'}"
         m.uv_changes = list(getattr(m, "uv_changes", []) or []) + [
-            f"Auto UV ({meth}, {what}{who_}): {n_isl} islands"]
+            f"Auto UV ({meth}, {what}{who_}): {n_isl} islands in {time.perf_counter() - t_uv:.1f} s"]
         self._after_geom_change()
         new_set = 0
         if o["target"] == "add":
@@ -6048,7 +6238,7 @@ class MainWindow(QtWidgets.QMainWindow):
         who = "" if len(idx) == len(m.meshes) else f" ({self.sel_name or f'{len(idx)} meshes'})"
         tip = (f" – shown: UV {self.viewer.r3d.uv_set + 1}; pick UV {new_set + 1} in the UV list (or UV checker) to "
                "see the new ones" if o["target"] == "add" and self.viewer.r3d.uv_set != new_set else "")
-        self.statusBar().showMessage(f"Auto UV{who}: {n_isl} islands, {added} vertices split on seams – UV "
+        self.statusBar().showMessage(f"Auto UV{who}: {n_isl} islands in {time.perf_counter() - t_uv:.1f} s, {added} vertices split on seams – UV "
                                      f"{new_set + 1}{tip}; Ctrl+Z undoes, Export saves", 12000)
 
     def _run_busy(self, title, text, func):
@@ -6077,6 +6267,234 @@ class MainWindow(QtWidgets.QMainWindow):
         if "err" in box:
             raise box["err"]
         return box["res"]
+
+    def retopology(self):
+        """Retopo: a new, light mesh over each chosen object (quads or triangles), new UVs, and the original's
+        textures and surface detail baked onto it; the original stays, hidden. One Undo step."""
+        import retopo
+        import uvunwrap
+        import bake
+        m = self.viewer.model
+        if m is None:
+            return
+        sk = getattr(m, "skeleton", None)
+        grp = self._edit_groups()
+        groups = grp if grp is not None else [(n, ix) for n, ix, _t in self.objects_panel.groups]
+        groups = [(n, [i for i in ix if i not in self.viewer.r3d.hidden]) for n, ix in groups]
+        skinned = [n for n, ix in groups if sk is not None and any(i in sk.skins for i in ix)]
+        groups = [(n, ix) for n, ix in groups if ix and n not in skinned and
+                  not getattr(m.meshes[ix[0]], "prim", None)]
+        if not groups:
+            QtWidgets.QMessageBox.information(
+                self, "Retopo", "Nothing to do here: " + ("animated parts keep their mesh (their bones and weights "
+                "would not fit a new one)." if skinned else "no shown objects."))
+            return
+        faces = sum(len(m.meshes[i].indices) // 3 for _n, ix in groups for i in ix)
+        s = self.settings
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Retopology")
+        form = QtWidgets.QFormLayout(dlg)
+        who = groups[0][0] if len(groups) == 1 else f"{len(groups)} objects"
+        form.addRow("Objects", QtWidgets.QLabel(f"{who} – {faces:,} triangles now".replace(",", " ")
+                                                + (f"  (animated, left as they are: {', '.join(skinned)})"
+                                                   if skinned else "")))
+        cb_m = QtWidgets.QComboBox()
+        cb_m.addItem("Quads – even, flowing (Instant Meshes)", "quads")
+        cb_m.addItem("Triangles – keeps the shape closest (simplify)", "tris")
+        for k, ok in ((0, retopo.HAVE_QUADS), (1, retopo.HAVE_TRIS)):
+            if not ok:
+                cb_m.model().item(k).setEnabled(False)
+                cb_m.setItemText(k, cb_m.itemText(k) + " – not installed (install.bat)")
+        cb_m.setCurrentIndex(max(0, cb_m.findData(s.value("retopo_method", "quads"))))
+        if not cb_m.model().item(cb_m.currentIndex()).isEnabled():
+            cb_m.setCurrentIndex(1 if retopo.HAVE_TRIS else 0)
+        form.addRow("Method", cb_m)
+        sp_f = QtWidgets.QSpinBox()
+        sp_f.setRange(50, 2000000)
+        sp_f.setSingleStep(500)
+        sp_f.setValue(int(s.value("retopo_faces", 5000) or 5000))
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(sp_f)
+        for lab, v in (("2k", 2000), ("5k", 5000), ("10k", 10000), ("20k", 20000), ("50k", 50000)):
+            bt = QtWidgets.QPushButton(lab)
+            bt.setFixedWidth(42)
+            bt.clicked.connect(lambda _=False, v=v: sp_f.setValue(v))
+            row.addWidget(bt)
+        form.addRow("Faces (about, for all)", row)
+        sp_c = QtWidgets.QDoubleSpinBox()
+        sp_c.setRange(0, 180)
+        sp_c.setSuffix(" °")
+        sp_c.setValue(float(s.value("retopo_crease", 0.0) or 0.0))
+        sp_c.setToolTip("Quads: edges sharper than this stay sharp (hard-surface models); 0 = off")
+        form.addRow("Keep sharp edges over", sp_c)
+        cb_out = QtWidgets.QComboBox()
+        cb_out.addItem("Auto – for messy (AI / scan) meshes only", "auto")
+        cb_out.addItem("Yes – leave out inner layers and hidden bits", "on")
+        cb_out.addItem("No – everything (clean models, a coat with its lining)", "off")
+        cb_out.setToolTip("AI models (Trellis, Hunyuan3D …) often have a second layer under the skin; two layers so\n"
+                          "close make holes in the new mesh, so only what can be seen from outside is used.\n"
+                          "Auto: only for meshes with tangled edges (edges shared by more than two triangles) – a\n"
+                          "clean model keeps its inner surfaces (a coat's lining).")
+        cb_out.setCurrentIndex(max(0, cb_out.findData(s.value("retopo_outer_mode", "auto"))))
+        if not retopo.HAVE_RAYS:
+            cb_out.setCurrentIndex(2)
+            cb_out.setEnabled(False)
+        form.addRow("Only the outside", cb_out)
+        ck_bake = QtWidgets.QCheckBox("New UVs, and bake the original's textures and detail (normal map) onto it")
+        ck_bake.setChecked(s.value("retopo_bake", "true") in (True, "true"))
+        form.addRow("", ck_bake)
+        cb_size = QtWidgets.QComboBox()
+        for v in (512, 1024, 2048, 4096):
+            cb_size.addItem(f"{v} px", v)
+        cb_size.setCurrentIndex(max(0, cb_size.findData(int(s.value("retopo_size", 2048) or 2048))))
+        form.addRow("Baked texture size", cb_size)
+        ck_bake.toggled.connect(cb_size.setEnabled)
+        cb_size.setEnabled(ck_bake.isChecked())
+        if ck_bake.isChecked() and not retopo.HAVE_RAYS:
+            ck_bake.setChecked(False)
+            ck_bake.setEnabled(False)
+            ck_bake.setText(ck_bake.text() + " – Embree not installed (install.bat)")
+        note = QtWidgets.QLabel("<span style='color:#999'>The original stays in the model, hidden (Outliner: "
+                                "“… (original)”) – Ctrl+Z puts everything back. Export: hide or untick the "
+                                "original to leave it out.</span>")
+        note.setWordWrap(True)
+        form.addRow(note)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.button(QtWidgets.QDialogButtonBox.Ok).setText("Retopo")
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        method, target, crease = cb_m.currentData(), sp_f.value(), sp_c.value()
+        do_bake, size = ck_bake.isChecked(), cb_size.currentData()
+        outer_mode = cb_out.currentData()
+        s.setValue("retopo_outer_mode", outer_mode)
+        s.setValue("retopo_method", method)
+        s.setValue("retopo_faces", target)
+        s.setValue("retopo_crease", crease)
+        s.setValue("retopo_bake", do_bake)
+        s.setValue("retopo_size", size)
+        import pbr as pbr_
+        del pbr_
+        dx_of = {}
+        for _n, ix in groups:
+            for mi in {m.meshes[i].material for i in ix}:
+                try:
+                    dx_of[mi] = bool(self.viewer.r3d.pbr.normal_is_dx(m, mi))
+                except Exception:                          # noqa: BLE001
+                    dx_of[mi] = False
+
+        def work():
+            res = []
+            for gi, (name, ix) in enumerate(groups):
+                share = sum(len(m.meshes[i].indices) // 3 for i in ix) / max(1, faces)
+                tgt = max(50, int(round(target * share)))
+                Ps, Ts, base = [], [], 0
+                for i in ix:
+                    Ps.append(m.meshes[i].positions.astype(np.float64))
+                    Ts.append(m.meshes[i].indices.reshape(-1, 3).astype(np.int64) + base)
+                    base += len(m.meshes[i].positions)
+                Pc, Tc = np.concatenate(Ps), np.concatenate(Ts)
+                t_r = time.perf_counter()
+                inner = 0
+                src_meshes = [m.meshes[i] for i in ix]
+                outer = outer_mode == "on" or (outer_mode == "auto" and retopo.messy(Pc, Tc))
+                if outer and retopo.HAVE_RAYS and len(Tc) > 200:
+                    seen = retopo.outer_faces(Pc, Tc)    # inner layers (AI models) would tear holes
+                    if seen.sum() > 0.05 * len(Tc):
+                        inner = int(len(Tc) - seen.sum())
+                        Tc = Tc[seen]
+                        # the originals as seen from outside, for baking too (rays would hit the inner layer)
+                        src_meshes, k0 = [], 0
+                        for i in ix:
+                            n_ = len(m.meshes[i].indices) // 3
+                            keep_ = seen[k0:k0 + n_]
+                            c_ = copy.copy(m.meshes[i])
+                            c_.indices = np.ascontiguousarray(m.meshes[i].indices.reshape(-1, 3)[keep_].reshape(-1),
+                                                              np.uint32)
+                            src_meshes.append(c_)
+                            k0 += n_
+                P, T, quad = retopo.remesh(Pc, Tc, method, tgt, crease, outer_only=False)
+                nq_, nt_ = (int((quad == 4).sum()), int((quad == 3).sum())) if quad is not None else (0, len(T))
+                vmap, nrm, ind = model3d.auto_smooth(P, T.reshape(-1), 30.0)
+                P2, T2 = P[vmap], ind.reshape(-1, 3)
+                uvs = None
+                baked = None
+                if do_bake:
+                    vm, newT, uv, _nc = uvunwrap.smart_project(P2, T2)
+                    uvs = uv.copy()
+                    uvs[:, 1] = 1.0 - uvs[:, 1]
+                    P2, nrm2, T2 = P2[vm], nrm[vm], newT
+                else:
+                    nrm2 = nrm
+                low = model3d.Mesh(name, P2.astype(np.float32), nrm2.astype(np.float32),
+                                   None if uvs is None else uvs.astype(np.float32),
+                                   np.ascontiguousarray(T2.reshape(-1), np.uint32), m.meshes[ix[0]].material)
+                low.poly_sizes = quad                      # 4 / 3 per polygon (quads), or None
+                if do_bake:
+                    dx = any(dx_of.get(m.meshes[i].material, False) for i in ix)
+                t_u = time.perf_counter()
+                if do_bake:
+                    baked, cover = retopo.bake_from(src_meshes, m, low, size, dx=dx)
+                else:
+                    cover = None
+                times = (t_u - t_r, time.perf_counter() - t_u)
+                try:
+                    low.edges = model3d.feature_edges(low.positions, low.indices)
+                except Exception:                          # noqa: BLE001
+                    low.edges = None
+                res.append((name, ix, low, baked, cover, (nq_, nt_), times, inner))
+            return res
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+        try:
+            results = self._run_busy("Retopology", f"New mesh for {who} …" + (" and baking" if do_bake else ""), work)
+        except Exception as ex:                          # noqa: BLE001
+            QtWidgets.QApplication.restoreOverrideCursor()
+            QtWidgets.QMessageBox.warning(self, "Retopo", f"Retopology did not work (nothing was changed):\n{ex}")
+            return
+        QtWidgets.QApplication.restoreOverrideCursor()
+        state = (list(m.meshes), list(m.materials), set(self.viewer.r3d.hidden),
+                 dict(sk.skins) if sk is not None else None)
+        hidden = set(self.viewer.r3d.hidden)
+        lines = []
+        for name, ix, low, baked, cover, nf, times, inner in results:
+            if baked:
+                src_mat = m.materials[low.material] if low.material is not None else model3d.Material(name)
+                mat = model3d.Material(f"{src_mat.name or name} (retopo)", (1.0, 1.0, 1.0))
+                mat.maps = dict(baked)
+                mat.texture = baked.get("Base colour")
+                if mat.texture is None:
+                    mat.color = src_mat.color
+                m.materials.append(mat)
+                low.material = len(m.materials) - 1
+            low.name = lp_name(name, {me_.name for me_ in m.meshes})
+            orig_name = f"{name} (original)"
+            old = [m.meshes[i] for i in ix]
+            for me_ in old:                                # the originals stay where they are, renamed and hidden
+                me_.name = orig_name
+            hidden |= set(ix)
+            m.meshes.append(low)                           # the new mesh after them (skins keep their indices)
+            kind = (f"{nf[0]:,} quads" + (f" + {nf[1]:,} triangles (holes closed)" if nf[1] else "")
+                    if nf[0] else f"{nf[1]:,} triangles")
+            lines.append(f"Retopology: {name} {sum(len(o.indices) // 3 for o in old):,} triangles → {kind}"
+                         .replace(",", " ") + f" in {times[0]:.1f} s" + (f", UVs + baked {size} px in {times[1]:.1f} s"
+                                                                       if baked else "")
+                         + (f" ({inner:,} inner triangles left out)".replace(",", " ") if inner else ""))
+        self.viewer.r3d.hidden = hidden
+        self.edit_undo.append(("retopo", state))
+        m.uv_changes = list(getattr(m, "uv_changes", []) or []) + lines
+        self.select_objects(set(), "")
+        self._objects_changed()
+        self._refresh_uv_sets(0)
+        if any(r[3] for r in results) and not self.act_tex3d.isChecked():
+            self.act_tex3d.setChecked(True)
+        self._apply_3d()
+        cov = [r[4] for r in results if r[4] is not None]
+        msg = "; ".join(lines)
+        if cov and min(cov) < 0.97:
+            msg += f" – {100 * (1 - min(cov)):.0f} % of texels found no original surface nearby"
+        self.statusBar().showMessage(msg + " – Ctrl+Z undoes", 12000)
 
     def bake_textures(self):
         """Bake: the model's textures moved from one UV set to another – one Undo step."""
@@ -6129,6 +6547,7 @@ class MainWindow(QtWidgets.QMainWindow):
             finally:
                 state["done"] = True
         th = threading.Thread(target=work, daemon=True)
+        t_bk = time.perf_counter()
         th.start()
         while not state["done"]:                         # the window keeps drawing and answering
             QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 30)
@@ -6166,7 +6585,7 @@ class MainWindow(QtWidgets.QMainWindow):
         m.uv_labels = labels
         n_maps = sum(len(v) for v in baked.values())
         m.uv_changes = list(getattr(m, "uv_changes", []) or []) + [
-            f"Baked {n_maps} map(s) from UV {o['src'] + 1} to UV {o['dst'] + 1}"
+            f"Baked {n_maps} map(s) from UV {o['src'] + 1} to UV {o['dst'] + 1} in {time.perf_counter() - t_bk:.1f} s"
             + (" – now UV 1" if o["first"] and o["dst"] > 0 else "")]
         self._after_geom_change()
         self._refresh_uv_sets(0 if o["first"] else o["dst"])
@@ -6174,7 +6593,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._apply_3d()
         where = (f"the new UVs are now UV 1 (the old ones moved to UV {o['dst'] + 1})" if o["first"] and o["dst"] > 0
                  else f"the textures now use UV {o['dst'] + 1}")
-        self.statusBar().showMessage(f"Baked {n_maps} map(s) – {where}; PNG in {o['folder']} – Ctrl+Z undoes, "
+        self.statusBar().showMessage(f"Baked {n_maps} map(s) in {time.perf_counter() - t_bk:.1f} s – {where}; PNG in {o['folder']} – Ctrl+Z undoes, "
                                      "Export takes them along", 15000)
 
     def renormal_model(self, angle):
@@ -6211,6 +6630,465 @@ class MainWindow(QtWidgets.QMainWindow):
         self._after_geom_change()
         who = "" if not self.sel_meshes else f" ({self.sel_name})"
         self.statusBar().showMessage(f"Normals{who}: {what} – Ctrl+Z undoes, Export saves", 8000)
+
+    # ---- simple meshes (box, sphere, cylinder …) for checks: a table to sit at, a wall, a step
+    def _model_unit(self):
+        """Model units per metre (1 when the file does not say)."""
+        m = self.viewer.model
+        mpu = self._effective_units()[0] or (m.mpu if m is not None else None)
+        return 1.0 / float(mpu) if mpu else 1.0
+
+    def _prim_dialog(self, kind, params, name, title, edit=False):
+        """The size fields of a simple mesh (in the units shown) – (kind, params, name) or None."""
+        import prims
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle(title)
+        form = QtWidgets.QFormLayout(dlg)
+        unit = self._model_unit()
+        mpu = self._effective_units()[0]
+        ulab = model3d.unit_label(mpu) if mpu else "units"
+        k_ = 1.0 / unit if mpu else 1.0                  # model units -> metres
+        shown = {"m": 1.0, "cm": 100.0, "mm": 1000.0}.get(ulab, None)
+        if shown is None:                               # inches, feet …: show the model's own units
+            shown, k_ = 1.0, 1.0
+        cb = QtWidgets.QComboBox()
+        for kk, lab in prims.KINDS:
+            cb.addItem(lab, kk)
+        cb.setCurrentIndex(max(0, cb.findData(kind)))
+        cb.setEnabled(not edit)
+        form.addRow("Shape", cb)
+        ed_name = QtWidgets.QLineEdit(name)
+        form.addRow("Name", ed_name)
+        box = QtWidgets.QWidget()
+        bl = QtWidgets.QFormLayout(box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        form.addRow(box)
+        spins = {}
+
+        def fill():
+            while bl.rowCount():
+                bl.removeRow(0)
+            spins.clear()
+            kd = cb.currentData()
+            vals = params if (edit or kd == kind) and params else prims.defaults(kd, unit)
+            for key, lab in prims.FIELDS[kd]:
+                sp = QtWidgets.QDoubleSpinBox()
+                sp.setDecimals(2 if shown >= 100 else 3)
+                sp.setRange(0.001, 1e7)
+                sp.setSuffix(f" {ulab}")
+                sp.setValue(float(vals.get(key, prims.defaults(kd, unit)[key])) * k_ * shown)
+                bl.addRow(lab, sp)
+                spins[key] = sp
+        cb.currentIndexChanged.connect(lambda _i: (fill(), ed_name.setText(cb.currentText()) if not edit else None))
+        fill()
+        note = QtWidgets.QLabel("<span style='color:#999'>" + (
+            "New sizes keep where it stands and how it is turned (a gizmo scale is replaced by these sizes)."
+            if edit else "It stands on the floor where the view looks; move it with the gizmo (W / E / R). "
+            "Model ▸ Simple meshes ▸ Sizes… changes it later, Delete removes it.") + "</span>")
+        note.setWordWrap(True)
+        form.addRow(note)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.button(QtWidgets.QDialogButtonBox.Ok).setText("Apply" if edit else "Add")
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        out = {key: sp.value() / shown / k_ for key, sp in spins.items()}
+        return cb.currentData(), out, ed_name.text().strip() or cb.currentText()
+
+    def _prim_meshes(self):
+        m = self.viewer.model
+        return [i for i, me in enumerate(m.meshes) if getattr(me, "prim", None)] if m is not None else []
+
+    def add_simple_mesh(self, kind="box"):
+        """Model ▸ Simple meshes ▸ Add …: a box, plane, sphere, cylinder, cone or capsule – one Undo step."""
+        import prims
+        m = self.viewer.model
+        if m is None:
+            return
+        n_same = sum(1 for i in self._prim_meshes() if m.meshes[i].prim["kind"] == kind)
+        lab = dict(prims.KINDS)[kind]
+        res = self._prim_dialog(kind, None, f"{lab} {n_same + 1}" if n_same else lab, f"Add a simple mesh")
+        if res is None:
+            return
+        kind, params, name = res
+        names = {me.name for me in m.meshes}
+        base, k = name, 2
+        while name in names:
+            name = f"{base} {k}"
+            k += 1
+        r = self.viewer.r3d
+        P, N, U, I = prims.build(kind, params)
+        P, N = prims.to_up(P, N, r.z_up)
+        up = 2 if r.z_up else 1
+        spot = np.asarray(r.target, np.float64).copy()   # where the view looks, on the floor
+        spot[up] = 0.0
+        P = P + spot
+        mat = model3d.Material(f"{name} (simple mesh)", (0.72, 0.72, 0.74))
+        m.materials.append(mat)
+        me = model3d.Mesh(name, P.astype(np.float32), N.astype(np.float32), U, I, len(m.materials) - 1)
+        try:
+            me.edges = model3d.feature_edges(me.positions, me.indices)
+        except Exception:                                # noqa: BLE001
+            me.edges = None
+        me.prim = {"kind": kind, "p": dict(params), "local": prims.to_up(*prims.build(kind, params)[:2],
+                                                                       r.z_up)[0]}
+        m.meshes.append(me)
+        idx = len(m.meshes) - 1
+        self.edit_undo.append(("prim_add", idx))
+        m.uv_changes = list(getattr(m, "uv_changes", []) or []) + [f"Simple mesh added: {name}"]
+        self._objects_changed()
+        self.obj_pivots[name] = spot.copy()              # its pivot: the centre of its base
+        self.select_objects({idx}, name)
+        self._update_pivot_marks()
+        self.statusBar().showMessage(f"{name} added – move it with the gizmo (W / E / R), Delete removes it, "
+                                     "Ctrl+Z undoes", 8000)
+
+    def _objects_changed(self):
+        """Meshes were added or removed: the object list, buffers and checks follow."""
+        m = self.viewer.model
+        hid = set(self.viewer.r3d.hidden)
+        self.objects_panel.load(m)
+        self.viewer.r3d.hidden = {i for i in hid if i < len(m.meshes)}
+        self.viewer.r3d.pick_skip = self._locked_meshes(self.lock_sel)
+        self._model_geometry_changed()
+        self._fill_map_combo(m)
+
+    def edit_simple_mesh(self):
+        """Model ▸ Simple meshes ▸ Sizes…: new sizes for the selected simple mesh, where it stands now."""
+        import prims
+        m = self.viewer.model
+        sel = [i for i in sorted(self.sel_meshes) if getattr(m.meshes[i], "prim", None)] if m is not None else []
+        if not sel:
+            self.statusBar().showMessage("Select a simple mesh first (click it, or in the Outliner)", 5000)
+            return
+        i = sel[0]
+        me = m.meshes[i]
+        pr = me.prim
+        M = prims.fit_transform(pr["local"], me.positions.astype(np.float64))
+        R, s = prims.split_scale(M)
+        # the sizes as they are now (a gizmo scale included), along the shape's own axes
+        loc = pr["local"]
+        ext = loc.max(0) - loc.min(0)
+        r3 = self.viewer.r3d
+        up = 2 if r3.z_up else 1
+        horiz = [a for a in range(3) if a != up]
+        p_now = dict(pr["p"])
+        for key in p_now:
+            if key == "h":
+                p_now[key] *= s[up]
+            elif key == "w":
+                p_now[key] *= s[0]
+            elif key == "d":
+                p_now[key] *= s[horiz[1]]
+            elif key == "r":
+                p_now[key] *= float(np.mean([s[a] for a in horiz]))
+        del ext
+        res = self._prim_dialog(pr["kind"], p_now, me.name, f"Sizes – {me.name}", edit=True)
+        if res is None:
+            return
+        kind, params, name = res
+        import meshfix
+        snap = {i: meshfix.snapshot(me)}
+        P, N, U, I = prims.build(kind, params)
+        P, N = prims.to_up(P, N, r3.z_up)
+        o = M[:3, 3]
+        me.positions = np.ascontiguousarray(P @ R.T + o, np.float32)
+        Nn = N @ R.T
+        me.normals = np.ascontiguousarray(Nn / np.maximum(np.linalg.norm(Nn, axis=1, keepdims=True), 1e-12), np.float32)
+        me.uvs = U
+        me.uv_list = [U]
+        me.indices = np.ascontiguousarray(I, np.uint32)
+        try:
+            me.edges = model3d.feature_edges(me.positions, me.indices)
+        except Exception:                                # noqa: BLE001
+            me.edges = None
+        old = dict(pr)
+        me.prim = {"kind": kind, "p": dict(params), "local": P}
+        renamed = name != me.name
+        old_name = me.name
+        if renamed:
+            me.name = name
+        self.edit_undo.append(("prim_edit", i, snap, old, old_name))
+        self._objects_changed()
+        if renamed and old_name in self.obj_pivots:
+            self.obj_pivots[name] = self.obj_pivots.pop(old_name)
+        self.select_objects({i}, me.name)
+        self.statusBar().showMessage(f"{me.name}: new sizes – Ctrl+Z undoes", 5000)
+
+    def delete_simple_meshes(self):
+        """Delete: the selected simple meshes go (other objects of the file stay) – one Undo step."""
+        m = self.viewer.model
+        if m is None:
+            return
+        sel = [i for i in sorted(self.sel_meshes) if getattr(m.meshes[i], "prim", None)]
+        if not sel:
+            if self.sel_meshes:
+                self.statusBar().showMessage("Only simple meshes can be deleted here – the file's own objects stay "
+                                             "(H hides them)", 5000)
+            return
+        gone = [(i, m.meshes[i]) for i in sel]
+        self._remove_meshes(sel)
+        self.edit_undo.append(("prim_del", gone))
+        self.select_objects(set(), "")
+        names = ", ".join(me.name for _i, me in gone)
+        m.uv_changes = list(getattr(m, "uv_changes", []) or []) + [f"Simple mesh deleted: {names}"]
+        self._objects_changed()
+        self.statusBar().showMessage(f"Deleted: {names} – Ctrl+Z brings it back", 5000)
+
+    def _remove_meshes(self, idx):
+        """Take meshes out of the model; the skeleton's skins keep pointing at the right meshes."""
+        m = self.viewer.model
+        drop = set(idx)
+        keep = [k for k in range(len(m.meshes)) if k not in drop]
+        new_of = {old: new for new, old in enumerate(keep)}
+        m.meshes = [m.meshes[k] for k in keep]
+        sk = getattr(m, "skeleton", None)
+        if sk is not None:
+            sk.skins = {new_of[k]: s for k, s in sk.skins.items() if k in new_of}
+
+    def _insert_meshes(self, items):
+        """Put meshes back at their old places (undo of Delete)."""
+        m = self.viewer.model
+        sk = getattr(m, "skeleton", None)
+        for i, me in sorted(items, key=lambda x: x[0]):
+            if sk is not None:
+                sk.skins = {(k + 1 if k >= i else k): s for k, s in sk.skins.items()}
+            m.meshes.insert(i, me)
+
+    def rename_selected_object(self):
+        """F2 with a 3D model: rename the selected object (sequences: F2 renames the files)."""
+        m = self.viewer.model
+        names = sorted({m.meshes[i].name for i in self.sel_meshes if i < len(m.meshes)})
+        if len(names) != 1:
+            self.statusBar().showMessage("Select one object to rename it (click it, or in the Outliner)", 4000)
+            return
+        new, ok = QtWidgets.QInputDialog.getText(self, "Rename", "New name:", text=names[0])
+        new = (new or "").strip()
+        if ok and new and new != names[0]:
+            self.rename_object(names[0], new)
+
+    def rename_object(self, old, new, undo=True):
+        """An object's new name: its meshes, pivots, axes and locks follow."""
+        m = self.viewer.model
+        if m is None:
+            return
+        taken = {me.name for me in m.meshes}
+        if new in taken:
+            base, k = new, 2
+            while f"{base} {k}" in taken:
+                k += 1
+            new = f"{base} {k}"
+        ix = [i for i, me in enumerate(m.meshes) if me.name == old]
+        if not ix:
+            return
+        for i in ix:
+            m.meshes[i].name = new
+        for dct in (self.obj_pivots, self.obj_frames):
+            if old in dct:
+                dct[new] = dct.pop(old)
+        for st in (self.lock_sel, self.lock_move):
+            if old in st:
+                st.discard(old)
+                st.add(new)
+        if self.sel_name == old:
+            self.sel_name = new
+            self.viewer.r3d.selected_label = new
+        m.edited = True
+        if undo:
+            self.edit_undo.append(("rename", new, old))
+            m.uv_changes = list(getattr(m, "uv_changes", []) or []) + [f"Renamed: {old} → {new}"]
+        sel = set(self.sel_meshes)
+        self.objects_panel.load(m)
+        self.objects_panel.show_selection(sel)
+        self.viewer.update()
+        self.statusBar().showMessage(f"Renamed: {old} → {new}" + (" – Ctrl+Z undoes" if undo else ""), 4000)
+
+    def merge_model(self):
+        """Model ▸ Merge another model…: a second file (still or animated) put into the open model – e.g. two
+        characters talking. One Undo step takes it out again."""
+        import merge3d
+        a = self.viewer.model
+        if a is None:
+            return
+        s = self.settings
+        exts = " ".join("*" + e for e in sorted(model3d.MODEL_EXTS))
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Merge another model", s.value("merge_dir", "")
+                                                     or os.path.dirname(a.path), f"3D models ({exts});;All (*)")
+        if not p:
+            return
+        s.setValue("merge_dir", os.path.dirname(p))
+        try:
+            b = self._run_busy("Merge", f"Reading {os.path.basename(p)} …", lambda: model3d.load_model(p))
+        except Exception as ex:                          # noqa: BLE001
+            QtWidgets.QMessageBox.warning(self, "Merge", f"Could not read the model:\n{ex}")
+            return
+        ska, skb = getattr(a, "skeleton", None), getattr(b, "skeleton", None)
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle(f"Merge {os.path.basename(p)}")
+        form = QtWidgets.QFormLayout(dlg)
+        cb_where = QtWidgets.QComboBox()
+        for k, lab in (("front", "In front of it (where it looks)"), ("behind", "Behind it"),
+                       ("right", "On its right"), ("left", "On its left"), ("same", "At the same place (as in its file)")):
+            cb_where.addItem(lab, k)
+        cb_where.setCurrentIndex(max(0, cb_where.findData(s.value("merge_where", "front"))))
+        form.addRow("Place", cb_where)
+        sp_turn = QtWidgets.QDoubleSpinBox()
+        sp_turn.setRange(-360, 360)
+        sp_turn.setDecimals(1)
+        sp_turn.setSuffix(" °")
+        sp_turn.setValue(0.0)
+        turn_row = QtWidgets.QHBoxLayout()
+        turn_row.addWidget(sp_turn)
+        for deg in (0, 90, 180, -90):
+            bt = QtWidgets.QPushButton(f"{deg}°")
+            bt.clicked.connect(lambda _=False, d=deg: sp_turn.setValue(d))
+            turn_row.addWidget(bt)
+        form.addRow("Turn it further (about the up axis)", turn_row)
+        cb_face = QtWidgets.QComboBox()
+        cb_face.addItem("Towards it (face to face)", "towards")
+        cb_face.addItem("The way it looks", "same")
+        cb_face.addItem("As in its file", "")
+        cb_face.setToolTip("Which way the merged character looks (found from its left / right joints); Turn adds to it")
+        cb_face.setCurrentIndex(max(0, cb_face.findData(s.value("merge_face", "towards"))))
+        form.addRow("Looking", cb_face)
+        unit_m = (1.0 / float(a.mpu)) if a.mpu else 1.0
+        mpu_e = self._effective_units()[0]
+        ulab = model3d.unit_label(mpu_e) if mpu_e else "units"
+        shown = {"m": 1.0, "cm": 100.0, "mm": 1000.0}.get(ulab, 1.0) if a.mpu else 1.0
+        sp_gap = QtWidgets.QDoubleSpinBox()
+        sp_gap.setRange(-1e6, 1e6)
+        sp_gap.setDecimals(1 if shown >= 100 else 3)
+        sp_gap.setSuffix(f" {ulab}")
+        gap_m = {"front": 0.8, "behind": 0.8}.get(s.value("merge_where", "front"), 0.3)
+        sp_gap.setValue(float(s.value("merge_gap_m", gap_m) or gap_m) * shown)
+        sp_gap.setToolTip("How far apart they stand (between the nearest sides)")
+        form.addRow("Distance between them", sp_gap)
+        cb_where.currentIndexChanged.connect(lambda _i: sp_gap.setValue(
+            (0.8 if cb_where.currentData() in ("front", "behind") else 0.3) * shown))
+        cb_take = sp_t0 = None
+        if skb is not None and skb.anims:
+            cb_take = QtWidgets.QComboBox()
+            for an in skb.anims:
+                cb_take.addItem(f"{an.name}  ({an.duration:.2f} s)")
+            if ska is not None and ska.anims:
+                form.addRow("Its take (plays with every take of the open model)", cb_take)
+            else:
+                cb_take.setEnabled(False)
+                form.addRow("Its takes", QtWidgets.QLabel(f"all {len(skb.anims)} – the open model is still"))
+            sp_t0 = QtWidgets.QDoubleSpinBox()
+            sp_t0.setRange(0, 3600)
+            sp_t0.setDecimals(2)
+            sp_t0.setSuffix(" s")
+            sp_t0.setValue(float(s.value("merge_t0", 0.0) or 0.0))
+            sp_t0.setToolTip("Its animation starts this many seconds later (it waits in its first pose)")
+            form.addRow("It starts after", sp_t0)
+        units = ""
+        if a.mpu and b.mpu and abs(float(a.mpu) - float(b.mpu)) > 1e-9:
+            units = f"Units: {b.units or '?'} → {a.units or '?'} (scaled ×{float(b.mpu) / float(a.mpu):g})"
+        elif not (a.mpu and b.mpu):
+            units = "Units: one of the files does not say – no scaling"
+        if b.up_axis != a.up_axis:
+            units += ("  ·  " if units else "") + f"Up axis {b.up_axis} → {a.up_axis}"
+        lb = QtWidgets.QLabel(("<span style='color:#999'>" + units + "<br>" if units else "<span style='color:#999'>") +
+                              "Ctrl+Z takes it out again. Export saves both in one file (animated FBX / glTF too)."
+                              "</span>")
+        lb.setWordWrap(True)
+        form.addRow(lb)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.button(QtWidgets.QDialogButtonBox.Ok).setText("Merge")
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        where, turn = cb_where.currentData(), sp_turn.value()
+        s.setValue("merge_where", where)
+        s.setValue("merge_turn", turn)
+        t0 = sp_t0.value() if sp_t0 is not None else 0.0
+        if sp_t0 is not None:
+            s.setValue("merge_t0", t0)
+        ab = self.anim_bar
+        keep = (ab.t, ab.cb_take.currentIndex()) if ska is not None else None
+        bt = cb_take.currentIndex() if cb_take is not None else 0
+        s.setValue("merge_face", cb_face.currentData())
+        gap_m = sp_gap.value() / shown
+        s.setValue("merge_gap_m", gap_m)
+        ab_ = self.anim_bar
+        a_pose = (ab_.cb_take.currentIndex(), ab_.pose_time(ab_.t)) if ska is not None else None
+        try:                                              # placed beside the open model as shown now
+            M = merge3d.placement(a, b, turn, where, gap=gap_m * unit_m if a.mpu else gap_m, b_take=bt,
+                                  a_pose=a_pose, align=cb_face.currentData())
+            out = merge3d.merge(a, b, M, bt, t0)
+        except Exception as ex:                          # noqa: BLE001
+            QtWidgets.QMessageBox.warning(self, "Merge", f"Could not merge the models (nothing was changed):\n{ex}")
+            return
+        r = self.viewer.r3d
+        cam = (r.yaw, r.pitch, r.dist, np.array(r.target), r.z_up)
+        undo = list(self.edit_undo)
+        self.show_model_now(out)
+        self.edit_undo = undo + [("unmerge", a, keep)]
+        out.uv_changes = list(getattr(a, "uv_changes", []) or []) + [f"Merged: {os.path.basename(p)}"]
+        if keep is not None and out.skeleton is not None:
+            ab.cb_take.setCurrentIndex(max(0, keep[1]))
+            ab.t = keep[0]
+            ab.apply()
+        r.yaw, r.pitch, r.dist, r.target = cam[0], cam[1], cam[2], cam[3]
+        self.viewer.update()
+        self.statusBar().showMessage(f"Merged {os.path.basename(p)} – F fits both, Ctrl+Z takes it out", 8000)
+
+    def freeze_pose(self):
+        """Freeze pose: the animated model becomes a still mesh in the pose shown now (no bones, no
+        animation) – Export then saves that pose. One Undo step brings the animation back."""
+        m = self.viewer.model
+        ab = self.anim_bar
+        sk = getattr(m, "skeleton", None) if m is not None else None
+        if sk is None:
+            return
+        ab.set_playing(False)
+        ab.apply()                                       # the meshes hold the pose shown
+        a = None if ab.bt_rest.isChecked() else ab.anim()
+        what = "rest pose" if a is None else f"{a.name}, frame {ab.sp_frame.value()}"
+        state = (sk, ab.t, ab.cb_take.currentIndex(), ab.loops, ab.bt_rest.isChecked())
+        m.skeleton = None
+        ab.set_model(m)                                  # no skeleton: the bar goes away
+        self.edit_undo.append(("unskin", state))
+        m.uv_changes = list(getattr(m, "uv_changes", []) or []) + [f"Pose frozen: {what} (no bones)"]
+        self._after_geom_change()
+        self.viewer.r3d.frozen_note = (f"FROZEN POSE – {what}: a still mesh, no bones, no animation.  "
+                                       "Ctrl+Z or the button brings the animation back")
+        self._sync_unfreeze()
+        self.statusBar().showMessage(f"Pose frozen ({what}): a still mesh now – Export saves it, Ctrl+Z undoes", 9000)
+
+    def _sync_unfreeze(self):
+        """The Back to the animation button over the 3D view, while a frozen pose is shown."""
+        b = getattr(self, "btn_unfreeze", None)
+        if b is None:
+            b = self.btn_unfreeze = QtWidgets.QPushButton("Back to the animation", self.viewer)
+            b.setToolTip("Undo Freeze pose: the bones and the animation come back (Ctrl+Z)")
+            b.setStyleSheet("QPushButton { background: #c8782a; color: white; font-weight: bold; "
+                            "border-radius: 4px; padding: 3px 10px; }")
+            b.clicked.connect(self.unfreeze_pose)
+        on = bool(getattr(self.viewer.r3d, "frozen_note", "")) and any(e[0] == "unskin" for e in self.edit_undo)
+        if not on:
+            self.viewer.r3d.frozen_note = ""
+        b.setVisible(on)
+        self.viewer.update()
+
+    def unfreeze_pose(self):
+        """The button: undo back to before Freeze pose (later changes too, after asking)."""
+        k = max((i for i, e in enumerate(self.edit_undo) if e[0] == "unskin"), default=-1)
+        if k < 0:
+            self._sync_unfreeze()
+            return
+        later = len(self.edit_undo) - 1 - k
+        if later and QtWidgets.QMessageBox.question(
+                self, "Back to the animation", f"This also undoes the {later} change(s) made after Freeze pose. "
+                "Go on?") != QtWidgets.QMessageBox.Yes:
+            return
+        for _ in range(later + 1):
+            self.undo_edit()
 
     def _after_geom_change(self):
         m = self.viewer.model
@@ -6258,6 +7136,91 @@ class MainWindow(QtWidgets.QMainWindow):
             self._refresh_uv_sets(0)
             self.statusBar().showMessage("Undone", 3000)
             return
+        if entry[0] == "rename":
+            _k, new, old = entry
+            self.rename_object(new, old, undo=False)
+            ch = getattr(self.viewer.model, "uv_changes", None)
+            if ch and ch[-1].startswith("Renamed:"):
+                self.viewer.model.uv_changes = ch[:-1]
+            return
+        if entry[0] == "retopo":                           # Retopo: the meshes, materials and hidden ones back
+            m = self.viewer.model
+            meshes, mats, hid, skins = entry[1]
+            for me in meshes:
+                if me.name.endswith(" (original)"):
+                    me.name = me.name[:-len(" (original)")]
+            m.meshes, m.materials = list(meshes), list(mats)
+            if skins is not None and getattr(m, "skeleton", None) is not None:
+                m.skeleton.skins = dict(skins)
+            self.viewer.r3d.hidden = set(hid)
+            ch = getattr(m, "uv_changes", None)
+            while ch and ch[-1].startswith("Retopology:"):
+                ch = ch[:-1]
+            m.uv_changes = ch
+            self.select_objects(set(), "")
+            self._objects_changed()
+            self._refresh_uv_sets(0)
+            self._apply_3d()
+            self.statusBar().showMessage("Undone", 3000)
+            return
+        if entry[0] in ("prim_add", "prim_del", "prim_edit"):   # simple meshes
+            m = self.viewer.model
+            if entry[0] == "prim_add":
+                self._remove_meshes([entry[1]])
+                ch = getattr(m, "uv_changes", None)
+                if ch and ch[-1].startswith("Simple mesh added"):
+                    m.uv_changes = ch[:-1]
+            elif entry[0] == "prim_del":
+                self._insert_meshes(entry[1])
+                ch = getattr(m, "uv_changes", None)
+                if ch and ch[-1].startswith("Simple mesh deleted"):
+                    m.uv_changes = ch[:-1]
+            else:
+                import meshfix
+                _k, i, snap, old, old_name = entry
+                me = m.meshes[i]
+                meshfix.restore(me, snap[i])
+                me.prim = old
+                if me.name != old_name:
+                    self.obj_pivots[old_name] = self.obj_pivots.pop(me.name, self.obj_pivots.get(old_name))
+                    me.name = old_name
+            self.select_objects(set(), "")
+            self._objects_changed()
+            self.statusBar().showMessage("Undone", 3000)
+            return
+        if entry[0] == "unmerge":                          # Merge: the model as it was before
+            _k, old, keep = entry
+            r = self.viewer.r3d
+            cam = (r.yaw, r.pitch, r.dist, np.array(r.target))
+            rest = list(self.edit_undo)
+            self.show_model_now(old)
+            self.edit_undo = rest
+            if keep is not None and getattr(old, "skeleton", None) is not None:
+                self.anim_bar.cb_take.setCurrentIndex(max(0, keep[1]))
+                self.anim_bar.t = keep[0]
+                self.anim_bar.apply()
+            r.yaw, r.pitch, r.dist, r.target = cam
+            self.viewer.update()
+            self.statusBar().showMessage("Undone – the merged model is out again", 3000)
+            return
+        if entry[0] == "unskin":                           # Freeze pose: the bones and the animation back
+            sk, t0, take, loops, rest = entry[1]
+            m = self.viewer.model
+            m.skeleton = sk
+            ab = self.anim_bar
+            ab.set_model(m)
+            ab.cb_take.setCurrentIndex(max(0, take))
+            ab.bt_rest.setChecked(rest)
+            ab.t, ab.loops = t0, loops
+            ab.apply()
+            ch = getattr(m, "uv_changes", None)
+            if ch and ch[-1].startswith("Pose frozen"):
+                m.uv_changes = ch[:-1]
+            self._after_geom_change()
+            self.viewer.r3d.frozen_note = ""
+            self._sync_unfreeze()
+            self.statusBar().showMessage("Undone – the model is animated again", 3000)
+            return
         if entry[0] == "geom":                             # Check model ▸ Fix: put the meshes back
             import meshfix
             for i, s in entry[1].items():
@@ -6302,6 +7265,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _set_hidden(self, hid):
         self.viewer.r3d.hidden = set(hid)
+        self.viewer.r3d._grid_dirty = True                # the grid stays under what is shown
         self.objects_panel.refresh()
         self.viewer.update()
 
@@ -6332,6 +7296,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.sel_meshes, self.sel_name = meshes, (name if meshes else "")
         self.viewer.r3d.selected = set(meshes)
+        try:
+            self.objects_panel.update_details()
+        except Exception:                                 # noqa: BLE001
+            pass
         self.viewer.r3d.selected_label = self.sel_name
         self.viewer.update()
         self.objects_panel.show_selection(meshes)
@@ -6683,16 +7651,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer.frame = None
         self.viewer.set_model(model)
         self.anim_bar.set_model(model)
+        if getattr(self, "btn_unfreeze", None) is not None:
+            self.btn_unfreeze.hide()
         animated = getattr(model, "skeleton", None) is not None
-        for k in ("move", "rotate", "scale"):            # an animated model: the animation places the parts
-            b = self.gizmo_btns.get(k)
-            if b is not None:
-                b.setEnabled(not animated)
         for w in [self.gizmo_btns[k] for k in ("move", "rotate", "scale") if k in self.gizmo_btns] + \
-                [self.btn_snap, self.cb_gizmo_axes]:      # (Snap and axes only serve Move / Rotate / Scale)
-            w.setEnabled(not animated)
-            w.setToolTip(w.toolTip().split("\n\n(off")[0] + ("\n\n(off for animated models – no Move / Rotate / Scale)"
-                                                                if animated else ""))
+                [self.btn_snap, self.cb_gizmo_axes]:      # animated: they work on the still objects only
+            w.setEnabled(True)
+            w.setToolTip(w.toolTip().split("\n\n(off")[0].split("\n\n(animated")[0] +
+                         ("\n\n(animated model: still objects only, e.g. simple meshes)" if animated else ""))
         if animated and getattr(self, "pivot_only", False):
             self.toggle_pivot_only(False)
         if animated and self.gizmo.mode in ("move", "rotate", "scale"):
@@ -6845,9 +7811,14 @@ class MainWindow(QtWidgets.QMainWindow):
             fsize = os.path.getsize(m.path)
         except OSError:
             fsize = 0
+        import retopo as retopo_
         rows = [("Format", m.format), ("Meshes", f"{len(m.meshes)}"),
                 ("Vertices", f"{m.n_vertices:,}".replace(",", " ")),
                 ("Triangles", f"{m.n_triangles:,}".replace(",", " ")),
+                *([("Faces", (f"{sum(retopo_.counts(me)[0] for me in m.meshes):,} quads"
+                              f" + {sum(retopo_.counts(me)[1] for me in m.meshes):,}"
+                              " triangles  (quads are drawn as 2 triangles each)").replace(",", " "))]
+                  if any(retopo_.counts(me)[0] for me in m.meshes) else []),
                 ("Materials", f"{len(m.materials)}"), ("Textures", f"{m.n_textures}" + (f"  ({', '.join(m.map_names)})" if m.map_names else "")),
                 ("Size (bounding box)", self._size_text(size)),
                 ("Units", self._effective_units()[1].replace("Units: ", "")),
@@ -6868,13 +7839,19 @@ class MainWindow(QtWidgets.QMainWindow):
             html += "<tr><td colspan='2' style='color:#777; padding-top:8px'>Materials</td></tr>"
             for t in mats:
                 html += f"<tr><td colspan='2' style='color:#bbb'>{esc(t)}</td></tr>"
+        ops = list(getattr(m, "uv_changes", []) or [])     # what was done to it (fast – no model check)
+        if ops:
+            html += "<tr><td colspan='2' style='color:#777; padding-top:8px'>Changes since opening</td></tr>"
+            for c in ops[-14:]:
+                html += f"<tr><td colspan='2' style='color:#9fd39f'>{esc(c)}</td></tr>"
         if m.warnings:
             html += "<tr><td colspan='2' style='color:#d9a441; padding-top:8px'>Warnings</td></tr>"
             for w in m.warnings[:10]:
                 html += f"<tr><td colspan='2' style='color:#d9a441'>{esc(w)}</td></tr>"
         html += "</table>"
         plain = os.path.basename(m.path) + "\n" + "\n".join(f"{k}: {v}" for k, v in rows) + \
-            ("\nWarnings:\n" + "\n".join(m.warnings) if m.warnings else "")
+            ("\nWarnings:\n" + "\n".join(m.warnings) if m.warnings else "") + \
+            ("\nChanges since opening:\n" + "\n".join(ops) if ops else "")
 
         def show_in_explorer():
             if sys.platform == "win32":
@@ -7814,7 +8791,8 @@ class MainWindow(QtWidgets.QMainWindow):
             s.setValue("bg3d", col)
             self._apply_3d_settings()
         cb_bg.activated.connect(bg_chosen)
-        form.addRow("Background", cb_bg)
+        bg_rows = [("Background", cb_bg),
+                   ("", note("Behind the model in the 3D view and in Save view (unless transparent)."))]
         cb_anim = QtWidgets.QComboBox()
         cb_anim.addItem("Animated  (default)", "animated")
         cb_anim.addItem("Still", "still")
@@ -7823,7 +8801,6 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addRow("Animated models", cb_anim)
         form.addRow("", note("Animated: the animation bar (play, takes, root motion). Still: the animation is not "
                              "read – the model in its rest pose, like any still model.<br>Also in the arrow of Open…"))
-        form.addRow("", note("Behind the model in the 3D view and in Save view (unless transparent)."))
         # largest texture
         cb_tex = QtWidgets.QComboBox()
         for v in self.TEX_SIZES:
@@ -7886,7 +8863,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage(f"Removed {n} saved check(s)", 4000)
         b_clear.clicked.connect(clear)
         import appearance
-        appearance.add_controls(form, self)
+        appearance.add_controls(form, self, bg_rows)
         lay.addLayout(form)
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
         bb.rejected.connect(dlg.close)
@@ -9347,6 +10324,83 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         hi = self.play_range_full()[1]
         self.goto(hi if self.out_idx is not None and self.cur != hi else len(self.seq) - 1)
+
+    def _digit_key(self, k):
+        """0 … 9: in 3D a kept camera view; for pictures 1 / 2 zoom 1:1 / 2:1 and 0 resets the exposure."""
+        if self.viewer.model is not None:
+            self.cam_bookmark(k)
+        elif k == 1:
+            self.viewer.set_zoom(1.0)
+        elif k == 2:
+            self.viewer.set_zoom(2.0)
+        elif k == 0:
+            self.sl_exp.setValue(0)
+
+    def _cam_key(self):
+        m = self.viewer.model
+        return os.path.normcase(os.path.abspath(m.path)) if m is not None and getattr(m, "path", "") else ""
+
+    def cam_bookmark(self, k, save=False):
+        """Camera views for 3D, kept per model file: Ctrl+0 … 9 keeps the view, 0 … 9 goes back to it."""
+        import json
+        if self.viewer.model is None:
+            return
+        r = self.viewer.r3d
+        try:
+            allv = json.loads(self.settings.value("cam_views", "{}") or "{}")
+        except Exception:                                  # noqa: BLE001
+            allv = {}
+        key = self._cam_key()
+        views = allv.get(key, {})
+        if save:
+            views[str(k)] = {"yaw": float(r.yaw), "pitch": float(r.pitch), "dist": float(r.dist),
+                             "target": [float(v) for v in np.asarray(r.target, np.float64)], "z_up": bool(r.z_up)}
+            allv[key] = views
+            if len(allv) > 300:                            # keep the newest models
+                for old in list(allv)[:len(allv) - 300]:
+                    allv.pop(old, None)
+            self.settings.setValue("cam_views", json.dumps(allv))
+            self.statusBar().showMessage(f"Camera view {k} kept – press {k} to come back to it", 3500)
+            return
+        v = views.get(str(k))
+        if v is None:
+            self.statusBar().showMessage(f"No camera view {k} for this model yet – Ctrl+{k} keeps the view shown",
+                                         3500)
+            return
+        if bool(v.get("z_up", r.z_up)) != r.z_up and hasattr(self, "act_zup"):
+            self.act_zup.toggle()                          # the view was kept with the other up axis
+        self._cam_fly(v)
+        self.statusBar().showMessage(f"Camera view {k}", 1500)
+
+    def _cam_fly(self, v):
+        """A short glide to the kept view (0.25 s)."""
+        r = self.viewer.r3d
+        a = (float(r.yaw), float(r.pitch), float(r.dist), np.asarray(r.target, np.float64).copy())
+        yaw_b = float(v["yaw"])
+        yaw_b = a[0] + ((yaw_b - a[0] + math.pi) % (2 * math.pi) - math.pi)   # the short way round
+        b = (yaw_b, float(v["pitch"]), float(v["dist"]), np.asarray(v["target"], np.float64))
+        tm = QtCore.QElapsedTimer()
+        tm.start()
+        old = getattr(self, "_cam_timer", None)
+        if old is not None:
+            old.stop()
+        timer = self._cam_timer = QtCore.QTimer(self)
+        timer.setInterval(15)
+
+        def step():
+            u = min(1.0, tm.elapsed() / 250.0)
+            s = u * u * (3 - 2 * u)
+            r.yaw = a[0] + (b[0] - a[0]) * s
+            r.pitch = a[1] + (b[1] - a[1]) * s
+            r.dist = math.exp(math.log(max(a[2], 1e-9)) + (math.log(max(b[2], 1e-9)) - math.log(max(a[2], 1e-9))) * s)
+            r.target = a[3] + (b[3] - a[3]) * s
+            r._grid_dirty = True
+            self.viewer.update()
+            if u >= 1.0:
+                timer.stop()
+        timer.timeout.connect(step)
+        timer.start()
+        step()
 
     def _anim_on(self):
         """An animated 3D model is open (In / Out, markers and steps go to its animation)."""

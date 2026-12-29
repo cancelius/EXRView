@@ -29,7 +29,11 @@ def app_icon(S):
     rr(c,32,176,192,12,6); c.set_source_rgb(0.30,0.32,0.36); c.fill()
     rr(c,32,176,120,12,6); c.set_source_rgb(0.30,0.75,0.42); c.fill()
     c.rectangle(148,168,6,28); c.set_source_rgb(1,1,1); c.fill()
-    if S>=32: text(c,"EXR",128,222,34,(0.85,0.87,0.9))
+    if S>=32:
+        label = "EXRView"
+        c.select_font_face("DejaVu Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        c.set_font_size(34); w = c.text_extents(label)[2]
+        text(c, label, 128, 222, min(34, 34 * 190 / w), (0.85,0.87,0.9))
     return surf
 
 def file_icon(S):
@@ -40,7 +44,10 @@ def file_icon(S):
     rr(c,56,84,144,86,10); c.set_source(grad(c,56,84,200,170)); c.fill()
     c.move_to(112,104); c.line_to(112,150); c.line_to(150,127); c.close_path(); c.set_source_rgba(1,1,1,0.95); c.fill()
     rr(c,40,186,176,48,0); c.set_source_rgb(0.12,0.13,0.15); c.fill()
-    text(c,"EXR",128,210,40)
+    label = "EXRView"
+    c.select_font_face("DejaVu Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    c.set_font_size(40); w = c.text_extents(label)[2]
+    text(c, label, 128, 210, min(40, 40 * 160 / w))
     return surf
 
 def to_pil(surf):

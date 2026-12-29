@@ -11,6 +11,9 @@ EXR View has **two modes**, chosen by what you open:
 - **Sequences and images** – EXR (with AOVs), PNG, JPEG, TIFF, PSD, video files … one picture or a whole
   sequence, with a timeline. See [Sequences and images](#sequences-and-images).
 - **3D models** – OBJ, FBX, glTF / GLB, USD and more, including animated characters. See [3D models](#3d-models).
+  This is a **viewer with a few useful tools** (checks, one-click Retopo, Auto UV, Bake, LODs, simple meshes,
+  merging models, export) –
+  not a 3D program and no match for 3ds Max, Blender or Maya: it does not model, rig or animate.
 
 A few tools work in both: the performance panel, the work time tracker, appearance and settings – see
 [Tools for both modes](#tools-for-both-modes).
@@ -33,8 +36,8 @@ The main goal is fast, smooth review:
 - [Requirements](#requirements) · [Installation](#installation) · [Getting started](#getting-started)
 - [Sequences and images](#sequences-and-images) – opening, viewing, playback, checking renders, review,
   colour, export, textures and files, controls and details
-- [3D models](#3d-models) – viewing, animated models, objects and pivots, Check model, UV map, Auto UV and
-  Bake, textures, LODs and collision, export, previews and turntables
+- [3D models](#3d-models) – viewing, animated models, objects and pivots, Check model, UV map, Retopology,
+  Auto UV and Bake, textures, LODs and collision, export, previews and turntables
 - [Tools for both modes](#tools-for-both-modes)
 - [Troubleshooting](#troubleshooting) · [How it works](#how-it-works-for-developers) ·
   [Third-party libraries](#third-party-libraries) · [License](#license)
@@ -65,7 +68,7 @@ The main goal is fast, smooth review:
      | Video files | open MP4 / MOV / MKV and other videos (OpenCV – also used by 3D models) | about 42 MB | about 120 MB |
      | Video export and sound | export MP4 / ProRes, sound for videos and sequences, turntable videos | about 31 MB | about 90 MB |
      | OCIO colour management | ACES and other OCIO views | about 4 MB | about 12 MB |
-     | 3D models | OBJ, FBX, glTF / GLB, USD viewer, animated models, Check model, UV map, Auto UV (xatlas on Python 3.10 – 3.13), Bake, export, previews, turntables (+ OpenCV) | about 16 MB | about 55 MB |
+     | 3D models | OBJ, FBX, glTF / GLB, USD viewer, animated models, Check model, UV map, Retopo, Auto UV (xatlas on Python 3.10 – 3.13), Bake, export, previews, turntables (+ OpenCV) | about 16 MB | about 55 MB |
      | LODs for 3D models | fewer-triangle levels for Unreal / Unity (needs 3D models) | about 55 MB | about 180 MB |
 
      Everything together takes about 770 MB; only images and sequences about 315 MB.
@@ -650,6 +653,13 @@ B = Metallic), so *Extract channels* splits it right away.
 
 ## 3D models
 
+> **What the 3D mode is – and is not.** EXR View looks at 3D models and helps get them ready: it checks them,
+> fixes the common problems, makes UVs and LODs, bakes textures, puts simple stand-ins or a second model in
+> the scene and exports the result. It is **not a full 3D program** and does not try to be one – there is no
+> modelling, sculpting, rigging or animating, and the tools that change a model are deliberately simple. For
+> real work on a model use 3ds Max, Blender, Maya or your engine; EXR View is for the quick look before and
+> after.
+
 Open or drag in a model file. The image tools are hidden while a model is shown (an animated model gets
 its own animation bar and timeline); opening an image sequence switches back.
 
@@ -663,11 +673,16 @@ At a glance:
   and a ground shadow; one map at a time, a UV checker or any picture; grid, axes, units; normals worked out by
   angle for files that have none. PBR has no ray tracing – it is a fast look, not a final renderer.
 - **Animated models:** skinned characters and moving objects play, with takes, speed, stepped playback, root
-  motion / in place, bones, a timeline with In / Out and markers, and recording to video.
+  motion / in place, bones, a sound track, a timeline with In / Out and markers, Freeze pose, and recording
+  to video.
+- **Scenes:** **Merge** a second model (still or animated – two characters talking, face to face), **simple
+  meshes** (box, plane, sphere, cylinder, cone, capsule) as quick stand-ins, camera views on Ctrl+0 … 9.
 - **Objects:** Outliner, selecting, hiding, locks, move / rotate / scale gizmo with snapping, pivots (27 box
   points or by hand), Drop to origin, measuring lengths and areas.
 - **Checking:** Check model (open edges, flipped faces, UV problems …) with simple fixes, an Unreal budget,
   the UV map with texel density, UDIMs and UV sets.
+- **Retopology:** **Retopo** – a light quad or triangle mesh over a heavy AI model or scan, with new UVs and
+  the original's look baked on, in one click.
 - **UVs and textures:** **Auto UV** (unwrap), **Bake** (textures to the new UVs), a texture finder, tileable
   textures.
 - **Game-ready assets:** LODs, Unreal collision, export to FBX (also animated), OBJ, GLB / glTF (also animated)
@@ -685,9 +700,17 @@ At a glance:
 | Q / W / E / R | Select / Move / Rotate / Scale (gizmo in the view) |
 | K | Measure lengths and areas; again: hide / show (Enter / Esc ends, Backspace takes a point back, Ctrl+C copies as text) |
 | D | Display mode: Shaded, Shaded + Wire, Wireframe, Normals, X-Ray (see-through faces with the model's edges), Bounding box, Shaded + Bounding box (with the size along X / Y / Z in the units in use) |
+| Shift + D | 3D: the display modes backwards (e.g. back from Shaded + Wire to Shaded); pictures: Draw tools |
 | Space | Animated models (characters with a skeleton, moving parts): play / pause the animation – the animation bar under the 3D view |
 | L | PBR on / off: all texture maps at once, lit by an HDRI (PBR button; its arrow: settings, HDRI, ground, normal map OpenGL / DirectX) |
 | Shift + L | The HDRI behind the model on / off (PBR) |
+| Ctrl + 0 … 9 | Keep the camera view (per model file, as in Unreal) |
+| 0 … 9 | Back to a kept camera view (also on the numpad) |
+| Ctrl + Shift + I | Merge another model into the open one |
+| Shift + A | Add a simple mesh (box; the Model menu has the others) |
+| Delete | Delete the selected simple meshes |
+| Double-click a simple mesh | Its sizes |
+| F2 | 3D: rename the selected object (also right-click ▸ Rename… in the Outliner) |
 | Shift + right-drag | Turn the HDRI around the model (PBR) |
 | T / G | Textures / grid on or off. The grid lies at the world's 0 (Y = 0, with the axes) – Ctrl+B puts the model on it; the arrow of the Grid button switches it to *under the model*; the arrow also sets the **grid colour** and strength |
 | Colour (button) | The model's colour where no texture is shown: material colour, greys, clay, blue-grey or any other |
@@ -712,6 +735,7 @@ At a glance:
 | Ctrl + Shift + T | Turntable (MP4, GIF, WebP, PNG sequence, sprite sheet) |
 | Ctrl + Shift + X | Textures: find missing ones, set maps by hand |
 | Ctrl + Shift + L | LODs and collision (fewer-triangle levels, UCX / UBX collision, FBX for Unreal) |
+| Ctrl + Shift + Q | Retopo – a new, light mesh (quads or triangles) with the original baked on |
 | Ctrl + Shift + W | Auto UV – unwrap the model or the selected objects (smart projection / xatlas) |
 | Ctrl + Shift + J | Bake – move the textures from one UV set to another |
 | Ctrl + T | Tileable texture: any texture of the model |
@@ -726,7 +750,8 @@ At a glance:
 roughness (or glossiness), metallic, occlusion or ORM (R = occlusion, G = roughness, B = metallic), emissive
 and opacity (cut-outs) – lit by an HDRI, like in a game engine. There is no ray tracing, so it is instant:
 diffuse light comes from the HDRI, reflections from its blurred levels (blurrier on rougher surfaces), and a
-filmic tone curve keeps bright highlights soft. The arrow next to the button: **PBR settings…** (light – the
+filmic tone curve keeps bright highlights soft. PBR is the lighting; **Textures** stays your own choice – off,
+the model is lit by the HDRI with its material colours, on, with all its maps. The arrow next to the button: **PBR settings…** (light – the
 built-in soft studio or your own .hdr / .exr, a list of recent ones; turn the light; exposure; the HDRI behind
 the model with blur; normal map Auto (by the _GL / _DX name) / OpenGL / DirectX and its strength; occlusion
 on / off; *Show* one input on its own – base colour, normals, roughness, metallic, occlusion, emissive, opacity – to check the
@@ -786,6 +811,8 @@ and the timeline; the second row has what only animations have: the take (when t
 file has several, e.g. Idle, Walk, Run), the time and frame, speed (×0.1 – ×2), frame rate
 (the file's, or 12 – 60 fps with a warning that the speed is then not natural), **stepped playback** (On 2s / On 3s / 12 or 8 fps look – like hand-drawn animation, at natural speed), Loop, Ping-Pong,
 **Root motion / In place**, **Follow**, **Bones** (draws the skeleton over the model) and **Rest pose**.
+**Freeze pose** (the viewport then says FROZEN POSE and shows a *Back to the animation* button) makes the model a still mesh in the pose shown now – no bones, no animation (like Unreal's *Make
+Static Mesh*); Export then saves that pose as OBJ, FBX, glTF or USD, and Ctrl+Z brings the animation back.
 **♪ Sound** (for review, e.g. dialogue or music for the motion): *Attach sound…* (WAV, MP3, FLAC, … or the sound
 of a video), *Sound starts at…* (seconds of the animation), *Remove sound*. It is kept for that model file, plays
 along with the animation (restarted after a scrub or jump, looping with Loop) at ×1 and the file's frame rate –
@@ -938,6 +965,54 @@ own – then islands, seams, mirrored faces, faces, space used and overlap are a
 
 ![UV map with the base colour map behind the UVs, texel density, and the model in Shaded + Bounding box](docs/screenshots/EXRView_03.jpg)
 
+### Retopology
+
+**Retopo** (the last toolbar button, Ctrl+Shift+Q) turns a heavy mesh – an AI model from ComfyUI (Trellis,
+Hunyuan3D …), a scan or a sculpt – into a light one, for the whole model or the selected objects. **In one
+click** it makes the new mesh, gives it UVs and bakes the original's look onto it; the result is ready to
+export to Unreal or Unity.
+
+- **Quads** – even, flowing quads (Instant Meshes), with an option to keep edges sharper than an angle
+  (hard-surface models). FBX and OBJ export write them as real quads; the wireframe shows them without the
+  diagonals; the Outliner's Faces column and Details box count them.
+- **Triangles** – the shape kept as close as possible for the number of faces (quadric simplification).
+
+Set about how many faces you want (2k, 5k, 10k … for all the chosen objects together) and the texture size.
+With *New UVs, and bake* on (the default) the new mesh gets UVs (smart projection) and every map the original
+has – base colour, roughness / metallic, occlusion … – is baked onto them, plus its surface detail as a
+**normal map**, traced from the new surface to the old one along the normals. The new mesh is named after the
+original with **_LP** (a high-poly tail such as _HP, _HighPoly or _high, or a count such as _200k, is dropped
+first: Axe_HighPoly → Axe_LP). The original stays in the model, hidden, as “… (original)” – show it to compare,
+leave it hidden (or untick it) to export only the new mesh. The status bar, Since opening and the model info
+say how long it took. Animated parts are left as they are (their bones and weights would not fit a new mesh).
+Ctrl+Z puts everything back.
+
+**Models from ComfyUI and other AI tools – what goes wrong and what Retopo does about it**
+
+- **Far too many triangles** (300 000 – 2 000 000 for a prop), dense and uneven, with no edge flow – heavy in
+  an engine and hard to work on. → A few thousand quads or triangles instead.
+- **A second layer under the skin.** Many AI meshes are a thin shell: the outer surface, an inner one a few
+  millimetres under it (a thickness), and loose bits inside. Retopology tools – Instant Meshes too – mix the
+  two layers up and **tear holes** in the new mesh. → *Only the outside*: what can't be seen from outside
+  (rays from all round the model) is left out of the new mesh and of the baking. *Auto* (the default) does
+  this only for messy meshes (edges shared by more than two triangles); a clean model with a real inside – a
+  coat and its lining – is retopologised whole.
+- **Tangled edges and holes** (non-manifold geometry, tiny gaps). → The few small holes Instant Meshes still
+  leaves are closed with quads (a triangle where the count is odd).
+- **Faces turned inside out** – they show as holes in an engine with back-face culling. → Every piece of the
+  new mesh is turned to look outwards.
+- **UVs cut into thousands of tiny islands, or none at all**, and textures that only fit that mesh. → New UVs,
+  and all maps baked onto them (a normal map keeps the fine detail the light mesh no longer has).
+- **Doubled or stray parts** (floating bits, an extra copy inside) – hide them in the Outliner first, or select
+  only the parts to keep: Retopo works on what is shown / selected.
+
+**What it is good for – and what not.** This is a fast way to turn generated or scanned models into usable
+**assets**: props, set dressing, background and mid-ground objects, things for blocking, previz and VR scenes,
+rocks, furniture, statues, a crowd of background characters. It is **not** meant for a **hero** asset – a
+character seen close up who runs, moves arms and legs or talks. Such a model needs hand-made topology (edge
+loops around eyes, mouth and joints so it deforms well), clean UVs and careful baking in a real 3D program;
+Retopo's quads flow evenly over the surface but do not follow how a body bends.
+
 ### Auto UV and Bake
 
 **Auto UV** (next to UV map, Ctrl+Shift+W) unwraps the model – or the selected objects – automatically:
@@ -1028,6 +1103,19 @@ import with no rotation and 100 % scale.
 ![An exported FBX in 3ds Max: at 0, 0, 0 with the pivot at the base, 100 % scale](docs/screenshots/EXRView_08.jpg)
 
 ![An exported FBX ("Z up, metres – Blender") in Blender: at 0, 0, 0, no rotation, scale 1](docs/screenshots/EXRView_07.jpg)
+
+**Simple meshes** (Model ▸ Simple meshes, Shift+A for a box): box, plane, sphere, cylinder, cone and capsule –
+quick stand-ins for checks, e.g. a table for a character to sit at. Sizes in the units shown (width, depth,
+height, radius); it stands on the floor where the view looks. Move / turn / scale it with the gizmo – also in
+an animated scene, where the animated parts stay locked; double-click it for new sizes; Delete removes it.
+Exports take them along (animated FBX / glTF as still meshes beside the skeleton).
+
+**Merge another model…** (Model menu, Ctrl+Shift+I): a second file – still or animated – goes into the open
+model, e.g. two characters talking. Choose where it stands – in front of it (where it looks), behind it, on
+its right or left (found from the character's left / right joints), or where its file has it – which way it
+looks (towards it, face to face; the way it looks; or as in its file), a further turn, the distance between
+them, which of its takes plays with the open model's takes and how many seconds later it starts. Units and up axis are matched. Export
+then saves both in one file – animated FBX and glTF keep both skeletons; Ctrl+Z takes it out again.
 
 **Convert a folder of 3D models…** (Model menu, or the arrow next to Open – also without a model open):
 every model in a folder (and its subfolders, if you like) written in another format in one go – FBX, OBJ,
@@ -1130,6 +1218,7 @@ MP4 / ProRes take the **sound** attached with ♪ (a checkbox; only at ×1 – a
 | `pbr.py` | The PBR look: HDRI light, maps, ground shadow. |
 | `anim3d.py` | Animated models: skeleton, skinning, takes, the animation bar. |
 | `gltf_anim.py`, `fbx_anim.py`, `fbx_bin.py` | Animated GLB / glTF and FBX export; FBX text → binary. |
+| `retopo.py` | Retopology (Instant Meshes quads, simplified triangles) and baking the original onto it (Embree rays). |
 | `uvunwrap.py`, `bake.py` | Auto UV (smart projection, xatlas, shape packing) and Bake (textures to another UV set). |
 | `lods.py`, `collision.py` | LODs and Unreal collision. |
 | `viewrec.py`, `turntable.py`, `preview.py` | Record view, turntables and asset previews. |
@@ -1153,6 +1242,9 @@ These are installed by `install.bat` from PyPI:
 - [usd-core / OpenUSD](https://github.com/PixarAnimationStudios/OpenUSD) (Tomorrow Open Source Technology License)
 - [Pillow](https://python-pillow.org) (MIT-CMU) – GIF / WebP turntables
 - [psutil](https://github.com/giampaolo/psutil) (BSD-3-Clause) – the performance panel
+- [Instant Meshes](https://github.com/wjakob/instant-meshes) (BSD) via [pynanoinstantmeshes](https://pypi.org/project/pynanoinstantmeshes/) – Retopo quads
+- [fast-simplification](https://github.com/pyvista/fast-simplification) (MIT) – Retopo triangles
+- [Embree](https://github.com/RenderKit/embree) (Apache 2.0) via [embreex](https://github.com/trimesh/embreex) – baking for Retopo
 - [xatlas](https://github.com/jpcy/xatlas) / [xatlas-python](https://github.com/mworchel/xatlas-python) (MIT) – Auto UV, optional (Python 3.10 – 3.13)
 - [PyMeshLab](https://github.com/cnr-isti-vclab/PyMeshLab) / [MeshLab](https://www.meshlab.net) (GPL-3.0) – LODs; optional,
   installed only when chosen in `install.bat` and not part of EXR View's own (MIT) code

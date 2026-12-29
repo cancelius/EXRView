@@ -1,3 +1,6 @@
 assimp-py==1.2.0
 usd-core==26.11
 xatlas==0.0.11; python_version < "3.14"
+pynanoinstantmeshes==0.0.3
+fast-simplification==0.2.0
+embreex==4.4.0.post1
