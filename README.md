@@ -66,9 +66,9 @@ The main goal is fast, smooth review:
      |---|---|---|---|
      | The program itself | always: images, EXR sequences, AOVs, compare, grade, overlays, export, print, tileable textures, packed maps, performance panel | about 105 MB | about 315 MB |
      | Video files | open MP4 / MOV / MKV and other videos (OpenCV – also used by 3D models) | about 42 MB | about 120 MB |
-     | Video export and sound | export MP4 / ProRes, sound for videos and sequences, turntable videos | about 31 MB | about 90 MB |
+     | Video export and sound | export MP4 / ProRes, sound for videos and sequences, turntable videos, Record view, A / B compare videos | about 31 MB | about 90 MB |
      | OCIO colour management | ACES and other OCIO views | about 4 MB | about 12 MB |
-     | 3D models | OBJ, FBX, glTF / GLB, USD viewer, animated models, Check model, UV map, Retopo, Auto UV (xatlas on Python 3.10 – 3.13), Bake, export, previews, turntables (+ OpenCV) | about 16 MB | about 55 MB |
+     | 3D models | OBJ, FBX, glTF / GLB, USD viewer, animated models, Check model, UV map, Retopo, Auto UV (xatlas on Python 3.10 – 3.13), Bake, export, camera animation and export, 3D notes, scenes, previews, turntables (+ OpenCV) | about 16 MB | about 55 MB |
      | LODs for 3D models | fewer-triangle levels for Unreal / Unity (needs 3D models) | about 55 MB | about 180 MB |
 
      Everything together takes about 770 MB; only images and sequences about 315 MB.
