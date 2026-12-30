@@ -136,6 +136,9 @@ def placement(a, b, turn_deg=0.0, where="front", gap=None, b_take=0, a_pose=None
         ca, cb = (Pa.min(0) + Pa.max(0)) / 2, (Pb.min(0) + Pb.max(0)) / 2
         off += across * float(np.dot(ca - cb, across))
         off[up] = float(Pa[:, up].min() - Pb[:, up].min())
+    if where == "origin":                                 # its first frame's bottom centre on 0, 0, 0
+        off = -(Pb.min(0) + Pb.max(0)) / 2
+        off[up] = -float(Pb[:, up].min())
     T = np.identity(4)
     T[:3, 3] = off
     return T @ M
@@ -153,7 +156,66 @@ def _shift_anim(an, node_off, t0):
     return out
 
 
-def merge(a, b, M, b_take=0, t0=0.0):
+def _repeat_track(times, vals, t0, dur, total, mode):
+    """One key track (times already t0 later) repeated until total: 'loop' starts again, 'pingpong' goes back
+    and forth; 'hold' leaves it (the last pose stays)."""
+    if times is None or mode == "hold" or dur <= 1e-6 or len(times) < 2:
+        return times, vals
+    times = np.asarray(times, np.float64)
+    vals = np.asarray(vals)
+    ts, vs = [times], [vals]
+    k = 1
+    while t0 + k * dur < total - 1e-6 and k < 10000:
+        start = t0 + k * dur
+        if mode == "pingpong" and k % 2 == 1:
+            tt = start + (t0 + dur - times[::-1])
+            vv = vals[::-1]
+        else:
+            tt = times - t0 + start
+            vv = vals
+        ts.append(tt[1:])                                 # its first key is the last one of the copy before
+        vs.append(vv[1:])
+        k += 1
+    return np.concatenate(ts), np.concatenate(vs)
+
+
+def fit_part(an, part, total, mode):
+    """Rebuild the merged model's keys in a take: 'hold' / 'loop' / 'pingpong' up to total seconds."""
+    for ni, (pt, pv, rt, rv, st, sv) in part["orig"].items():
+        npt, npv = _repeat_track(pt, pv, part["t0"], part["dur"], total, mode)
+        nrt, nrv = _repeat_track(rt, rv, part["t0"], part["dur"], total, mode)
+        nst, nsv = _repeat_track(st, sv, part["t0"], part["dur"], total, mode)
+        an.channels[ni] = (npt, npv, nrt, nrv, nst, nsv)
+    part["mode"] = mode
+    an.__dict__.pop("_root", None)
+
+
+def set_part_mode(model, merge_id, mode):
+    """After merging: the merged character's animation holds / loops / ping-pongs to the end of each take."""
+    sk = getattr(model, "skeleton", None)
+    old = None
+    for an in (sk.anims if sk is not None else []):
+        part = getattr(an, "merge_parts", {}).get(merge_id)
+        if part is None:
+            continue
+        old = part.get("mode", "hold")
+        fit_part(an, part, an.duration, mode)
+    return old
+
+
+def part_mode(model, merge_id):
+    sk = getattr(model, "skeleton", None)
+    for an in (sk.anims if sk is not None else []):
+        part = getattr(an, "merge_parts", {}).get(merge_id)
+        if part is not None:
+            return part.get("mode", "hold")
+    return None
+
+
+_MERGES = 0
+
+
+def merge(a, b, M, b_take=0, t0=0.0, after="hold"):
     """A new Model: a, then b placed by the 4×4 M. b_take: which of b's takes plays with each of a's
     takes (b's takes all, when a has no animation); t0: b's animation starts t0 seconds later."""
     out = copy.copy(a)
@@ -161,6 +223,9 @@ def merge(a, b, M, b_take=0, t0=0.0):
     out.materials = list(a.materials)
     out.warnings = list(a.warnings)
     stem = os.path.splitext(os.path.basename(b.path))[0]
+    global _MERGES
+    _MERGES += 1
+    merge_id = f"{stem}#{_MERGES}"
     names = {me.name for me in out.meshes}
     m_off = len(out.meshes)
     mat_off = len(out.materials)
@@ -173,6 +238,8 @@ def merge(a, b, M, b_take=0, t0=0.0):
             n.name = f"{stem}: {me.name}"
         names.add(n.name)
         n.material = me.material + mat_off
+        n.merged_from = b.path                    # deletable later (Delete), as one model when animated
+        n.merge_id = merge_id
         n.positions = np.ascontiguousarray(me.positions.astype(np.float64) @ R.T + M[:3, 3], np.float32)
         nn = me.normals.astype(np.float64) @ Rn.T
         ln = np.linalg.norm(nn, axis=1, keepdims=True)
@@ -217,10 +284,17 @@ def merge(a, b, M, b_take=0, t0=0.0):
             for an in ska.anims:
                 na = copy.copy(an)
                 na.channels = dict(an.channels)
+                na.merge_parts = {k: dict(v) for k, v in getattr(an, "merge_parts", {}).items()}
                 if skb is not None and skb.anims:
-                    bb = _shift_anim(skb.anims[max(0, min(b_take, len(skb.anims) - 1))], base, t0)
+                    src = skb.anims[max(0, min(b_take, len(skb.anims) - 1))]
+                    bb = _shift_anim(src, base, t0)
                     na.channels.update(bb.channels)
                     na.duration = max(an.duration, bb.duration)
+                    # kept as it came, so it can hold / loop / ping-pong later (shorter than the take)
+                    part = {"orig": dict(bb.channels), "t0": float(t0), "dur": float(src.duration), "mode": "hold"}
+                    na.merge_parts[merge_id] = part
+                    if after != "hold":
+                        fit_part(na, part, na.duration, after)
                 sk.anims.append(na)
         elif skb is not None:
             sk.anims = [_shift_anim(an, base, t0) for an in skb.anims]

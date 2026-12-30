@@ -1,5 +1,272 @@
 # Changelog
 
+## 2.61.3
+- "A / B names at the bottom" with a slanted wipe: each name goes as low as it fits on its own side (e.g. at the
+  left edge just above the line), not back to the top where the pictures' burn-in usually is.
+
+## 2.61.2
+- Wipe names: on their edge they stand as far from the line as they can (not next to it); when their side does
+  not reach the bottom, the top – again far from the line.
+
+## 2.61.1
+- Wipe: the A / B names keep fully on their own side of a slanted line, slide along the edge to fit, keep off
+  the Performance panel, and *names at the bottom* really puts them at the bottom where they fit.
+
+## 2.61.0
+- **Export the A|B compare**: with B open, Export has *Compare – the A|B compare as shown*: the wipe (with its line
+  where it is now and its angle), side by side (twice as wide) or the difference (with its strength), with the A / B
+  names, into pictures or a video – burn-in and sound as usual. The names keep off the edge the burn-in is on.
+- **A / B names at the bottom** (Compare menu): the names in the bottom corners, e.g. when the pictures carry their
+  own burn-in at the top.
+
+## 2.60.0
+- **3D guide: Why and how to fix** (Check model ▸ *Why and how to fix…*, Model menu): why AI, scan and other
+  models come with problems, the order to prepare one (clean up, Retopo, UVs, Bake, Drop to origin, Export) and
+  what to do when a result is not good enough.
+- README: **A shot to Blender, Unreal or 3ds Max** – step by step, characters and camera, frame for frame.
+
+## 2.59.3
+- Camera export: **Picture** starts at *Like Record view* (the size Record view is set to, e.g. 1920 × 1080) instead
+  of the view's shape, so the camera and the recording match without changing anything; the frame count shown
+  follows the chosen frames (In – Out).
+
+## 2.59.2
+- **Camera export: Picture size.** The camera was written for the view's shape, so a Record view (or a render in
+  Unreal / Blender / 3ds Max) at another size, e.g. 1920 × 1080, showed a slightly different picture – EXR View keeps
+  its vertical field of view, the others the horizontal one. The export window now asks for the picture: the view's
+  shape, 1920 × 1080, 4K, 2.39 : 1, vertical or a custom size; use the same size in the other program and in Record
+  view and the pictures match (checked against Blender: 99 % overlap of the silhouettes).
+
+## 2.59.1
+- **Snapping on the timeline**: hold Shift while dragging (or clicking) the playhead and it snaps to the nearest
+  In / Out, marker (and a range marker's end), note, bad / missing / NaN frame, camera key or first / last frame,
+  with a small label saying what it snapped to – in both modes.
+
+## 2.59.0
+- **UV panel: pick faces.** With **Faces** on (the default) a click on the UV map picks one face, Ctrl+click adds
+  or takes it away, a drag draws a box, a double-click picks the whole UV island; middle-drag pans. The picked
+  faces are cyan in the UV map and on the model. While the UV panel is open, a click on the model picks faces
+  too (double-click: the island, Ctrl: add / take away). Esc clears them; Faces off brings back the old way
+  (a click selects the object, a drag pans).
+
+## 2.58.5
+- **Camera for 3ds Max as a script**: the camera export has a new choice, *3ds Max script (.ms)* – run it in 3ds Max
+  (Scripting ▸ Run Script…, or drag it into a viewport) and it makes the camera itself: a Free camera keyed on
+  every frame (place and field of view), the frame rate, the time range and the render size, in the scene's units.
+- Animated FBX (model and camera) now also writes the *Takes* list – 3ds Max showed "No animation" without it.
+
+## 2.58.4
+- 3D notes: a selected note can be **moved** – to the frame shown, the selected object or a new point (the
+  buttons say *Move to …* while a note is selected).
+
+## 2.58.3
+- 3D notes: with a note selected, the **Author** box shows its author and changes it as you type (with none
+  selected it is the author of new notes, as before).
+
+## 2.58.2
+- **3D notes: change a note's text easily** – select it in the list and its text comes into the box at the top;
+  what you type there is saved into that note at once. **New note** (or a click on no note) goes back to writing a
+  new one.
+
+## 2.58.1
+- **Camera keys: Undo and Lock keys.** Adding, deleting, dragging, moving, clearing camera keys, a ready-made move
+  and the ease are undone with Ctrl+Z (and redone with Ctrl+Y). **Lock keys** on the camera bar keeps them from
+  being changed by accident (a click on a key only goes there); saved in scenes.
+- Notes in the top-right corner (3D frame notes and sequence notes) are shown below the Performance panel, not
+  under it.
+
+## 2.58.0
+- **Notes in 3D** (Notes button in the 3D toolbar, N; Alt+N hides / shows): notes on a point of the model (with a
+  pointer that follows the object when it moves or is animated), on an object, or on a frame of an animation
+  (a mark on the timeline, the note in the corner). Done, edit, copy / save as text or CSV; kept beside the model
+  (*name*.notes3d.json) and inside saved scenes.
+- **Redo** in 3D (Ctrl+Y / Ctrl+Shift+Z, Model menu): the last ten undos can be redone; a new change ends them.
+- **Keep the frame numbers** (animated model export and camera export): the In – Out part keeps EXR View's frame
+  numbers instead of starting at 1 (Blender) / 0 (Unreal).
+
+## 2.57.5
+- **Camera export – the animated lens reaches Unreal**: the focal length is also written as a user property on the
+  camera node, where Unreal's Sequencer import looks for extra curves – it becomes the Cine Camera's
+  *CurrentFocalLength* track (checked in Unreal 5.9). Blender reads the lens as before.
+- The Unreal camera's lens is written for the Cine Camera's default film back (16:9 Digital Film, 23.76 mm wide),
+  which Unreal keeps on import – the same field of view as in EXR View.
+
+## 2.57.4
+- **Camera export for Unreal**: a new format *FBX – Z up, centimetres (Unreal)*. Unreal reads a camera's up as its
+  local Z, so the camera came in turned 90° (horizon standing up); checked in Unreal. *(3ds Max)* keeps the
+  standard FBX camera. The window says to import it in Sequencer (a Cine Camera ▸ Import…), not the Content Browser.
+
+## 2.57.3
+- **Camera export fixed** (checked by rendering the same frames in Blender and EXR View):
+  - the near plane was 1 m in metre FBX files – close objects (a character next to the camera) were cut away;
+  - the film now has the picture's shape (24 mm high), so Blender / Unreal show the same field of view as EXR View
+    (it was too wide for 16:9);
+  - with a view crop the camera sees just the crop (a longer lens, shifted when the crop is off the middle);
+  - camera keys made before 2.57 (no lens) count as the default lens everywhere.
+- The export window says which size and frame range to set in the other program.
+
+## 2.57.2
+- Export: with *FBX for: Z up, metres – Blender* the *FBX as text (ASCII)* tick is hidden and off (Blender reads only
+  binary FBX); for the others it says it is rarely needed.
+
+## 2.57.1
+- Animated export: when In / Out is set on the animation bar, *Animation* starts on **In – Out of the take shown**
+  (frames a – b, named) instead of all takes – the part between In and Out is written (FBX, GLB, glTF).
+- Camera export: **Frames** – all, In – Out (animated models) or from the first to the last key.
+
+## 2.57.0
+- **Lens / FOV:** Shift + wheel zooms the lens (the camera stays); View ▸ Camera… has the focal length (mm, full
+  frame) with 18 – 135 mm buttons and the vertical FOV. Camera keys and camera views keep the lens (animated zooms);
+  new Moves: Zoom in / out and Dolly zoom ("Vertigo"). Scenes keep it.
+- **Export the camera** (camera bar ▸ Export…): FBX (Z up cm – Unreal / 3ds Max, Z up m – Blender, Y up cm – Maya)
+  or GLB, keys on every frame, in the model's space and units, full-frame lens with the focal length animated
+  (FBX). Checked in Blender: position, direction and lens match frame for frame.
+
+## 2.56.3
+- **Camera keys can be dragged** on the timeline to another frame (the camera bar's and the animation's); right-click
+  on the animation timeline also has *Delete / Move this camera key*.
+- View menu: *Lock camera* moved up to the other camera items.
+
+## 2.56.2
+- 3D: **Alt+I** sets In, as Alt+O sets Out (one pair of keys; I still works). Alt+O also sets Out for sequences.
+
+## 2.56.1
+- Crop ▸ **Darkness outside**: a slider (0–100 %) for how dark the part outside the crop is; remembered.
+
+## 2.56.0
+- **Crop button shows / hides the crop** (a click; Shift+C changes it; Crop ▸ Show the crop). A hidden crop is
+  kept – also in scenes – and Save view, Record, Export and Copy leave it out while hidden. (After opening a
+  scene the crop could not be hidden.)
+- **Merged animation shorter than the take: Hold / Loop / Ping-Pong** – in the Merge window (*When its animation
+  ends*) or later (select it ▸ Model menu ▸ *Merged animation – when it ends*); Ctrl+Z undoes; animated FBX / glTF
+  export keeps it.
+
+## 2.55.3
+- **Save scene keeps the view crop** (and its aspect ratio); it comes back on the same part of the view.
+
+## 2.55.2
+- **Full when paused** works for videos (MP4, MOV …) too – plays at the Proxy size, the stopped frame at full
+  resolution (also B in A|B compare).
+
+## 2.55.1
+- 3D view crop keeps its shape and its place on the picture when the view changes size (Outliner, UV map or
+  Check model opened / closed, the window resized) – it changed its ratio before.
+
+## 2.55.0
+- **Camera animation** (View ▸ Camera animation, **Ctrl+K** keys the view): keys for turn, tilt, distance,
+  target and orthographic on frames; Smooth / Ease in-out / Linear; blue diamonds on the timeline, jump, move,
+  delete. Still models get their own camera timeline (▶ / Space, length, fps); animated models use the
+  animation's timeline. **Moves**: orbit 360 / 180 / 90°, dolly, crane, fly past, reveal. **Record view**
+  writes it (also for still models); scenes keep it.
+- **Precise camera:** Ctrl while dragging / turning the wheel = fine; View ▸ Mouse speed; **Alt+click** makes a
+  point the camera's target; the target shows as a cross while turning (View ▸ Show the camera target);
+  **View ▸ Camera…** (Ctrl+Shift+V) – turn, tilt, distance and target as numbers, *Target to the selection*.
+
+## 2.54.0
+- **Background picture** (3D, View ▸ Background picture): your own picture behind the model – with PBR the HDRI
+  still lights it, without PBR too. Fill / whole picture / stretch, brightness 100–30 %, recent pictures; kept
+  for the next start and in scenes; Save view and Record view have a *Background picture* tick to include it
+  or leave it out (never when transparent).
+
+## 2.53.0
+- **Markers with a length** (both modes): *Length* in the marker window makes a range – a thin bar above the
+  timeline over its frames (like After Effects); overlapping ranges go into thin lanes; hover for frames and
+  name; right-click: *In / Out to this range*.
+- **Clean view (Tab, or the button in the top bar):** only the picture / 3D view; the keys keep working and
+  the timeline comes up at the bottom edge; Tab or Esc brings everything back.
+- **View crop (Crop button, Shift+C):** draw a rectangle on the view (Snip & Sketch style) – outside goes dark,
+  the size is shown; move / resize it, aspect ratios (also the custom one). Used by Export (pictures, sequences,
+  videos), Save view and Record view (3D), and **Ctrl+Shift+C** copies the view or the crop to the clipboard.
+
+## 2.52.1
+- The corner note always says ORTHOGRAPHIC while the view is orthographic – also when it was switched on
+  after going to a camera view (CAMERA 3 · ORTHOGRAPHIC).
+
+## 2.52.0
+- **Lock camera** (View ▸ Lock camera, **Alt+L**): mouse orbit / pan / zoom, F, Ctrl+F, camera views and preset
+  views leave the 3D view alone; Follow waits; the next model opens with the same view. *CAMERA LOCKED* in the
+  corner.
+- Overlays: **custom aspect ratio** as width × height (5760 x 1080, 32:9 or 2.4 – up to 100 : 1) – in the
+  Overlays menu (*Custom ratio…*) and in Overlay settings; for pictures and 3D.
+
+## 2.51.1
+- **ORTHOGRAPHIC** stays in the corner of the 3D view as long as the view is orthographic (Alt+0, Fit …), not
+  only after a preset view or a camera view.
+- Camera views keep perspective / orthographic too: a view kept orthographic comes back so, and the corner says
+  *CAMERA 3 · ORTHOGRAPHIC*.
+
+## 2.51.0
+- **Overlays in 3D** (button next to View, Ctrl+'): centre cross, grid, rule of thirds, golden ratio,
+  diagonals, safe areas and aspect ratio masks over the 3D view – the same settings as for pictures. Rulers and
+  guides stay with pictures.
+- In 3D, **Save session** saves a scene (.exrscene) – a scene holds everything a 3D session did and more.
+  Scenes now also keep the texture map shown, Textures, Grid and Axes.
+
+## 2.50.0
+- **View** button (3D, next to Fit) and **Alt+1 … 7**: Front, Back, Left, Right, Top, Bottom and Isometric
+  views – the camera glides there and switches to **orthographic**; turning the view by hand goes back to
+  perspective (as in Blender). **Alt+0**: orthographic on / off for good. The corner names the view.
+- The camera note (CAMERA 3, FRONT · ORTHOGRAPHIC) sits below the animation info box, so the box no longer
+  jumps when the note comes and goes.
+
+## 2.49.1
+- 3D animation bar: the playback speed (× 1) moved next to the frame rate and Every frame / On 2s, with the
+  other speed settings.
+
+## 2.49.0
+- **Save scene** (top bar, **Ctrl+S** in 3D): the whole 3D scene in one **.exrscene** file – merged
+  characters, simple meshes, moves, Retopo, UVs, baked textures, pivots, locks, hidden objects, camera, take,
+  frame, In / Out, markers and camera views. It opens like any model and comes back exactly so; Ctrl+S then
+  saves into the same file.
+- **Restore transforms** now takes back only the gizmo's Move / Rotate / Scale: an object dropped to the origin
+  stays at 0, 0, 0 with the pivot under its feet, only turned and scaled back – no longer the same as *Back to
+  the file*.
+
+## 2.48.0
+- **Restore transforms** (Model menu, **Alt+B**): takes back only what Move / Rotate / Scale, Drop to origin
+  and Move to 0, 0, 0 did – to the selected objects, or to all; Retopo, UVs, fixes and other changes stay
+  (unlike *Back to the file*). Animated characters too. Ctrl+Z undoes it.
+- **CAMERA 3** in the corner of the 3D view after going to a kept camera view (3), until the camera moves;
+  *CAMERA 3 – kept* after Ctrl+3.
+- Merge: new place **At 0, 0, 0** (its first frame's bottom centre, like Ctrl+B); *Turn it further* is gone –
+  the merged model can be turned afterwards with Rotate (Shift: 15° steps).
+
+## 2.47.0
+- **Animated characters can be moved, turned and scaled** – Move, Rotate, Scale, Drop to origin and Move to
+  0, 0, 0. The whole character (its skeleton) is placed and the animation goes along; it no longer jumps back
+  on the next frame. Scale is the same on all axes. Ctrl+Z undoes; animated FBX / glTF export keeps the place.
+- **Drop to origin for animated models** uses the **first frame**: the bottom centre between the feet goes to
+  0, 0, 0 (motion capture that starts far from the origin).
+- **Settings ▸ Animated:** *Drop animated models to the origin when they open* (off by default).
+- Merged characters: each one can be moved on its own after Merge.
+
+## 2.46.0
+- **Remember** next to Z-up: keeps Z-up (on or off) for the open file – next time it opens already standing
+  the right way. Click again to forget it.
+- Animated model: **Move, Rotate, Scale, Snap, World / Local and Drop to origin are greyed out** while an
+  animated part (or nothing) is selected, and come back as soon as a still object is selected (a simple mesh,
+  a still merged model); W / E / R do nothing there either, with a note.
+
+## 2.45.0
+- **Steps while dragging the gizmo** – hold Shift, Ctrl+Shift or Ctrl (as with the guides for pictures):
+  Move by one grid step / 10 grid steps / a tenth of one, Rotate by 15° / 45° / 1°, Scale by 10 / 50 / 1 %.
+  Works without turning Snap on; the Snap button's steps stay for when no key is held.
+- **Drop to origin** moved before UV map, so UV map and Auto UV sit side by side.
+
+## 2.44.1
+- **Ctrl+F** (3D): frame the selected objects – a simple mesh, a merged character, any object – the camera
+  glides there and keeps its angle (F still frames everything that is shown).
+
+## 2.44.0
+- **Outliner: Shift+Click and Ctrl+Click** select several objects (a range, or one by one) – before, a click
+  selected only the clicked row.
+- **Toolbar tidied (3D):** **Simple meshes** is its own drop-down button next to Model; **Drop to origin** has
+  a button after UV map (still in the Model menu too); **Merge** sits before Export and **Convert folder**
+  after it, in the top bar.
+- **Merged models can be deleted** (Delete): a still one alone; an animated one, after asking, as a whole – all
+  its parts with their animation. The files stay as they are; Ctrl+Z brings it back.
+- README: a section on **camera views** (Ctrl+0 … 9 to keep, 0 … 9 to come back) – how and what for.
+
 ## 2.43.3
 - The Display list's tooltip names both keys: D the next mode, Shift+D the previous one.
 - README: the Retopology part tells what goes wrong with models from ComfyUI and other AI tools and what Retopo

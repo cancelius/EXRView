@@ -35,7 +35,8 @@ except Exception:
 
 ASSIMP_EXTS = {".obj", ".fbx", ".glb", ".gltf", ".stl", ".ply", ".dae", ".3ds"}
 USD_EXTS = {".usd", ".usda", ".usdc", ".usdz"}
-MODEL_EXTS = ASSIMP_EXTS | USD_EXTS
+SCENE_EXT = ".exrscene"
+MODEL_EXTS = ASSIMP_EXTS | USD_EXTS | {SCENE_EXT}
 MAX_TEXTURE = 4096
 LOAD_ANIMATION = True       # False: animated models open still (rest pose, no animation read)
 
@@ -1176,6 +1177,9 @@ def _link_textures_by_name(path, model):
 
 
 def load_model(path):
+    if os.path.splitext(path)[1].lower() == SCENE_EXT:
+        import scene3d
+        return scene3d.load(path)
     t0 = time.perf_counter()
     model = Model(path)
     ext = os.path.splitext(path)[1].lower()

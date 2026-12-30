@@ -99,6 +99,23 @@ def checker_image(cells=None, size=None):
 AXIS_COLORS = [(0.90, 0.27, 0.27), (0.47, 0.80, 0.24), (0.27, 0.51, 0.95)]   # X, Y, Z
 
 
+PIC_VERT = """
+#version 120
+attribute vec2 aPos;
+attribute vec2 aUV;
+varying vec2 vUV;
+void main() { vUV = aUV; gl_Position = vec4(aPos, 0.9999, 1.0); }
+"""
+
+PIC_FRAG = """
+#version 120
+uniform sampler2D tex;
+uniform float dim;
+varying vec2 vUV;
+void main() { gl_FragColor = vec4(texture2D(tex, vUV).rgb * dim, 1.0); }
+"""
+
+
 def _compile(src, kind):
     sh = GL.glCreateShader(kind)
     GL.glShaderSource(sh, src)
@@ -116,6 +133,16 @@ def _perspective(fovy, aspect, near, far):
     m[2, 2] = (far + near) / (near - far)
     m[2, 3] = 2 * far * near / (near - far)
     m[3, 2] = -1
+    return m
+
+
+def _ortho(half_h, aspect, near, far):
+    m = np.zeros((4, 4), np.float32)
+    m[0, 0] = 1.0 / (half_h * aspect)
+    m[1, 1] = 1.0 / half_h
+    m[2, 2] = -2.0 / (far - near)
+    m[2, 3] = -(far + near) / (far - near)
+    m[3, 3] = 1.0
     return m
 
 
@@ -166,6 +193,14 @@ class ModelRenderer:
         self.collision_lines = None     # (n, 2, 3) float32 edges of the collision shapes (model space) or None
         self.grid_label = ""
         self.z_up = False
+        self.bg_pic = None                 # background picture (H, W, 4 uint8, top row first) or None
+        self.bg_pic_mode = "fill"          # fill (cover, cut) / fit (whole picture, bars) / stretch
+        self.bg_pic_dim = 1.0              # 0..1: darker, so the model stands out
+        self._bg_pic_tex = None
+        self._bg_pic_dirty = False
+        self.cam_locked = False            # View ▸ Lock camera: the mouse and the view keys leave it alone
+        self.ortho = False                 # orthographic camera (View menu); ortho_auto: a preset view turned it on
+        self.ortho_auto = False
         self.yaw, self.pitch, self.dist = math.radians(35), math.radians(20), 5.0
         self.target = np.zeros(3)
         self.radius = 1.0
@@ -235,6 +270,58 @@ class ModelRenderer:
         GL.glDisable(GL.GL_POLYGON_OFFSET_FILL)
         GL.glDepthFunc(GL.GL_LESS)
         GL.glDepthMask(GL.GL_TRUE)
+        GL.glDisable(GL.GL_BLEND)
+        GL.glUniform1f(loc("alpha"), 1.0)
+        GL.glEnableVertexAttribArray(0)
+
+    FACE_SEL_COLOR = (0.15, 0.85, 1.0)
+
+    def _draw_face_sel(self, loc):
+        """Faces picked in the UV panel: cyan on the model (faint through it), with their edges."""
+        m = self.model
+        parts = []
+        for k, tri in (self.face_sel or {}).items():
+            if k >= len(m.meshes) or k in self.hidden or not len(tri):
+                continue
+            me = m.meshes[k]
+            T = me.indices.reshape(-1, 3)
+            tri = tri[tri < len(T)]
+            parts.append(np.asarray(me.positions, np.float32)[T[tri]].reshape(-1, 3))
+        if not parts:
+            return
+        a = np.ascontiguousarray(np.concatenate(parts), np.float32)
+        if getattr(self, "_fs_vbo", None) is None:
+            self._fs_vbo = GL.glGenBuffers(1)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._fs_vbo)
+        GL.glBufferData(GL.GL_ARRAY_BUFFER, a.nbytes, ctypes.c_void_p(a.ctypes.data), GL.GL_DYNAMIC_DRAW)
+        GL.glUniform1i(loc("mode"), 2)
+        GL.glUniform1i(loc("hasTex"), 0)
+        GL.glDisableVertexAttribArray(1)
+        GL.glDisableVertexAttribArray(2)
+        GL.glVertexAttrib3f(1, 0.0, 1.0, 0.0)
+        GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, 0)
+        GL.glVertexAttribPointer(0, 3, GL.GL_FLOAT, False, 0, ctypes.c_void_p(0))
+        GL.glEnable(GL.GL_BLEND)
+        GL.glBlendFuncSeparate(GL.GL_SRC_ALPHA, GL.GL_ONE_MINUS_SRC_ALPHA, GL.GL_ONE, GL.GL_ONE_MINUS_SRC_ALPHA)
+        GL.glDepthMask(GL.GL_FALSE)
+        GL.glEnable(GL.GL_POLYGON_OFFSET_FILL)
+        GL.glPolygonOffset(-1.5, -4.0)
+        GL.glUniform3f(loc("color"), *self.FACE_SEL_COLOR)
+        for depth, al in ((False, 0.15), (True, 0.55)):
+            (GL.glEnable if depth else GL.glDisable)(GL.GL_DEPTH_TEST)
+            GL.glDepthFunc(GL.GL_LEQUAL)
+            GL.glUniform1f(loc("alpha"), al)
+            GL.glDrawArrays(GL.GL_TRIANGLES, 0, len(a))
+        GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_LINE)
+        GL.glLineWidth(1.5)
+        GL.glUniform1f(loc("alpha"), 0.9)
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, len(a))
+        GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
+        GL.glLineWidth(1.0)
+        GL.glDisable(GL.GL_POLYGON_OFFSET_FILL)
+        GL.glDepthFunc(GL.GL_LESS)
+        GL.glDepthMask(GL.GL_TRUE)
+        GL.glEnable(GL.GL_DEPTH_TEST)
         GL.glDisable(GL.GL_BLEND)
         GL.glUniform1f(loc("alpha"), 1.0)
         GL.glEnableVertexAttribArray(0)
@@ -490,6 +577,7 @@ class ModelRenderer:
                         j = int(np.flatnonzero(hit)[np.argmin(tt[hit])])
                         best, best_t = k, tmin
                         best_tri = P[T[j]].astype(np.float64)
+                        self.last_hit_tri = s + j          # the triangle's index in its mesh
         if best is None:
             return None
         return best, o + d * best_t, best_tri
@@ -626,6 +714,18 @@ class ModelRenderer:
         w = (self.model_matrix() @ c.T).T[:, :3]
         return w.min(axis=0), w.max(axis=0)
 
+    def bounds_of(self, idx):
+        """World bounds of some meshes (as they stand now – moved, posed); None if none has points."""
+        m = self.model
+        pts = [m.meshes[k].positions for k in idx if k < len(m.meshes) and len(m.meshes[k].positions)]
+        if not pts:
+            return None
+        lo = np.min([s.min(0) for s in pts], axis=0)
+        hi = np.max([s.max(0) for s in pts], axis=0)
+        c = np.array([[x, y, z, 1] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])], np.float32)
+        w = (self.model_matrix() @ c.T).T[:, :3]
+        return w.min(axis=0), w.max(axis=0)
+
     def fit(self):
         if self.model is None:
             return
@@ -649,6 +749,8 @@ class ModelRenderer:
 
     # ---------- camera ----------
     def orbit(self, dx, dy):
+        if self.ortho and self.ortho_auto:          # turned away from a Front / Top … view: perspective again
+            self.ortho = self.ortho_auto = False
         self.yaw -= dx * 0.008
         self.pitch = max(-1.55, min(1.55, self.pitch + dy * 0.008))
 
@@ -682,6 +784,36 @@ class ModelRenderer:
         if c[3] <= 1e-9:
             return None
         return (c[0] / c[3] * 0.5 + 0.5) * W, (1 - (c[1] / c[3] * 0.5 + 0.5)) * H
+
+    def paint_cam_note(self, painter, y):
+        """The camera note (CAMERA 3, FRONT · ORTHOGRAPHIC) at y – below the other notes and the info box, so
+        those don't jump when it comes and goes."""
+        # the camera note, with ORTHOGRAPHIC added or taken out as the view is now (it may change meanwhile)
+        cn = (getattr(self, "cam_note", "") or "").replace("  ·  ORTHOGRAPHIC", "")
+        if self.ortho:
+            if not cn:
+                cn = "ORTHOGRAPHIC"
+            elif "  –  kept" in cn:
+                cn = cn.replace("  –  kept", "  ·  ORTHOGRAPHIC  –  kept")
+            else:
+                cn += "  ·  ORTHOGRAPHIC"
+        notes = ([("CAMERA LOCKED  –  Alt+L", True)] if self.cam_locked else []) + ([(cn, False)] if cn else [])
+        if not notes:
+            return
+        from PySide6 import QtCore, QtGui
+        f = QtGui.QFont(painter.font())
+        f.setBold(True)
+        f.setPointSizeF(9)
+        painter.setFont(f)
+        fm = QtGui.QFontMetrics(f)
+        for txt, lock in notes:
+            r = QtCore.QRectF(10, y, fm.horizontalAdvance(txt) + 16, fm.height() + 8)
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(QtGui.QColor(140, 60, 20, 220) if lock else QtGui.QColor(30, 70, 120, 210))
+            painter.drawRoundedRect(r, 4, 4)
+            painter.setPen(QtGui.QColor(255, 220, 180) if lock else QtGui.QColor(200, 225, 255))
+            painter.drawText(r, QtCore.Qt.AlignCenter, txt)
+            y += r.height() + 4
 
     def _paint_box_sizes(self, painter, dpr):
         """In the bounding box modes: width / height / depth along X, Y, Z next to the box edges
@@ -889,6 +1021,87 @@ class ModelRenderer:
         painter.setBrush(QtCore.Qt.NoBrush)
         painter.setFont(f0)
 
+    def _paint_notes3d(self, painter, dpr, w, h):
+        """Notes on the model: yellow notes with a pointer to their point / object; frame notes in the corner."""
+        from PySide6 import QtCore, QtGui
+        fn = getattr(self, "notes3d_fn", None)
+        items = fn() if fn else []
+        if not items:
+            return
+        W, H = float(w), float(h)                         # logical pixels (the overlay painter)
+        f0 = painter.font()
+        f = QtGui.QFont(f0)
+        f.setBold(False)
+        f.setPointSizeF(9.0)
+        fb = QtGui.QFont(f)
+        fb.setBold(True)
+        fm, fmb = QtGui.QFontMetrics(f), QtGui.QFontMetrics(fb)
+        maxw = 240
+        boxes = []                                         # placed boxes, so notes do not cover each other
+
+        def box(x, y, head, text, done):
+            tr = fm.boundingRect(QtCore.QRect(0, 0, maxw - 16, 2000), QtCore.Qt.TextWordWrap, text)
+            bw = max(tr.width(), fmb.horizontalAdvance(head)) + 16
+            bw = min(maxw, bw)
+            bh = tr.height() + fmb.height() + 10
+            return QtCore.QRectF(x, y, bw, bh)
+
+        def draw(rect, head, text, done):
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.setBrush(QtGui.QColor(0, 0, 0, 90))
+            painter.drawRoundedRect(rect.translated(2, 2), 4, 4)
+            painter.setBrush(QtGui.QColor(255, 216, 74, 130 if done else 240))
+            painter.drawRoundedRect(rect, 4, 4)
+            painter.setFont(fb)
+            painter.setPen(QtGui.QColor(70, 55, 0))
+            painter.drawText(rect.adjusted(8, 4, -8, 0), QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop,
+                             fmb.elidedText(head, QtCore.Qt.ElideRight, int(rect.width() - 16)))
+            painter.setFont(f)
+            painter.setPen(QtGui.QColor(25, 20, 0))
+            painter.drawText(rect.adjusted(8, 4 + fmb.height() + 1, -8, -4), QtCore.Qt.TextWordWrap, text)
+
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        cf = getattr(self, "corner_top_fn", None)
+        y_corner = float(cf()) if cf else 10.0
+        for kind, anchor, head, text, done in items:
+            if kind == "frame":                           # the frame's notes: top-right, like the sequence notes
+                rect = box(0, 0, head, text, done)
+                rect.moveTo(W - rect.width() - 12, y_corner)
+                draw(rect, head, text, done)
+                y_corner += rect.height() + 6
+                continue
+            s_ = self._project(anchor)
+            if not s_:
+                continue
+            ax, ay = s_[0] / dpr, s_[1] / dpr
+            if not (-50 <= ax <= W + 50 and -50 <= ay <= H + 50):
+                continue
+            rect = box(ax + 36, ay - 64, head, text, done)
+            if rect.right() > W - 6:                       # no room on the right: the note goes left
+                rect.moveRight(ax - 36)
+            rect.moveTop(max(6.0, min(rect.top(), H - rect.height() - 6)))
+            for _ in range(12):                             # step down past notes already drawn
+                hit = next((b_ for b_ in boxes if b_.adjusted(-4, -4, 4, 4).intersects(rect)), None)
+                if hit is None:
+                    break
+                rect.moveTop(hit.bottom() + 6)
+            boxes.append(rect)
+            tip = QtCore.QPointF(rect.left() if rect.left() > ax else rect.right(), rect.top() + rect.height() / 2)
+            col = QtGui.QColor(255, 216, 74, 150 if done else 255)
+            painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 160), 4, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+            painter.drawLine(QtCore.QPointF(ax, ay), tip)
+            painter.setPen(QtGui.QPen(col, 2, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+            painter.drawLine(QtCore.QPointF(ax, ay), tip)
+            painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 200), 2))
+            painter.setBrush(col)
+            if kind == "point":
+                painter.drawEllipse(QtCore.QPointF(ax, ay), 4.5, 4.5)
+            else:                                          # an object: a small diamond on its top
+                painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(ax, ay - 6), QtCore.QPointF(ax + 6, ay),
+                                                     QtCore.QPointF(ax, ay + 6), QtCore.QPointF(ax - 6, ay)]))
+            draw(rect, head, text, done)
+        painter.setFont(f0)
+
     def _paint_pivots(self, painter, dpr):
         """Small X / Y / Z tripods at the pivots (model space points)."""
         from PySide6 import QtCore, QtGui
@@ -1021,6 +1234,7 @@ class ModelRenderer:
         self._paint_box_sizes(painter, dpr)
         self._paint_selection_label(painter, w, h, dpr)
         self._paint_pivots(painter, dpr)
+        self._paint_notes3d(painter, dpr, w, h)
         if self.overlay_cb:
             self.overlay_cb(painter, dpr)
         notes = []
@@ -1028,6 +1242,12 @@ class ModelRenderer:
         self.frozen_rect = None
         if getattr(self, "frozen_note", ""):
             notes.append(self.frozen_note)
+        cn = getattr(self, "cam_note", "")
+        if cn:                                 # "CAMERA 3": shown until the camera moves
+            st = getattr(self, "cam_note_state", None)
+            now = (self.yaw, self.pitch, self.dist, *np.asarray(self.target, np.float64))
+            if st is not None and max(abs(a_ - b_) for a_, b_ in zip(st, now)) > 1e-6 * max(1.0, abs(self.dist)):
+                self.cam_note = cn = ""                # drawn by paint_cam_note, below the info box
         if self.showing_picture():           # warn: this is not what the model really looks like
             import os
             notes.append(f"TEMPORARY PICTURE: {os.path.basename(self.picture_name())}"
@@ -1047,11 +1267,14 @@ class ModelRenderer:
             y = 10
             for txt in notes:
                 frozen = txt == getattr(self, "frozen_note", None)
+                camn = txt == cn and bool(cn)
                 r = QtCore.QRectF(10, y, fm.horizontalAdvance(txt) + 16, fm.height() + (14 if frozen else 8))
                 painter.setPen(QtCore.Qt.NoPen)
-                painter.setBrush(QtGui.QColor(120, 40, 20, 220) if frozen else QtGui.QColor(0, 0, 0, 170))
+                painter.setBrush(QtGui.QColor(120, 40, 20, 220) if frozen else
+                                 QtGui.QColor(30, 70, 120, 210) if camn else QtGui.QColor(0, 0, 0, 170))
                 painter.drawRoundedRect(r, 4, 4)
-                painter.setPen(QtGui.QColor(255, 225, 190) if frozen else QtGui.QColor(230, 170, 60))
+                painter.setPen(QtGui.QColor(255, 225, 190) if frozen else
+                               QtGui.QColor(200, 225, 255) if camn else QtGui.QColor(230, 170, 60))
                 painter.drawText(r, QtCore.Qt.AlignCenter, txt)
                 if frozen:
                     self.frozen_rect = (r.right() + 8, r.top(), r.height())
@@ -1109,6 +1332,74 @@ class ModelRenderer:
         if not GL.glGetProgramiv(p, GL.GL_LINK_STATUS):
             raise RuntimeError(GL.glGetProgramInfoLog(p).decode(errors="replace"))
         self.prog = p
+
+    def set_bg_picture(self, rgba):
+        """Your own picture behind the model (None: none)."""
+        self.bg_pic = None if rgba is None else np.ascontiguousarray(rgba, np.uint8)
+        self._bg_pic_dirty = True
+
+    def _draw_bg_picture(self, W, H):
+        if getattr(self, "_pic_prog", None) is None:
+            pp = GL.glCreateProgram()
+            GL.glAttachShader(pp, _compile(PIC_VERT, GL.GL_VERTEX_SHADER))
+            GL.glAttachShader(pp, _compile(PIC_FRAG, GL.GL_FRAGMENT_SHADER))
+            GL.glBindAttribLocation(pp, 0, "aPos")
+            GL.glBindAttribLocation(pp, 3, "aUV")
+            GL.glLinkProgram(pp)
+            if not GL.glGetProgramiv(pp, GL.GL_LINK_STATUS):
+                raise RuntimeError(GL.glGetProgramInfoLog(pp).decode(errors="replace"))
+            self._pic_prog = pp
+            self._pic_vbo = GL.glGenBuffers(1)
+        if self._bg_pic_tex is None:
+            self._bg_pic_tex = GL.glGenTextures(1)
+            self._bg_pic_dirty = True
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self._bg_pic_tex)
+        if self._bg_pic_dirty:
+            img = self.bg_pic
+            h, w = img.shape[:2]
+            GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, img)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+            GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+            self._bg_pic_dirty = False
+        ih, iw = self.bg_pic.shape[:2]
+        va, ia = W / max(1.0, H), iw / max(1.0, ih)
+        sx = sy = 1.0                                     # the quad in NDC
+        u0, v0, u1, v1 = 0.0, 0.0, 1.0, 1.0
+        if self.bg_pic_mode == "fit":
+            if ia > va:
+                sy = va / ia
+            else:
+                sx = ia / va
+        elif self.bg_pic_mode == "fill":
+            if ia > va:
+                k = va / ia
+                u0, u1 = 0.5 - k / 2, 0.5 + k / 2
+            else:
+                k = ia / va
+                v0, v1 = 0.5 - k / 2, 0.5 + k / 2
+        # the first row of the picture is its top: v = 0 at the top of the quad
+        q = np.array([-sx, -sy, u0, v1, sx, -sy, u1, v1, -sx, sy, u0, v0, sx, sy, u1, v0], np.float32)
+        GL.glDisable(GL.GL_DEPTH_TEST)
+        GL.glDepthMask(GL.GL_FALSE)
+        GL.glUseProgram(self._pic_prog)
+        GL.glUniform1i(GL.glGetUniformLocation(self._pic_prog, "tex"), 0)
+        GL.glUniform1f(GL.glGetUniformLocation(self._pic_prog, "dim"), float(self.bg_pic_dim))
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, self._pic_vbo)
+        GL.glBufferData(GL.GL_ARRAY_BUFFER, q.nbytes, q, GL.GL_DYNAMIC_DRAW)
+        GL.glEnableVertexAttribArray(0)
+        GL.glVertexAttribPointer(0, 2, GL.GL_FLOAT, False, 16, ctypes.c_void_p(0))
+        GL.glEnableVertexAttribArray(3)
+        GL.glVertexAttribPointer(3, 2, GL.GL_FLOAT, False, 16, ctypes.c_void_p(8))
+        GL.glDrawArrays(GL.GL_TRIANGLE_STRIP, 0, 4)
+        GL.glDisableVertexAttribArray(3)
+        GL.glDepthMask(GL.GL_TRUE)
+        GL.glEnable(GL.GL_DEPTH_TEST)
+        GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
 
     @staticmethod
     def _vbo(arr, target=GL.GL_ARRAY_BUFFER):
@@ -1307,7 +1598,12 @@ class ModelRenderer:
                 for lo, hi in boxes]                      # 0 when the camera is inside that box
         gap = min(gaps)
         near = max(min(gap * 0.5, self.dist * 0.5) if gap > 0 else self.dist * 0.02, far * 2e-5, 1e-7)
-        proj = _perspective(self.FOV, W / max(1.0, H), near, far)
+        proj_p = _perspective(self.FOV, W / max(1.0, H), near, far)
+        if self.ortho:                                    # the same framing as the perspective at the target
+            half = self.dist * math.tan(math.radians(self.FOV) / 2)
+            proj = _ortho(half, W / max(1.0, H), d_w - R_w * 1.5 - self.dist, far + R_w)
+        else:
+            proj = proj_p
         view = self._view()
         mv = (view @ self.model_matrix()).astype(np.float32)
         mvp = (proj @ mv).astype(np.float32)
@@ -1338,9 +1634,15 @@ class ModelRenderer:
         hid = self.hidden
         vis = [g for k, g in enumerate(self.gpu) if k not in hid] if hid else self.gpu
         use_pbr = self.pbr_on() and self.display in (0, 1, 6)
-        if use_pbr and self.pbr.show_bg:
+        if self.bg_pic is not None:                       # your own picture behind the model (the HDRI still lights)
             try:
-                self.pbr.draw_background(proj, view)
+                self._draw_bg_picture(W, H)
+            except Exception as ex:                       # noqa: BLE001
+                self.bg_pic_error = str(ex)
+            GL.glUseProgram(p)
+        elif use_pbr and self.pbr.show_bg:
+            try:
+                self.pbr.draw_background(proj_p, view)   # the HDRI around: always a perspective
             except Exception as ex:                       # noqa: BLE001
                 self.pbr.error = str(ex)
             GL.glUseProgram(p)
@@ -1455,6 +1757,9 @@ class ModelRenderer:
             import pbr as _pbr
             _pbr.draw_ground(self.pbr, self, mvp_grid)
             GL.glUseProgram(p)
+
+        if getattr(self, "face_sel", None):
+            self._draw_face_sel(loc)
 
         if self.check_hl or self._check_gpu:
             self._draw_check(loc)

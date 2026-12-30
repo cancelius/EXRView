@@ -20,7 +20,7 @@ def _quat_ok(q):
     return (q / n) if n > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0])
 
 
-def write(path, model, objs, z_up, mpu, binary=True, takes=None):
+def write(path, model, objs, z_up, mpu, binary=True, takes=None, keep_time=False):
     """takes: None = every take whole; or [(take index, t0, t1)] (seconds) – e.g. the current take's In – Out."""
     sk = model.skeleton
     folder = os.path.dirname(path)
@@ -177,7 +177,7 @@ def write(path, model, objs, z_up, mpu, binary=True, takes=None):
                             ends.append(anim3d._slerp(tt, vv, te))
                         else:
                             ends.append(anim3d._interp(tt, vv, te))
-                    tt = np.concatenate([[lo], tt[inside], [hi]]) - lo
+                    tt = np.concatenate([[lo], tt[inside], [hi]]) - (0.0 if keep_time else lo)
                     vv = np.concatenate([[ends[0]], vv[inside], [ends[1]]])
                 if path_ == "rotation":
                     vv = vv / np.maximum(np.linalg.norm(vv, axis=1, keepdims=True), 1e-12)

@@ -19,7 +19,7 @@ ARRAY_TYPES = {"Vertices": "d", "Normals": "d", "UV": "d", "Weights": "d", "Tran
 INT32_FIELDS = {"Version", "FBXHeaderVersion", "FBXVersion", "GeometryVersion", "Count", "TypedIndex", "MultiLayer",
                 "NbPoseNodes", "KeyVer", "EncryptionType", "Year", "Month", "Day", "Hour",
                 "Minute", "Second", "Millisecond"}
-INT64_FIELDS = {"RootNode", "Node"}
+INT64_FIELDS = {"RootNode", "Node", "LocalTime", "ReferenceTime"}
 DOUBLE_FIELDS = {"Default", "Link_DeformAcuracy"}
 BOOL_FIELDS = {"Shading"}
 P_INT = {"int", "Integer", "enum", "bool", "Bool", "Visibility Inheritance"}

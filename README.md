@@ -12,7 +12,7 @@ EXR View has **two modes**, chosen by what you open:
   sequence, with a timeline. See [Sequences and images](#sequences-and-images).
 - **3D models** – OBJ, FBX, glTF / GLB, USD and more, including animated characters. See [3D models](#3d-models).
   This is a **viewer with a few useful tools** (checks, one-click Retopo, Auto UV, Bake, LODs, simple meshes,
-  merging models, export) –
+  merging models, notes, scenes, a camera animation that goes to Unreal / Blender / 3ds Max, export) –
   not a 3D program and no match for 3ds Max, Blender or Maya: it does not model, rig or animate.
 
 A few tools work in both: the performance panel, the work time tracker, appearance and settings – see
@@ -36,7 +36,7 @@ The main goal is fast, smooth review:
 - [Requirements](#requirements) · [Installation](#installation) · [Getting started](#getting-started)
 - [Sequences and images](#sequences-and-images) – opening, viewing, playback, checking renders, review,
   colour, export, textures and files, controls and details
-- [3D models](#3d-models) – viewing, animated models, objects and pivots, Check model, UV map, Retopology,
+- [3D models](#3d-models) – viewing, notes, camera animation and a shot to Blender / Unreal / 3ds Max, animated models, objects and pivots, Check model, UV map, Retopology,
   Auto UV and Bake, textures, LODs and collision, export, previews and turntables
 - [Tools for both modes](#tools-for-both-modes)
 - [Troubleshooting](#troubleshooting) · [How it works](#how-it-works-for-developers) ·
@@ -146,13 +146,17 @@ If you move the folder later, run `install.bat` again.
   (1/8 of an 8K frame is about 1K – 64× less RAM).
 - Pixel values under the cursor (true linear values).
 - **Full when paused** (next to Proxy, off by default): plays at the proxy size and reads the frame again at
-  full resolution as soon as you stop – smooth playback and full detail for checking (A and B in A|B compare).
+  full resolution as soon as you stop – smooth playback and full detail for checking (A and B in A|B compare;
+  image sequences and videos).
 
 ### Playback and timeline
 
 - Timeline with cache status: green frames are in RAM, yellow frames are loading.
 - **Left-drag on the image scrubs** the sequence. Scrubbing is endless: the cursor wraps
   around at the window edge.
+- **Shift while dragging on the timeline** snaps the playhead to the nearest In / Out, marker (and the end of a
+  range marker), note, bad or missing frame, NaN / firefly frame, camera key or the first / last frame – as in
+  editing programs; a small label says what it snapped to. Works on the 3D animation bar too.
 - Playback forward and backward, with **Loop / Ping-Pong / Once** modes and adjustable FPS.
 - **Stepped playback** (next to FPS): *On 2s* (every frame held for two – 24 fps gives 12 drawings a second),
   *On 3s*, *12 fps look* or *8 fps look* – the look of hand-drawn animation at the natural speed. The list turns
@@ -163,8 +167,21 @@ If you move the folder later, run `install.bat` again.
   Right-click **In** or **Out** clears just that one; **Alt+X** or **✕** plays the whole sequence again.
 - **Timeline markers:** right-click the timeline (or Ctrl+M) to put a marker on a frame, with a
   name and colour; frame numbers, colours and names can each be shown or hidden. Alt+← / → jump
-  between markers; double-click a marker to edit it. Saved in session files; a newly opened
-  sequence starts without markers.
+  between markers; double-click a marker to edit it. A marker can have a **length** (Length in its window,
+  like After Effects): it is drawn as a thin bar above the timeline over all its frames – a shot, a take, a
+  part to fix; overlapping ones go into thin lanes one above the other. Hover a bar for its frames and
+  name; right-click it for *In / Out to this range*. The same in 3D for animations. Saved in session files; a
+  newly opened sequence starts without markers.
+- **Clean view (Tab):** only the picture – every bar, panel and the status line hidden, the keys and the
+  mouse keep working; move the mouse to the bottom edge and the timeline comes up. Tab or Esc brings
+  everything back (also the *Clean view* button in the top bar). The same in 3D.
+- **View crop (Crop button, Shift+C):** draw a rectangle on the picture (or the 3D view) – outside it goes
+  dark, its size in pixels is written above it; drag inside to move it, its sides or corners to resize;
+  the arrow sets an aspect ratio (16:9, 2.39 : 1, the custom one …), how dark the outside is (slider), Copy and
+  Clear. Shift+C or Esc when done –
+  the crop stays (dashed); a click on Crop hides / shows it (kept while hidden). On pictures it sits on the picture (it follows zoom and pan). **Export** (pictures,
+  sequences, videos – *Only the view crop*), **Save view** and **Record view** (3D) can keep only that part,
+  and **Ctrl+Shift+C** copies the view (the crop, when there is one) to the clipboard.
 - **Freeze (Shift+F):** the picture stays on the current frame while the timeline, playback
   and sound go on – also for videos. In A|B compare, **Freeze A** / **Freeze B** hold one side
   while the other keeps playing; a blue note in the corner shows what is frozen.
@@ -310,11 +327,14 @@ If you move the folder later, run `install.bat` again.
 | Ctrl + E | Export images |
 | F2 | Rename files (sequence or current file) |
 | Shift + F | Freeze the picture (A) on the current frame |
-| I / O | Set In / Out – play only part of the sequence |
+| I / O | Set In / Out – play only part of the sequence (Alt+I / Alt+O work too; in 3D: Alt+I / Alt+O, O is the Outliner) |
 | Ctrl + Alt + O | Replace A – other files, same look |
 | Ctrl + M | Add / edit a marker at the current frame |
 | Alt + ← / Alt + → | Previous / next marker |
 | Ctrl + ' | Overlays on / off |
+| Tab | Clean view: only the picture / 3D view (Tab or Esc: back) |
+| Shift + C | Draw / change the view crop |
+| Ctrl + Shift + C | Copy the view (or the crop) to the clipboard |
 | Ctrl + R | Rulers |
 | Ctrl + ; | Show / hide guides |
 | Guides button | Coloured while guides are shown; a click hides / shows them (no guides yet: shows the rulers); its arrow: rulers, lock, colour, new guide, clear |
@@ -528,6 +548,12 @@ values come from. The A / B names sit in the corners, away from the middle of th
 **Make B the main sequence** (Compare menu) makes B drive the timeline instead: its frame
 numbers, length and checks. **Close B** stops comparing.
 
+**Export the compare:** with B open, **Export** has *Compare – the A|B compare as shown*: what the view shows –
+the wipe with its line where it is (and its angle), side by side (a picture twice as wide) or the difference (with
+its strength) – with the A / B names, into pictures or a video, with the burn-in and sound as usual. The names keep
+off the edge the burn-in is on. **A / B names at the bottom** (Compare menu) moves the names to the bottom corners,
+e.g. when the pictures have their own burn-in at the top.
+
 ### Overlays, rulers and guides
 
 Click **Overlays** (Ctrl+') to show the overlays; the arrow next to it picks which:
@@ -696,7 +722,17 @@ At a glance:
 | Left-drag | Orbit |
 | Middle-drag / Alt + left-drag / Shift + left-drag | Pan |
 | Mouse wheel | Zoom |
-| Double-click / F | Frame the model |
+| Double-click / F | Frame the model (all that is shown) |
+| Ctrl + F | Frame the selected objects (the camera keeps its angle) |
+| Alt + 1 … 7 | Front, Back, Left, Right, Top, Bottom, Isometric view (orthographic; turning the view goes back to perspective) |
+| Alt + 0 | Perspective / orthographic |
+| Ctrl + K | Key the camera at this frame (camera animation) |
+| Ctrl + Alt + K | Delete the camera key at this frame |
+| Ctrl + Shift + V | Camera window: turn, tilt, distance, target as numbers |
+| Ctrl + drag / wheel | Fine camera moves (5× slower) |
+| Shift + wheel | The lens (zoom): focal length / field of view, the camera stays |
+| Alt + click | That point of the model becomes the camera's target |
+| Alt + L | Lock camera: the mouse, F, camera views and the preset views leave the view alone (CAMERA LOCKED in the corner) |
 | Q / W / E / R | Select / Move / Rotate / Scale (gizmo in the view) |
 | K | Measure lengths and areas; again: hide / show (Enter / Esc ends, Backspace takes a point back, Ctrl+C copies as text) |
 | D | Display mode: Shaded, Shaded + Wire, Wireframe, Normals, X-Ray (see-through faces with the model's edges), Bounding box, Shaded + Bounding box (with the size along X / Y / Z in the units in use) |
@@ -708,7 +744,7 @@ At a glance:
 | 0 … 9 | Back to a kept camera view (also on the numpad) |
 | Ctrl + Shift + I | Merge another model into the open one |
 | Shift + A | Add a simple mesh (box; the Model menu has the others) |
-| Delete | Delete the selected simple meshes |
+| Delete | Delete the selected simple meshes or merged models |
 | Double-click a simple mesh | Its sizes |
 | F2 | 3D: rename the selected object (also right-click ▸ Rename… in the Outliner) |
 | Shift + right-drag | Turn the HDRI around the model (PBR) |
@@ -716,15 +752,18 @@ At a glance:
 | Colour (button) | The model's colour where no texture is shown: material colour, greys, clay, blue-grey or any other |
 | Texture list (next to Textures, PBR off) | Show the model with another of its maps: Base colour, Normal, Roughness / Metallic, Occlusion, Emissive ... The glTF Roughness / Metallic map can also be shown one channel at a time: Roughness (G), Metallic (B) |
 | X | Coloured X / Y / Z world axes at 0, 0, 0 on or off (labelled *World 0, 0, 0*; the pivot has its own small axes, labelled *Pivot*, joined to 0, 0, 0 by a dashed line when apart, with its distance from 0, 0, 0 along X / Y / Z; the small axes in the bottom-left corner are always shown) |
-| U | Z-up: stand up models that use Z as up (e.g. from 3ds Max) |
+| U | Z-up: stand up models that use Z as up (e.g. from 3ds Max); **Remember** next to it keeps Z-up (on or off) for that file, so it opens the right way next time |
 | P | Show / hide the pivots (in 3D; with images P is the 360° view) |
 | Shift + P | Pivot on any of the 27 points of the bounding box (corners, edge middles, face centres, centre) |
 | Insert | Move / turn the pivot by hand: the Move gizmo moves only the pivot, Rotate turns its axes; Shift+click on the model puts the pivot on that point |
+| Shift / Ctrl+Shift / Ctrl while dragging the gizmo | Steps: grid step / 10 grid steps / a tenth (Move), 15° / 45° / 1° (Rotate), 10 / 50 / 1 % (Scale) |
 | V | Snap vertex on / off: moving with the gizmo, the pivot sticks to a vertex near the cursor (other objects' vertices when moving objects) |
 | O | Outliner on the left: a tree of the objects (show / hide, select; click empty space to select none) with their LOD levels under them (in 3D; with images O is the out point) |
 | Click / Ctrl + click | Select an object / add or remove one (click an empty place to clear) |
 | Ctrl + Z | Undo a pivot or move change |
 | Ctrl + B | Drop to origin: pivot to the bottom, move to 0, 0, 0, reset transforms (selected objects, or the whole model) |
+| Alt + B | Restore transforms: take back only the gizmo's Move / Rotate / Scale (a dropped object stays at 0, 0, 0) – Retopo, UVs, fixes and other changes stay |
+| Ctrl + S | Save scene (.exrscene) – again into the same file once it is a scene |
 | Ctrl + E | Export the model (FBX, OBJ, GLB / glTF, USD / USDZ) – Export everywhere, as with images |
 | Ctrl + Shift + E | Save the 3D view as an image |
 | Ctrl + Shift + U | Performance panel: RAM, CPU, GPU, disk (📊 in the status bar) |
@@ -801,6 +840,204 @@ with a built-in FBX reader, which also reads textures embedded in the FBX.
 **Settings** in 3D: the background colour, the largest texture size (2048 – 16384 px; bigger maps are made
 smaller when a model opens) and how much room the saved model checks may take (with Clear saved checks).
 
+### Overlays in 3D
+
+The **Overlays** button (3D bar, next to View; Ctrl+') shows the same overlays as for pictures over the 3D
+view: centre cross, grid, rule of thirds, golden ratio, diagonals, safe areas and an aspect ratio mask
+(16:9, 2.39 : 1 … or **Custom ratio…**: any width × height, e.g. 5760 x 1080 for a projection, 32:9, or 2.4)
+– for framing Save view, turntables and recordings. The custom ratio is the same for pictures and 3D. The arrow chooses them; *Overlay
+settings…* sets rows / columns, safe area sizes, colour and opacity (shared with pictures). Rulers and guides
+are for pictures only. Overlays are only shown on screen – never saved into pictures or videos.
+
+### Notes in 3D
+
+**Notes** (3D toolbar, N; Alt+N hides / shows them) – review comments on the model, for yourself or for
+colleagues: write the note, then choose where it goes – **On a point…** (click the model: a yellow note with a
+pointer to that spot, which follows the object when it is moved or animated), **On the selected object** (the
+pointer goes to the top of the object) or **On this frame** of an animation (a yellow mark on the timeline and the
+note in the corner while that frame is shown). The Notes window lists them all: click one to select its object or
+go to its frame, double-click *Where* to turn the view to it, tick **Done** when it is fixed; a selected
+note's text comes into the box at the top – what you type there is saved into it, and the buttons become
+*Move to …* (the frame shown, the selected object or a new point; **New note** writes a new one);
+**Copy all** / **Save…** as text or a table. They are kept in a small file beside the model
+(*name*.notes3d.json), so colleagues opening the same file see them too, and inside a saved scene. Notes are
+shown on screen only – not in Save view, recordings or exports.
+
+### Camera animation
+
+**View ▸ Camera animation** shows the camera bar. Set the view, press **Ctrl+K** (or ◆ Key) – a key on that
+frame; go to another frame, change the view, Ctrl+K again – the camera flies from key to key (turn, tilt,
+distance, target and orthographic). Keys are blue diamonds on the timeline: **drag one** to another frame,
+◀◆ / ◆▶ jump between them, right-click one to delete it or move it to an exact frame, Ctrl+Alt+K deletes the key at the frame shown, and
+Ctrl+K on a key takes the view shown now.
+
+- **Still models** get their own timeline on the camera bar: ▶ (or Space) plays, the frame, the length
+  (*of 150*) and the frame rate.
+- **Animated models** use the animation's timeline – the character and the camera move together.
+- **Smooth** flows through the keys, **Ease in / out** stops softly at each key, **Linear** goes at an even
+  speed.
+- **Moves** makes keys from the view shown: orbit 360° / 180° / 90°, dolly in / out, crane up / down, fly past,
+  reveal.
+- **Record view** (Ctrl+Shift+R) writes it as a video or pictures – with crop, background picture and
+  burn-in. Scenes (.exrscene) keep the keys.
+
+**Lens (FOV).** **Shift + wheel** changes the lens (zoom) – the camera stays where it is; View ▸ Camera… has the
+focal length in mm (for a full-frame 36 × 24 mm camera, with 18 / 24 / 35 / 50 / 85 / 135 buttons) and the vertical
+field of view. Camera keys and camera views (Ctrl+0 … 9) keep the lens too, so a zoom can be animated; **Moves**
+adds *Zoom in / out* (the lens only) and *Dolly zoom* ("Vertigo": closer while the lens widens, the model keeps
+its size). The default lens is about 38 mm (35° vertical).
+
+**Export the camera** (camera bar ▸ Export…): the camera with its keys (every frame) – or the view as it is, when
+there are no keys – as **FBX** (Z up cm for Unreal, Z up cm for 3ds Max, Z up m for Blender, Y up cm for Maya) or **GLB**.
+**Picture** (export window): the size the other program renders – the view's shape, 1920 × 1080, 4K, 2.39 : 1,
+vertical or custom. Render there, and record EXR View's own view (Record view), at that same size and the pictures
+match (EXR View keeps its vertical field of view; the sides follow the shape).
+For 3ds Max there is also **3ds Max script (.ms)**: run it in 3ds Max (Scripting ▸ Run Script…, or drag the file
+into a viewport) and it makes the camera itself – a Free camera keyed on every frame, the frame rate, the time
+range and the render size, in the scene's units.
+Unreal and 3ds Max read a camera's up differently, so each has its own choice. In Unreal the camera is imported in
+Sequencer – right-click a Cine Camera ▸ **Import…** (Match by Name Only off) – not in the Content Browser, since a
+camera is not an asset (the Content Browser says *there was nothing to import*); delete the camera's default *CurrentFocalLength*
+track first – the imported lens animation makes a new one. Keep the Cine Camera's default film back (16:9 Digital Film) – the lens is
+written for it.
+It is written in the model's own space and units, so it lines up with the model exported from EXR View with the
+same axes and the same In – Out (or with the original file imported the same way). The film is 24 mm high in the
+picture's shape, the focal length animated (FBX; glTF keeps the first frame's field of view). With a view crop the
+camera sees just the crop (a longer lens, shifted when the crop is off the middle). In the other program set the
+same picture shape (the export window shows a size, e.g. 1920 × 1081), the frame rate and the frame range. In
+Unreal: add a Cine Camera to a Level Sequence, right-click its track ▸ Import… and pick the FBX (or drag the FBX
+into the Sequencer). Orthographic keys are written as perspective.
+
+**Placing the camera exactly:**
+
+- hold **Ctrl** while dragging or turning the wheel – fine moves (5× slower); **View ▸ Mouse speed** sets the
+  speed for good (slow / medium / normal / fast);
+- **Alt+click** on the model – that point becomes the camera's **target** (it turns around it from now on);
+- the target shows as a small yellow cross while you turn the view (**View ▸ Show the camera target** keeps
+  it on);
+- **View ▸ Camera…** (Ctrl+Shift+V): the camera as numbers – turn, tilt, distance and the target X Y Z – type
+  them or step with the arrows; *Target to the selection* turns the camera around the selected objects;
+- camera views (Ctrl+0 … 9) and the Front / Top … views (Alt+1 … 7) are good starting points for keys.
+
+### A shot to Blender, Unreal or 3ds Max (characters + camera)
+
+Merged characters, an In – Out range and a camera animation made in EXR View go to the other programs frame for
+frame. Use EXR View 2.59.3 or newer and the **same In – Out** for the characters and the camera.
+
+**In EXR View**
+
+1. Open the first character (animated FBX / GLB), **Merge** the second one (*When its animation ends*: hold, loop
+   or ping-pong), place them (W / E / R – an animated character moves as a whole).
+2. Set **In** (Alt+I) and **Out** (Alt+O); make the camera keys (View ▸ Camera animation, **Ctrl+K**; the lens in
+   View ▸ Camera…, Ctrl+Shift+V). Check every key's lens – Shift+wheel changes it easily. **Lock keys** keeps them
+   safe. **Ctrl+S** saves the scene.
+3. **Export** (Ctrl+E): FBX, *Whole model*, *Put each object at 0, 0, 0* **off**, Pose *Animated*, Animation
+   *In – Out*, **FBX for** the program (*Z up, metres – Blender*, *Z up, centimetres – 3ds Max, Unreal*).
+4. Camera bar ▸ **Export…**: the same frames (*In – Out*) and the format for the program:
+   *FBX – Z up, metres (Blender)*, *FBX – Z up, centimetres (Unreal)* or *3ds Max script (.ms)*.
+   **Picture** = the size you will render there (it starts at Record view's size, e.g. 1920 × 1080) – render
+   there, and record EXR View's own view, at that same size.
+5. **Keep the frame numbers** (both windows) keeps EXR View's frame numbers; off, the range starts at frame 1
+   (Blender) / 0 (Unreal, 3ds Max).
+
+**Blender**
+
+1. File ▸ New ▸ General, delete the default objects (A, X).
+2. File ▸ Import ▸ **FBX (.fbx)** (not the experimental one) – the characters, then the camera; the default
+   settings are right (Scale 1.00, Animation on, Automatic Bone Orientation off).
+3. Select *EXRView_Camera*, **Ctrl+Numpad 0** makes it the scene camera.
+4. Output Properties: **Resolution** = the export's Picture size, **Frame Rate** 30 (or yours), Frame Start 1 /
+   End = the number of frames (Keep the frame numbers: the first / last frame).
+5. A quick preview: View ▸ **Viewport Render Animation** (Output: FFmpeg video, or PNG).
+
+**Unreal Engine**
+
+1. Import the characters in the Content Browser (Skeletal Mesh + Animation); place them in the level at
+   **0, 0, 0**, rotation 0, scale 1 – their places are in the animation.
+2. A Level Sequence: 30 fps, range 0 – (number of frames). Add each character (+ Track ▸ Actor To Sequencer) and
+   its Anim Sequence starting at frame 0.
+3. The camera is **not** imported in the Content Browser (a camera is not an asset – it says *nothing to import*):
+   make a Cine Camera with Sequencer's camera button, **delete its default CurrentFocalLength track**, then
+   right-click the camera ▸ **Import…** ▸ the camera FBX, with **Match by Name Only off**. The lens comes in as a
+   new CurrentFocalLength track.
+4. Keep the Cine Camera's default **Filmback (16:9 Digital Film)** – the lens is written for it. Focus Settings ▸
+   Focus Method *Disable* removes the depth-of-field blur.
+5. Check that **Camera Cuts** points at this camera – Movie Render Queue renders only through it (else a plain
+   perspective view).
+6. A grey sphere at 0, 0, 0 in the render is the *DefaultPawn*: World Settings ▸ GameMode Override ▸
+   **MoviePipelineGameMode**.
+7. Movie Render Queue: Output Resolution = the export's Picture size. Unreal frame 0 = EXR View's In frame.
+
+**3ds Max**
+
+1. Characters: File ▸ Import ▸ the FBX (*Z up, centimetres – 3ds Max*), Include ▸ Animation on.
+2. Camera: run the **.ms** script (Scripting ▸ Run Script…, or drag it into a viewport) – it makes a Free camera
+   keyed on every frame, sets the frame rate, the time range and the render size, in the scene's units, and
+   looks through it.
+3. **Shift+F** shows the Safe Frame (the picture's shape). For a preview: Create Preview to a PNG sequence, then
+   open it in EXR View and Export ▸ MP4.
+
+**Checking:** EXR View frame = In + Blender frame − 1 = In + Unreal / 3ds Max frame (without Keep the frame
+numbers). Put the renders over each other in After Effects with the *Difference* mode – the same frame shows
+almost black.
+
+### Background picture
+
+**View ▸ Background picture ▸ Choose a picture…** puts your own picture (PNG, JPEG, TIFF, EXR, HDR …) behind
+the 3D model – a photo of the place, a sketch, a frame of the shot. With PBR the HDRI still lights the model
+(and makes its reflections); only what you see behind it changes. Without PBR it works too. Fill the view
+(cut to fit), the whole picture (bars) or stretch it, and make it darker (100 / 75 / 50 / 30 %) so the model
+stands out. It stays for the next start and is kept in scenes. Save view and Record view have a
+*Background picture* tick to take it along or leave it out (never with a transparent background); Copy
+(Ctrl+Shift+C) takes it as seen. *No background picture* takes it away.
+
+Camera key changes (add, delete, drag, move, clear, a ready-made move, the ease) are undone with Ctrl+Z.
+**Lock keys** (camera bar) keeps the keys from being changed by accident – a click on a key only goes to it;
+the camera still plays. It is saved in scenes.
+
+### Lock camera
+
+**View ▸ Lock camera** (Alt+L) keeps the 3D view where it is: turning, panning and zooming with the mouse,
+F / Fit, Ctrl+F, camera views and the preset views do nothing (clicks still select, the gizmo still works),
+Follow waits, and the next model you open is seen from the same place – handy for comparing versions or
+for setting up a shot for Save view or Record. *CAMERA LOCKED – Alt+L* shows in the corner; Alt+L again
+unlocks it.
+
+### Front, top, side and isometric views
+
+The **View** button (next to Fit) and **Alt + 1 … 7**: Front, Back, Left, Right, Top, Bottom and Isometric.
+The camera glides there around the point it looks at and switches to an **orthographic** view (no
+perspective – sizes can be compared and lines stay parallel, as in the 3ds Max / Blender side views); the
+corner says *FRONT · ORTHOGRAPHIC*. Turn the view by hand and it is perspective again, as in Blender.
+**Alt+0** (or View ▸ Orthographic) switches orthographic on for good, and off again; pan and zoom work as
+usual, and so do Save view, picking and the gizmo. Front is the file's front (+Z in glTF, −Y in Z-up files
+from 3ds Max) – a character that looks the other way (many Mixamo files) shows its back there: use Back.
+
+### Camera views (Ctrl+0 … 9)
+
+Ten camera views can be kept for each model, as bookmarks – the same way as in Unreal:
+
+1. Turn, pan and zoom the 3D view until the model looks the way you want.
+2. Press **Ctrl + a digit** (Ctrl+1, Ctrl+2 … Ctrl+0). The view is kept; *CAMERA 3 – kept* shows in the
+   corner of the view.
+3. Later, press **just the digit** (1 … 0, also on the numpad): the camera glides back to that view in a
+   quarter of a second, and *CAMERA 3* stays in the corner until you turn, pan or zoom. A view kept in
+   orthographic comes back orthographic (*CAMERA 3 · ORTHOGRAPHIC*), a perspective one in perspective.
+
+The views are kept **per model file** and stay after closing the program – open the same file next week and
+1 … 0 still bring back the same views. Ctrl + the same digit again overwrites a view.
+
+What it is good for:
+
+- **The same shot every time** – e.g. 1 the front, 2 the face close up, 3 from above: compare a model before
+  and after a fix, or two versions of a model, from exactly the same place.
+- **Pictures for a client or a report** – Save view, Asset preview or Record view from the same angles each
+  time, so a set of pictures matches.
+- **Checking details quickly** – jump between a problem spot (a seam, a hand, a texture) and the whole model
+  without turning the view by hand.
+- **Animated scenes** – keep a wide view and a close one of two merged characters and switch while the
+  animation plays.
+
 ### Animated models
 
 **Animated models** (FBX, GLB / glTF – characters with a skeleton, e.g. from Mixamo, Blender, 3ds Max, Unreal,
@@ -818,7 +1055,7 @@ of a video), *Sound starts at…* (seconds of the animation), *Remove sound*. It
 along with the animation (restarted after a scrub or jump, looping with Loop) at ×1 and the file's frame rate –
 silent at other speeds, backwards and in Ping-Pong. The ♪ menu has *Sound on* (M) and a Volume slider (also the
 mouse wheel over ♪) – one volume for sequences and 3D.
-The animation has the same timeline as sequences: In (I) / Out (Alt+O), markers (Ctrl+M, Alt+← / →), click
+The animation has the same timeline as sequences: In (Alt+I, or I) / Out (Alt+O), markers (Ctrl+M, Alt+← / →), click
 or drag to scrub – and **Shift + left-drag** in the 3D view scrubs too. Record, Turntable and Asset preview use
 In – Out and the markers.
 For a walk or run that moves the character (e.g. Mixamo without *In Place*): **Root motion** – it really
@@ -830,10 +1067,32 @@ To open animated models without their animation – in the rest pose, as plain s
 in the arrow of Open… (*Animated 3D models open as*) or in 3D settings; an open model is opened again the new
 way. The model info (right-click) lists the takes. The pose is only shown – exports, checks and
 *Changes since opening* use the model in its rest pose. Not supported yet: blend shapes / morph targets
-(facial expressions). Move / Rotate / Scale are off for animated models (the animation places the parts on
-every frame); export asks for the pose – Rest pose or the frame shown (still meshes, any format) – or writes the model
+(facial expressions). Export asks for the pose – Rest pose or the frame shown (still meshes, any format) – or writes the model
 **animated** as FBX, GLB or glTF: skeleton, skin and all takes (or the take shown, In – Out). Animated FBX
 keys every frame and writes one take (Animation Stack) each, in the axes / units chosen for the program.
+**Keep the frame numbers** (model and camera export): an In – Out part normally starts at frame 1 in Blender
+(0 in Unreal); with it ticked it keeps EXR View's numbers – frame 61 here is frame 61 in Blender (Unreal counts
+from 0: 60). Use the same choice for the model and the camera.
+
+**Moving an animated character.** Move, Rotate, Scale, Drop to origin and Move to 0, 0, 0 work on animated
+models too: the whole character (all its parts and its skeleton) is placed, and its animation goes along – a
+walk turned by 90° walks the new way. Nothing is changed in the animation itself, and it doesn't jump back on
+the next frame. Notes:
+
+- A character moves as **one piece**: select any of its parts (e.g. Alpha_Surface) and its joints mesh comes
+  along. Two merged characters are two pieces, each moved on its own.
+- **Scale is the same on all axes** (a skeleton stretched on one axis would bend its animation).
+- **Drop to origin** (Ctrl+B) uses the **first frame** of the take shown: the bottom centre between the feet
+  goes to 0, 0, 0 – handy for motion capture that stands far from the origin. A walk still walks away from
+  there; *In place* (under the timeline) keeps it on the spot.
+- **Restore transforms** (Model menu, Alt+B) takes back only the gizmo's moves, turns and scales of the
+  selected objects, or of all. An object dropped to the origin (Ctrl+B) stays there, pivot under its feet –
+  only turned and scaled back as in its file. Unlike *Back to the file*, Retopo, UVs, fixes, merged models and
+  simple meshes stay.
+- **Settings ▸ Animated:** *Drop animated models to the origin when they open* (off by default) does that at
+  once for every animated file you open; Ctrl+Z undoes it.
+- Export (animated FBX / glTF) writes the new place into the skeleton's top node, so Unreal or Blender get the
+  character where you put it.
 
 ### Objects, pivots and moving
 
@@ -852,7 +1111,7 @@ the UV map then show only that object (its UVs over the faint UVs of the others)
 A click on a UV island in the UV map selects its object too (click again for the next object sharing
 that UV space). While objects are hidden, a note in the 3D view says how many.
 
-**Model menu** (in the 3D toolbar): **Drop to origin** (Ctrl+B) – pivot to the lowest point, move to 0, 0, 0 and reset the transforms in one step (handy for models made by AI generators, which often have the pivot in the middle and float off the ground: one key and they stand on the ground at 0, 0, 0 with the pivot at the base); **Pivot** – bottom, centre, top, left, right, front, back, the world
+**Model menu** (in the 3D toolbar; Drop to origin also has its own button after Check model): **Drop to origin** (Ctrl+B) – pivot to the lowest point, move to 0, 0, 0 and reset the transforms in one step (handy for models made by AI generators, which often have the pivot in the middle and float off the ground: one key and they stand on the ground at 0, 0, 0 with the pivot at the base); **Pivot** – bottom, centre, top, left, right, front, back, the world
 origin, the original one from the file, or **any of 27 box points…** (Shift+P: a small window with
 three 3 × 3 grids – top, middle and bottom of the bounding box – for the 8 corners, 12 edge middles, 6
 face centres and the centre; it stays open, a click sets the pivot), or **by hand** (Insert: the Move gizmo then
@@ -863,7 +1122,8 @@ axes – the object's own axes: the gizmo's *Local* setting follows them, and FB
 the object with that rotation, its vertices in its own axes. Unreal bakes a node's rotation into the
 vertices on import unless *Transform Vertex to Absolute* is off) – for the selected objects (each its own) or, with nothing
 selected, for the whole model; **Move to 0, 0, 0** moves them so the pivot is at the origin; **Show pivots**;
-**Undo** (Ctrl+Z) and **Back to the file**. The file itself is never changed.
+**Undo** (Ctrl+Z), **Redo** (Ctrl+Y or Ctrl+Shift+Z – the last ten undos; doing something new
+ends them) and **Back to the file**. The file itself is never changed.
 
 **Move / Rotate / Scale** (Q / W / E / R, or the buttons in the 3D toolbar): a gizmo on the selected
 objects (or, with nothing selected, the whole model) – arrows and plane squares to move, the centre
@@ -872,6 +1132,13 @@ axis boxes and a centre box (uniform) to scale; rotation and scale turn around e
 change goes straight into the vertices; Ctrl+Z undoes. **World / Local** axes; one **Snap** button (coloured
 while any is on) with grid steps, vertices (V), rotate steps (1 – 90°) and scale steps (1 – 50 %), each on / off with
 its step size.
+**Steps while dragging**, without the Snap button – hold a key, as with the guides for pictures:
+
+| Hold | Move | Rotate | Scale |
+|---|---|---|---|
+| Shift | one grid step | 15° | 10 % |
+| Ctrl + Shift | 10 grid steps | 45° | 50 % |
+| Ctrl | a tenth of a grid step | 1° | 1 % |
 
 **Measure** (K, or the button next to Scale): click points on the model – each click goes on from the
 last point, so you can walk round an area. Every part shows its length (a single line also shows how far
@@ -885,6 +1152,10 @@ Press **Measure** (K) again to hide the measurements (the button says *Measure (
 to see them again – they are not deleted. They stay while you orbit and show in Save view images.
 
 ### Check model, Fix and Budget
+
+**Why and how to fix…** (in Check model, and in the Model menu) explains why models from AI tools, scans and other
+programs come with problems, the order to prepare one (clean up → Retopo → UVs → Bake → Drop to origin → Export)
+and what to do when a result is not good enough.
 
 **Check model** (in the 3D toolbar) opens a narrow panel on the right of the 3D view and lists,
 with ✓ / ⚠ and numbers: open edges, non-manifold edges, flipped neighbours (normals),
@@ -945,8 +1216,14 @@ sizes). **Background** puts the UV checker, one of the model's texture maps (bas
 roughness …) or any picture behind the UVs; the list next to it shows one channel as grey (e.g. Roughness = G
 and Metallic = B of a glTF metallic-roughness map, or the channels of an ORM picture). The slider next to it fades the background so the UVs stand out. **Alpha** shows what is transparent (empty areas and the background picture's own alpha) over a
 checkerboard. Buttons switch **Wire**, **Solid** (every island in
-its own colour), **Overlaps** (tinted red) and the **0–1 frame**; the colour square sets the wire colour. Wheel zooms, dragging pans, double-click
-fits. Below: Islands, Seams, Space used, Overlap, Mirrored faces, Outside 0–1 and UV sets.
+its own colour), **Overlaps** (tinted red) and the **0–1 frame**; the colour square sets the wire colour. Wheel zooms, middle-drag pans,
+**Fit** (or a double-click on an empty place) fits. Below: Islands, Seams, Space used, Overlap, Mirrored faces, Outside 0–1 and UV sets.
+
+**Picking faces** (**Faces**, on by default): a click on the UV map picks one face, **Ctrl+click** adds or takes it
+away, a **drag** draws a box (the faces whose middle is inside), a **double-click** picks the whole UV island. The
+picked faces are cyan both in the UV map and on the model – and while the UV panel is open, a click on the model
+picks faces too (double-click: the island, Ctrl: add / take away), so you see at once where a face sits in the UVs.
+**Esc** clears them. With Faces off a click selects the object and a drag pans, as before.
 With several materials a list picks which UVs are shown – **All materials** (first) shows every UV of the model in one picture.
 **Save…** writes the UV map as an image – PNG, TGA, TIFF or EXR with a transparent background
 (alpha), or JPEG – at 512 to 8192 px, for the 0–1 tile (to paint textures over) or all tiles,
@@ -1090,6 +1367,24 @@ mesh – with LODs next to the LOD Group, named after LOD0 – which Unreal's im
 mesh's simple collision. Without LODs, Export writes the model with its collision
 (`Name_collision.fbx`). Box, sphere and capsule work without PyMeshLab; convex hulls need it. The collision is also listed in the **Outliner**: tick / untick the *Collision* row to show or hide it, and untick a single shape to leave it out of the view and of the FBX.
 
+### Scenes (Save scene)
+
+**Save scene** (top bar, next to Open; **Ctrl+S** in 3D) keeps the whole 3D scene as it is now in one
+**.exrscene** file: merged characters and where they stand, simple meshes (still editable), moves, turns,
+Retopo, new UVs and baked textures, pivots, locks, hidden objects, the camera, the take and frame, In / Out
+and markers, the camera views (0 … 9), the camera animation, the view crop and the background picture. Open it like any model (Open…, drag and drop, Recent) – it comes
+back exactly so, and Ctrl+S then saves into the same file again (Save scene on the button asks for a name, for
+a copy). The scene holds the models themselves, so it doesn't need the original files any more; textures
+are inside too (a scene can be some tens of MB).
+
+**Session (.exrv) or scene (.exrscene)?** A session is a small file for **pictures and sequences**: which
+files, the look, A|B, grade, sound, In / Out, notes – the files themselves stay where they are. A scene is for
+**3D** and holds the models themselves with everything done to them. In 3D, Save session saves a scene; older
+3D session files still open.
+
+A scene is EXR View's own file – for Unreal, Blender or 3ds Max use Export (FBX / GLB). Like a .blend or .max
+file it can run code when opened, so open only scenes you or people you trust saved.
+
 ### Export and converting folders
 
 **Export…** (in the top bar next to Open, Ctrl+E) writes **FBX** (7.4 binary – or text, if you tick it), **OBJ + MTL**, **GLB**, **glTF**, **USD**, **USDA** or
@@ -1104,20 +1399,27 @@ import with no rotation and 100 % scale.
 
 ![An exported FBX ("Z up, metres – Blender") in Blender: at 0, 0, 0, no rotation, scale 1](docs/screenshots/EXRView_07.jpg)
 
-**Simple meshes** (Model ▸ Simple meshes, Shift+A for a box): box, plane, sphere, cylinder, cone and capsule –
+**Simple meshes** (the **Simple meshes** button next to Model, Shift+A for a box): box, plane, sphere, cylinder, cone and capsule –
 quick stand-ins for checks, e.g. a table for a character to sit at. Sizes in the units shown (width, depth,
 height, radius); it stands on the floor where the view looks. Move / turn / scale it with the gizmo – also in
-an animated scene, where the animated parts stay locked; double-click it for new sizes; Delete removes it.
+an animated scene; double-click it for new sizes; Delete removes it.
 Exports take them along (animated FBX / glTF as still meshes beside the skeleton).
 
-**Merge another model…** (Model menu, Ctrl+Shift+I): a second file – still or animated – goes into the open
+**Merge another model…** (the **Merge** button next to Export, Ctrl+Shift+I): a second file – still or animated – goes into the open
 model, e.g. two characters talking. Choose where it stands – in front of it (where it looks), behind it, on
-its right or left (found from the character's left / right joints), or where its file has it – which way it
-looks (towards it, face to face; the way it looks; or as in its file), a further turn, the distance between
-them, which of its takes plays with the open model's takes and how many seconds later it starts. Units and up axis are matched. Export
-then saves both in one file – animated FBX and glTF keep both skeletons; Ctrl+Z takes it out again.
+its right or left (found from the character's left / right joints), where its file has it, or at 0, 0, 0
+(its first frame's bottom centre, like Ctrl+B) – which way it looks (towards it, face to face; the way it
+looks; or as in its file), the distance between them, which of its takes plays with the open model's takes and how many seconds later it starts. Units and up axis are matched. Export
+then saves both in one file – animated FBX and glTF keep both skeletons; Ctrl+Z takes it out again. After
+merging, move / turn it like any object (W / E / R, Shift for 15° steps).
+When the merged character's animation is shorter than the open model's take, choose what it does after its
+end: **holds its last pose**, **loops** or goes **Ping-Pong** (back and forth) – in the Merge window, or later:
+select it ▸ Model menu ▸ *Merged animation – when it ends*. Export (animated FBX / glTF) keeps it.
+A merged model can also be **deleted** later: select it and press Delete. A still one goes alone; an animated
+one asks first and goes as a whole (all its parts with their animation), so no half character is left. The
+files on the disk are not touched; Ctrl+Z brings it back.
 
-**Convert a folder of 3D models…** (Model menu, or the arrow next to Open – also without a model open):
+**Convert a folder of 3D models…** (the **Convert folder** button next to Export, or the arrow next to Open – also without a model open):
 every model in a folder (and its subfolders, if you like) written in another format in one go – FBX, OBJ,
 GLB, glTF, USD / USDA / USDZ – with the same choices for all: which kinds of files to take (OBJ, FBX,
 GLB / glTF, USD, others), FBX axes and units, **pivots** (keep, drop to origin like Ctrl+B, or each

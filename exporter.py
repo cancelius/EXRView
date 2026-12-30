@@ -85,6 +85,7 @@ class ExportOptions:
         self.swap_gldx = False     # ... and _GL / _DX swapped in the written names
         self.shapes = None         # drawn shapes (annotate) written on the frames, or None
         self.burn = None           # burn-in: {"frame", "tc", "file", "seq", "date", "text", "custom", "pos", "size", "box"}
+        self.compare = None        # A|B compare written into the frames (compare_export), or None
 
 
 def _safe(name):
@@ -127,6 +128,8 @@ def out_dims(seq, i, opts):
     if (u0, v0, u1, v1) != (0.0, 0.0, 1.0, 1.0):
         w = int(round(u1 * w)) - int(round(u0 * w))
         h = int(round(v1 * h)) - int(round(v0 * h))
+    if getattr(opts, "compare", None) and opts.compare.get("mode") == "side":
+        w *= 2
     return w, h
 
 
@@ -193,25 +196,50 @@ class _Processor:
             t = color.OCIO.DisplayViewTransform(src=src, display=disp, view=view)
             self.cpu = mgr.config.getProcessor(t).getDefaultCPUProcessor()
 
-    def view(self, rgb):
+    def view(self, rgb, mode=None, grade=True):
         o = self.o
         rgb = rgb * o.gain
-        if o.grade is not None:
-            rgb = o.grade.apply_np(rgb)
-        if o.mode == 1:
+        g = o.grade if grade else None
+        mode = o.mode if mode is None else mode
+        if g is not None:
+            rgb = g.apply_np(rgb)
+        if mode == 0:
+            pass
+        elif mode == 1:
             rgb = _srgb(rgb)
-        elif o.mode == 2:
+        elif mode == 2:
             rgb = _rec709(rgb)
-        elif o.mode == 3:
+        elif mode == 3:
             rgb = np.power(np.maximum(rgb, 0), 1 / 2.2)
-        elif o.mode == 4 and self.cpu is not None:
+        elif mode == 4 and self.cpu is not None:
             rgb = np.ascontiguousarray(rgb, np.float32)
             self.cpu.applyRGB(rgb)
         if o.gamma != 1.0:
             rgb = np.power(np.maximum(rgb, 0), 1 / o.gamma)
-        if o.grade is not None and o.grade.cube_in is not None:
-            rgb = o.grade.apply_cube_np(rgb)        # opened .cube: on the display values, like on screen
+        if g is not None and g.cube_in is not None:
+            rgb = g.apply_cube_np(rgb)        # opened .cube: on the display values, like on screen
         return rgb
+
+    def _b_display(self, i):
+        """B's frame for A's frame i, as shown (its own view mode when set), or None when B has none."""
+        o, c = self.o, self.o.compare
+        bi = c["bmap"].get(i, -1)
+        if bi < 0:
+            return None
+        fd = core.load_index(c["seq"], bi, o.scale)
+        if fd.error or fd.pixels is None:
+            return None
+        px = fd.pixels.astype(np.float32)
+        h, w, ch = px.shape
+        u0, v0, u1, v1 = o.eye
+        if (u0, v0, u1, v1) != (0.0, 0.0, 1.0, 1.0):
+            px = px[int(round(v0 * h)):int(round(v1 * h)), int(round(u0 * w)):int(round(u1 * w))]
+        rgb = np.repeat(px[:, :, :1], 3, axis=2) if ch < 3 else px[:, :, :3]
+        if o.chan in (1, 2, 3):
+            rgb = np.repeat(rgb[:, :, o.chan - 1:o.chan], 3, axis=2)
+        elif o.chan == 5:
+            rgb = np.repeat((rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32))[:, :, None], 3, axis=2)
+        return np.clip(self.view(rgb, mode=c.get("mode_b"), grade=c.get("grade_b", False)), 0.0, 1.0)
 
     def run(self, i, dst, layer=None):
         out, names = self.process(i, layer)
@@ -271,6 +299,10 @@ class _Processor:
                 if o.shapes:                                    # drawn rectangles / arrows / texts
                     import annotate
                     rgb = annotate.apply(np.clip(rgb, 0.0, 1.0), o, i, fd.full_width, fd.full_height)
+                if o.compare:                                   # A|B: wipe / side by side / difference
+                    import compare_export
+                    rgb = compare_export.compose(np.clip(rgb, 0.0, 1.0), self._b_display(i), o.compare)
+                    keep_alpha = False
                 if o.burn:                                      # burn-in text on the display values
                     import burnin
                     rgb = burnin.apply(np.clip(rgb, 0.0, 1.0), o, i)
@@ -605,6 +637,29 @@ class ExportDialog(QtWidgets.QDialog):
         burn_update()
         form.addRow("Burn-in", bw)
 
+        # A|B compare (wipe / side by side / difference) written into the frames, as on screen
+        self.ck_cmp = None
+        v_ = main.viewer
+        if getattr(main, "seq_b", None) is not None and main.viewer.model is None:
+            names_ = {"wipe": "Wipe", "side": "Side by side (twice as wide)", "diff": "Difference",
+                      "off": "Show B" if v_.show_b else "Show A"}
+            self.ck_cmp = QtWidgets.QCheckBox(f"The A|B compare as shown – {names_.get(v_.cmp_mode, v_.cmp_mode)}, "
+                                              f"B: {main.seq_b.label}")
+            self.ck_cmp.setToolTip("Writes what the view shows: A and B with the wipe line where it is now, side by\n"
+                                   "side, or the difference (with its strength), and the A / B names when they are\n"
+                                   "shown (Shift+N; Compare ▸ names at the bottom). Only 'As seen on screen'.")
+            self.ck_cmp.setChecked(s.value("exp_compare", "true") in (True, "true"))
+
+            def cmp_enable(*_):
+                self.ck_cmp.setEnabled(self.r_seen.isChecked())
+                if hasattr(self, "ed_dir"):
+                    self._update()
+            self.r_seen.toggled.connect(cmp_enable)
+            self.r_raw.toggled.connect(cmp_enable)
+            self.ck_cmp.toggled.connect(lambda *_: hasattr(self, "ed_dir") and self._update())
+            cmp_enable()
+            form.addRow("Compare", self.ck_cmp)
+
         # drawn shapes (the Draw button) written on the frames
         n_sh = len(getattr(main, "shapes", []) or [])
         self.ck_shapes = QtWidgets.QCheckBox(f"Draw the shapes on the frames  ({n_sh} shape(s) – the Draw button)"
@@ -668,6 +723,13 @@ class ExportDialog(QtWidgets.QDialog):
         self.ck_eye.setChecked(main.cb_eye.currentIndex() != 0)
         if main.cb_eye.currentIndex() != 0:
             form.addRow("Stereo", self.ck_eye)
+        cwh = main.viewer.crop_pixels() if getattr(main.viewer, "crop", None) else None
+        self.ck_crop = QtWidgets.QCheckBox(f"Only the view crop ({cwh[0]} × {cwh[1]} px)" if cwh else "")
+        self.ck_crop.setVisible(bool(cwh))
+        self.ck_crop.setChecked(bool(cwh) and not getattr(main.viewer, "crop_hidden", False))
+        self.ck_crop.setToolTip("Write only the part inside the crop drawn on the view (Crop button)")
+        if cwh:
+            form.addRow("Crop", self.ck_crop)
 
         # output folder
         of = QtWidgets.QHBoxLayout()
@@ -719,7 +781,7 @@ class ExportDialog(QtWidgets.QDialog):
             w.currentIndexChanged.connect(self._update)
         for w in (self.sp_q, self.sp_fps, self.sp_gain):
             w.valueChanged.connect(self._update)
-        for w in (self.r_seen, self.ck_alpha, self.ck_eye, self.ck_gpu, self.ck_360, self.ck_sound):
+        for w in (self.r_seen, self.ck_alpha, self.ck_eye, self.ck_crop, self.ck_gpu, self.ck_360, self.ck_sound):
             w.toggled.connect(self._update)
         self.cb_fmt.currentIndexChanged.connect(self._fmt_changed)
         self._fmt_changed()
@@ -1067,6 +1129,8 @@ class ExportDialog(QtWidgets.QDialog):
         o.size_tag = self.cb_tag.currentData()
         if self.ck_eye.isVisible() and self.ck_eye.isChecked():
             o.eye = self.main.viewer.eye
+        if self.ck_crop.isVisible() and self.ck_crop.isChecked():
+            o.eye = crop_eye(self.main)
         ck_swap = getattr(self, "ck_swap", None)
         o.swap_gldx = bool(self.main.viewer.flip_g and ck_swap is not None and ck_swap.isChecked())
         targets = [t for _, t, _ in jobs_for(o)]
@@ -1151,6 +1215,8 @@ class ExportDialog(QtWidgets.QDialog):
         s0 = m.settings
         s0.setValue("exp_tag", o.size_tag)
         o.eye = m.viewer.eye if (self.ck_eye.isVisible() and self.ck_eye.isChecked()) else (0.0, 0.0, 1.0, 1.0)
+        if self.ck_crop.isVisible() and self.ck_crop.isChecked():
+            o.eye = crop_eye(m)
         o.layer = m.cache.layer
         if self.cb_layers is not None and self.cb_layers.currentIndex() == 1:
             o.layers = list(m.layers)
@@ -1171,12 +1237,38 @@ class ExportDialog(QtWidgets.QDialog):
             if ck_sh.isChecked() and o.as_seen:
                 import copy
                 o.shapes = copy.deepcopy(m.shapes)
+        ck_c = getattr(self, "ck_cmp", None)
+        if ck_c is not None:
+            s.setValue("exp_compare", ck_c.isChecked())
+            if ck_c.isChecked() and o.as_seen and m.seq_b is not None:
+                o.compare = compare_options(m, o.indices)
         import burnin
         if burnin.is_on(s) and o.as_seen:
             o.burn = burnin.load(s)
+            if o.compare:
+                o.compare["avoid"] = str(o.burn.get("pos", "bl"))[:1]
             if not vx.is_video_format(o.fmt):
                 o.fps = float(m.sp_fps.value())               # timecode at the playback rate
         return o
+
+
+def compare_options(main, indices):
+    """The A|B compare as the view shows it, for compare_export."""
+    v = main.viewer
+    fb = getattr(main, "freeze_b", None)
+    bmap = {i: (fb[0] if fb is not None else main.b_idx(i)) for i in indices}
+    mode_b = getattr(v, "mode_b", None)
+    if mode_b == 4:
+        mode_b = None                           # B's own OCIO space: written like A
+    la = "A  " + v.label_a if v.label_a else "A"
+    lb = "B  " + v.label_b if v.label_b else "B"
+    if getattr(v, "b_colour_tag", ""):
+        lb += "  · " + v.b_colour_tag
+    return {"seq": main.seq_b, "bmap": bmap, "mode": v.cmp_mode, "show_b": bool(v.show_b),
+            "wx": float(v.wipe), "wy": float(v.wipe_y), "ang": float(v.wipe_ang), "swap": bool(v.side_swap),
+            "gain": float(v.diff_gain), "names": bool(v.show_labels), "bottom": bool(getattr(v, "labels_bottom", False)),
+            "la": la, "lb": lb, "mode_b": mode_b,
+            "grade_b": bool(getattr(main.grade, "apply_b", False))}
 
 
 def run_export(main):
@@ -1301,6 +1393,36 @@ def _qimage_from_float(arr):
     return QtGui.QImage(a8.data, w, h, w * n, fmt).copy()
 
 
+def crop_eye(main):
+    """The view crop as an 'eye' rectangle (fractions of the whole picture) – the crop is drawn on the picture
+    as shown (inside the stereo eye), and its sides are put on whole pixels with an even width and height
+    (videos need that)."""
+    v = main.viewer
+    e0, e1, e2, e3 = v.eye
+    c = v.crop
+    fw = getattr(v.frame, "full_width", 0) or 0
+    fh = getattr(v.frame, "full_height", 0) or 0
+    u0, v0 = e0 + c[0] * (e2 - e0), e1 + c[1] * (e3 - e1)
+    u1, v1 = e0 + c[2] * (e2 - e0), e1 + c[3] * (e3 - e1)
+    if fw and fh:
+        x0, y0 = int(round(u0 * fw)), int(round(v0 * fh))
+        w = max(2, int(round((u1 - u0) * fw)) // 2 * 2)
+        h = max(2, int(round((v1 - v0) * fh)) // 2 * 2)
+        x0, y0 = min(x0, fw - w), min(y0, fh - h)
+        return (x0 / fw, y0 / fh, (x0 + w) / fw, (y0 + h) / fh)
+    return (u0, v0, u1, v1)
+
+
+def crop_qimage(img, crop):
+    """A QImage cut to the crop fractions (x0, y0, x1, y1)."""
+    if not crop or img is None:
+        return img
+    W, H = img.width(), img.height()
+    x0, y0 = int(round(crop[0] * W)), int(round(crop[1] * H))
+    w, h = max(1, int(round((crop[2] - crop[0]) * W))), max(1, int(round((crop[3] - crop[1]) * H)))
+    return img.copy(x0, y0, min(w, W - x0), min(h, H - y0))
+
+
 def current_frame_as_seen(main, max_size=None):
     """The current frame as it looks on screen (view transform, exposure, gamma, channel, eye),
     at full resolution (or downscaled to max_size on the long edge)."""
@@ -1367,6 +1489,16 @@ class SaveViewDialog(QtWidgets.QDialog):
         row.addWidget(self.ck_axes)
         row.addStretch(1)
         form.addRow("Show", row)
+        self.ck_pic = QtWidgets.QCheckBox("Background picture (View ▸ Background picture)")
+        self.ck_pic.setChecked(main.settings.value("sv_bgpic", "true") in (True, "true"))
+        self.ck_pic.setToolTip("Your own picture behind the model – left out with a transparent background")
+        if v.r3d.bg_pic is not None:
+            row.addWidget(self.ck_pic)
+        cwh = v.crop_pixels() if getattr(v, "crop", None) else None
+        self.ck_crop = QtWidgets.QCheckBox(f"Only the view crop ({cwh[0]} × {cwh[1]} px at 1×)" if cwh else "")
+        self.ck_crop.setChecked(bool(cwh) and not getattr(main.viewer, "crop_hidden", False))
+        if cwh:
+            form.addRow("Crop", self.ck_crop)
         self.cb_fmt = QtWidgets.QComboBox()
         self.cb_fmt.addItems(["PNG", "JPEG"])
         self.cb_fmt.setCurrentText(s.value("sv_fmt", "PNG"))
@@ -1433,7 +1565,11 @@ def save_3d_view(main):
     QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
     try:
         img = main.viewer.render_model_image(W * k, H * k, transparent=dlg.cb_bg.currentIndex() == 1,
-                                             grid=dlg.ck_grid.isChecked(), axes=dlg.ck_axes.isChecked())
+                                             grid=dlg.ck_grid.isChecked(), axes=dlg.ck_axes.isChecked(),
+                                             bg_picture=dlg.ck_pic.isChecked())
+        s.setValue("sv_bgpic", dlg.ck_pic.isChecked())
+        if dlg.ck_crop.isChecked() and getattr(main.viewer, "crop", None):
+            img = crop_qimage(img, main.viewer.crop)
         path = dlg.ed_path.text()
         if dlg.cb_fmt.currentText() == "JPEG":
             ok = img.convertToFormat(QtGui.QImage.Format_RGB888).save(path, "JPG", 95)

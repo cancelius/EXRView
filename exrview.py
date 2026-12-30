@@ -32,9 +32,10 @@ import meshcheck
 import checker
 import model_export
 import gizmo
+import anim3d
 
 APP_NAME = "EXR View"
-VERSION = "2.43.3"
+VERSION = "2.61.3"
 
 IMG_PATTERNS = " ".join("*" + x for x in sorted(core.IMAGE_EXTS)) + " *.EXR"
 VIDEO_PATTERNS = " ".join("*" + x for x in sorted(core.VIDEO_EXTS))
@@ -271,6 +272,7 @@ class Viewer(QOpenGLWidget):
         self.label_a = ""
         self.label_b = ""
         self.show_labels = True    # A / B name tags on the image
+        self.labels_bottom = False  # … in the bottom corners (the pictures' own burn-ins are often at the top)
         self.b_missing = ""        # text when B's frame for this position is missing or broken
         self.hover_b = False       # the last hovered pixel belongs to B
         self.wipe_drag = None      # None | "move" | "rot"
@@ -365,7 +367,7 @@ class Viewer(QOpenGLWidget):
             self.hint.hide()
         self.update()
 
-    def render_model_image(self, w, h, transparent=False, grid=True, axes=True):
+    def render_model_image(self, w, h, transparent=False, grid=True, axes=True, bg_picture=True):
         """Render the current 3D view off-screen at w x h pixels -> QImage (labels included)."""
         from PySide6.QtOpenGL import QOpenGLFramebufferObject, QOpenGLFramebufferObjectFormat
         if self.model is None:
@@ -389,7 +391,13 @@ class Viewer(QOpenGLWidget):
             GL.glClear(GL.GL_COLOR_BUFFER_BIT | GL.GL_DEPTH_BUFFER_BIT)
             keep = (r.show_grid, r.show_axes)
             r.show_grid, r.show_axes = grid, axes
-            r.draw(w, h)
+            pic = r.bg_pic
+            if transparent or not bg_picture:
+                r.bg_pic = None                           # see-through (or left out): no background picture
+            try:
+                r.draw(w, h)
+            finally:
+                r.bg_pic = pic
             img = fbo.toImage()
             fbo.release()
             if axes:
@@ -489,6 +497,8 @@ class Viewer(QOpenGLWidget):
 
     def fit(self):
         if self.model is not None:
+            if self._cam_locked():
+                return
             self.r3d.fit()
             self.update()
             return
@@ -651,7 +661,25 @@ class Viewer(QOpenGLWidget):
                 self.r3d.pbr._shadow_waiting = False
                 QtCore.QTimer.singleShot(110, self.update)
             _gl_pixel_defaults()
+            if getattr(self, "crop", None):
+                # the 3D background is cleared see-through (alpha 0): make it opaque first, or the crop's dark
+                # veil would let the window show through (lighter instead of darker)
+                GL.glColorMask(GL.GL_FALSE, GL.GL_FALSE, GL.GL_FALSE, GL.GL_TRUE)
+                GL.glClearColor(0.0, 0.0, 0.0, 1.0)
+                GL.glClear(GL.GL_COLOR_BUFFER_BIT)
+                GL.glColorMask(GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE, GL.GL_TRUE)
             p = QtGui.QPainter(self)
+            if self.overlays is not None and self.overlays.s.get("on"):    # centre, grid, thirds, safe, aspect
+                overlays.paint_overlays(p, self.overlays, [QtCore.QRectF(0, 0, self.width(), self.height())],
+                                        False, self.width(), self.height())
+            self._paint_crop(p)
+            r3 = self.r3d
+            if getattr(r3, "show_target", False) or getattr(self, "drag3d", None) or \
+                    QtCore.QDateTime.currentMSecsSinceEpoch() < getattr(r3, "show_target_until", 0):
+                import camanim
+                camanim.paint_target(p, r3, self.width(), self.height())
+                if not getattr(r3, "show_target", False) and not getattr(self, "drag3d", None):
+                    QtCore.QTimer.singleShot(300, self.update)
             self.r3d.paint_overlay(p, self.width(), self.height(), dpr)
             fr = getattr(self.r3d, "frozen_rect", None)
             bt = getattr(self.window(), "btn_unfreeze", None)
@@ -660,9 +688,14 @@ class Viewer(QOpenGLWidget):
                 if bt.pos() != pos:
                     QtCore.QTimer.singleShot(0, lambda b=bt, q=pos: b.move(q))
             ab = getattr(self.window(), "anim_bar", None)
+            y_cam = max(10, int(getattr(self.r3d, "notes_bottom", 0) or 0))
             if ab is not None and ab.sk is not None:
                 ab.paint_bones(p, self)
+                ab.info_bottom = 0
                 ab.paint_info(p, self.width(), self.height())
+                if ab.info_bottom:
+                    y_cam = max(y_cam, int(ab.info_bottom) + 6)
+            self.r3d.paint_cam_note(p, y_cam)
             p.end()
             return
         if not self.frame or self.frame.pixels is None:
@@ -709,6 +742,10 @@ class Viewer(QOpenGLWidget):
         in_cmp = bool(self.compare_active() or (fb is not None and self.label_b) or self.b_missing)
         self._update_freeze_badge(in_cmp)
         self._paint_view_aids(pano)            # overlays first, so the A / B names stay readable on top
+        if getattr(self, "crop", None) and not pano:
+            pc = QtGui.QPainter(self)
+            self._paint_crop(pc)
+            pc.end()
         self._paint_pixel_marks(pano)
         self._paint_packing_note()
         self._paint_normal_note()
@@ -722,6 +759,217 @@ class Viewer(QOpenGLWidget):
             pa.end()
         if in_cmp:
             self._paint_compare_overlay(mode, pano, x, y, w, h, W, H)
+
+    # ---- view crop (Snip & Sketch style) ----
+    # self.crop: [x0, y0, x1, y1] as fractions – of the view in 3D, of the picture for images (so it stays on the
+    # same part of the picture when zooming / panning); self.crop_edit: the mouse draws / moves / resizes it
+    def _crop_space(self):
+        """The rectangle (logical px) the crop's fractions refer to, and its size in real pixels."""
+        if self.model is not None:
+            d = self._dpr()
+            return QtCore.QRectF(0, 0, self.width(), self.height()), (self.width() * d, self.height() * d)
+        rects = self.image_rects() if self.frame else []
+        if not rects:
+            return None, (1, 1)
+        iw, ih = self.img_dims()
+        return rects[0], (iw, ih)
+
+    def _crop_follow_size(self):
+        """3D: the view keeps its height when the window changes (the Outliner opens / closes …) – keep the crop
+        on the same part of the picture with the same shape: fractions -> units of the view height around the
+        middle -> fractions of the new size."""
+        c = getattr(self, "crop", None)
+        if not c or self.model is None:
+            self._crop_size = (self.width(), self.height())
+            return
+        old = getattr(self, "_crop_size", None)
+        W, H = self.width(), self.height()
+        if old is None or old == (W, H) or old[0] <= 0 or old[1] <= 0:
+            self._crop_size = (W, H)
+            return
+        ow, oh = old
+        hu = [(c[0] * ow - ow / 2) / oh, (c[1] * oh - oh / 2) / oh, (c[2] * ow - ow / 2) / oh, (c[3] * oh - oh / 2) / oh]
+        nc = [(hu[0] * H + W / 2) / W, (hu[1] * H + H / 2) / H, (hu[2] * H + W / 2) / W, (hu[3] * H + H / 2) / H]
+        # still inside the view: slide it in, shrink only when it is bigger than the view
+        w_, h_ = nc[2] - nc[0], nc[3] - nc[1]
+        if w_ > 1.0:
+            k = 1.0 / w_
+            cx, cy = (nc[0] + nc[2]) / 2, (nc[1] + nc[3]) / 2
+            w_, h_ = 1.0, h_ * k                          # same shape, as wide as the view
+            nc = [cx - w_ / 2, cy - h_ / 2, cx + w_ / 2, cy + h_ / 2]
+        dx = -nc[0] if nc[0] < 0 else (1.0 - nc[2] if nc[2] > 1.0 else 0.0)
+        dy = -nc[1] if nc[1] < 0 else (1.0 - nc[3] if nc[3] > 1.0 else 0.0)
+        self.crop = [min(1.0, max(0.0, nc[0] + dx)), min(1.0, max(0.0, nc[1] + dy)),
+                     min(1.0, max(0.0, nc[2] + dx)), min(1.0, max(0.0, nc[3] + dy))]
+        self._crop_size = (W, H)
+
+    def crop_rect(self):
+        """The crop on screen (QRectF, logical px) or None."""
+        self._crop_follow_size()
+        c = getattr(self, "crop", None)
+        sp, _px = self._crop_space()
+        if not c or sp is None:
+            return None
+        return QtCore.QRectF(sp.left() + c[0] * sp.width(), sp.top() + c[1] * sp.height(),
+                             (c[2] - c[0]) * sp.width(), (c[3] - c[1]) * sp.height())
+
+    def crop_pixels(self):
+        """(w, h) of the crop in real pixels: the picture's pixels, or the 3D view's at 1×."""
+        self._crop_follow_size()
+        c = getattr(self, "crop", None)
+        if not c:
+            return None
+        _sp, (pw, ph) = self._crop_space()
+        return max(1, int(round((c[2] - c[0]) * pw))), max(1, int(round((c[3] - c[1]) * ph)))
+
+    def _paint_crop(self, p):
+        r = self.crop_rect()
+        if r is None or (getattr(self, "crop_hidden", False) and not getattr(self, "crop_edit", False)):
+            return
+        p.save()
+        path = QtGui.QPainterPath()
+        path.addRect(QtCore.QRectF(0, 0, self.width(), self.height()))
+        path.addRect(r)
+        path.setFillRule(QtCore.Qt.OddEvenFill)
+        edit = getattr(self, "crop_edit", False)
+        dim = float(getattr(self, "crop_dim", 0.5))       # Crop ▸ Darkness outside
+        p.fillPath(path, QtGui.QColor(0, 0, 0, int(round(255 * max(0.0, min(1.0, dim))))))
+        pen = QtGui.QPen(QtGui.QColor(255, 255, 255, 230), 1.0)
+        pen.setCosmetic(True)
+        if not edit:
+            pen.setStyle(QtCore.Qt.DashLine)
+        p.setPen(pen)
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.drawRect(r)
+        if edit:
+            p.setBrush(QtGui.QColor(255, 255, 255))
+            for hx, hy in self._crop_handles(r).values():
+                p.drawRect(QtCore.QRectF(hx - 3.5, hy - 3.5, 7, 7))
+        wh = self.crop_pixels()
+        if wh:
+            f = p.font()
+            f.setPointSizeF(8.5)
+            f.setBold(True)
+            p.setFont(f)
+            a_ = getattr(self, "crop_aspect", 0.0) or 0.0
+            txt = f"CROP  {wh[0]} × {wh[1]}" + (" px" if self.model is None else " px at 1×") + \
+                (f"  ·  {wh[0] / wh[1]:.3g} : 1" if a_ <= 0 else "")
+            fm = QtGui.QFontMetrics(f)
+            tr = QtCore.QRectF(r.left(), max(0.0, r.top() - fm.height() - 6), fm.horizontalAdvance(txt) + 12,
+                               fm.height() + 4)
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(QtGui.QColor(0, 0, 0, 190))
+            p.drawRoundedRect(tr, 3, 3)
+            p.setPen(QtGui.QColor(255, 255, 255))
+            p.drawText(tr, QtCore.Qt.AlignCenter, txt)
+        p.restore()
+
+    @staticmethod
+    def _crop_handles(r):
+        cx, cy = r.center().x(), r.center().y()
+        return {"tl": (r.left(), r.top()), "t": (cx, r.top()), "tr": (r.right(), r.top()), "r": (r.right(), cy),
+                "br": (r.right(), r.bottom()), "b": (cx, r.bottom()), "bl": (r.left(), r.bottom()),
+                "l": (r.left(), cy)}
+
+    def _crop_hit(self, x, y):
+        r = self.crop_rect()
+        if r is None:
+            return None
+        for k, (hx, hy) in self._crop_handles(r).items():
+            if abs(x - hx) <= 7 and abs(y - hy) <= 7:
+                return k
+        if r.contains(QtCore.QPointF(x, y)):
+            return "move"
+        return None
+
+    def _crop_set_px(self, x0, y0, x1, y1, anchor=None):
+        """Set the crop from screen px (kept inside its space, the aspect kept when one is chosen)."""
+        sp, (pw, ph) = self._crop_space()
+        if sp is None:
+            return
+        a_ = getattr(self, "crop_aspect", 0.0) or 0.0
+        if a_ > 0:                                        # the ratio in real pixels
+            kx, ky = pw / max(1e-6, sp.width()), ph / max(1e-6, sp.height())
+            w, h = abs(x1 - x0) * kx, abs(y1 - y0) * ky
+            if w / max(1e-6, h) > a_:
+                h = w / a_
+            else:
+                w = h * a_
+            x1 = x0 + (w / kx) * (1 if x1 >= x0 else -1)
+            y1 = y0 + (h / ky) * (1 if y1 >= y0 else -1)
+        fx = lambda v: min(1.0, max(0.0, (v - sp.left()) / max(1e-6, sp.width())))
+        fy = lambda v: min(1.0, max(0.0, (v - sp.top()) / max(1e-6, sp.height())))
+        c = [fx(min(x0, x1)), fy(min(y0, y1)), fx(max(x0, x1)), fy(max(y0, y1))]
+        if c[2] - c[0] > 1e-4 and c[3] - c[1] > 1e-4:
+            self.crop = c
+            self._crop_size = (self.width(), self.height())
+            self._crop_changed()
+
+    def _crop_changed(self):
+        w = self.window()
+        if hasattr(w, "_crop_sync"):
+            w._crop_sync()
+        self.update()
+
+    def crop_press(self, e):
+        """Crop editing: True when the crop took the mouse."""
+        if not getattr(self, "crop_edit", False) or e.button() != QtCore.Qt.LeftButton:
+            return False
+        x, y = e.position().x(), e.position().y()
+        hit = self._crop_hit(x, y)
+        r = self.crop_rect()
+        self._crop_drag = (hit or "new", x, y, QtCore.QRectF(r) if r is not None else None)
+        return True
+
+    def crop_move(self, e):
+        d = getattr(self, "_crop_drag", None)
+        x, y = e.position().x(), e.position().y()
+        if d is None:
+            if getattr(self, "crop_edit", False):
+                hit = self._crop_hit(x, y)
+                cur = {"tl": QtCore.Qt.SizeFDiagCursor, "br": QtCore.Qt.SizeFDiagCursor,
+                       "tr": QtCore.Qt.SizeBDiagCursor, "bl": QtCore.Qt.SizeBDiagCursor,
+                       "t": QtCore.Qt.SizeVerCursor, "b": QtCore.Qt.SizeVerCursor, "l": QtCore.Qt.SizeHorCursor,
+                       "r": QtCore.Qt.SizeHorCursor, "move": QtCore.Qt.SizeAllCursor}.get(hit, QtCore.Qt.CrossCursor)
+                self.setCursor(cur)
+                return True
+            return False
+        kind, x0, y0, r0 = d
+        if kind == "new" or r0 is None:
+            self._crop_set_px(x0, y0, x, y)
+        elif kind == "move":
+            sp, _px = self._crop_space()
+            dx = min(max(x - x0, sp.left() - r0.left()), sp.right() - r0.right())
+            dy = min(max(y - y0, sp.top() - r0.top()), sp.bottom() - r0.bottom())
+            a_, self.crop_aspect = getattr(self, "crop_aspect", 0.0), 0.0       # a move keeps the size
+            self._crop_set_px(r0.left() + dx, r0.top() + dy, r0.right() + dx, r0.bottom() + dy)
+            self.crop_aspect = a_
+        else:
+            L, T, R, B = r0.left(), r0.top(), r0.right(), r0.bottom()
+            if "l" in kind:
+                L = x
+            if "r" in kind:
+                R = x
+            if "t" in kind:
+                T = y
+            if "b" in kind:
+                B = y
+            # the opposite side / corner stays put
+            ax = R if "l" in kind else L
+            ay = B if "t" in kind else T
+            bx = L if "l" in kind else R
+            by = T if "t" in kind else B
+            if kind in ("t", "b") and (getattr(self, "crop_aspect", 0) or 0) > 0:
+                self._crop_set_px(L, ay, R, by)
+            else:
+                self._crop_set_px(ax, ay, bx, by)
+        return True
+
+    def crop_release(self, e):
+        if getattr(self, "_crop_drag", None) is None:
+            return False
+        self._crop_drag = None
+        return True
 
     # ---- overlays, rulers and guides ----
     def img_dims(self):
@@ -811,6 +1059,9 @@ class Viewer(QOpenGLWidget):
             head = ("✓ " if n["done"] else "") + (n["author"] or "note")
             lines.append((head, n["text"], n["done"]))
         y = (overlays.RULER + 8) if (self.overlays is not None and self.overlays.s.get("rulers")) else 10
+        pp = getattr(w, "perf_panel", None)
+        if pp is not None and pp.isVisible():             # below the performance panel, not under it
+            y = max(y, pp.geometry().bottom() + 8)
         for head, text, done in lines:
             tr = fm.boundingRect(QtCore.QRect(0, 0, maxw - 20, 2000), QtCore.Qt.TextWordWrap, text)
             h = tr.height() + fm.height() + 14
@@ -1444,11 +1695,13 @@ class Viewer(QOpenGLWidget):
             lb += "  · " + self.b_colour_tag
         if not self.show_labels:
             tag = lambda *a, **k: None
+        low = self.labels_bottom
+        y_low = vh - p.fontMetrics().height() - 16
         if mode == "off":
-            tag(lb if self.show_b else la, 10, 10)
+            tag(lb if self.show_b else la, 10, y_low if low else 10)
         elif mode == "diff":
             g = f"  ×{self.diff_gain:g}" if self.diff_gain != 1 else ""
-            tag(f"Difference |A − B|{g}", 10, 10)
+            tag(f"Difference |A − B|{g}", 10, y_low if low else 10)
         elif mode == "wipe":
             (cx, cy), (nx, ny), (dx, dy) = self.wipe_geom()
             clip = QtCore.QRectF(0, 0, vw, vh) if pano else \
@@ -1471,22 +1724,21 @@ class Viewer(QOpenGLWidget):
             p.setBrush(QtGui.QColor(0, 0, 0, 120))
             p.drawEllipse(QtCore.QPointF(kx, ky), 6, 6)                    # rotate handle
             if self.show_labels:
-                # each name goes into the corner of its own side that is farthest from the line
+                # each name on its own side of the line, fully; at the bottom when asked, slid along the edge
+                import compare_export
                 fm = p.fontMetrics()
                 th = fm.height() + 6
-                r = clip.adjusted(8, 8, -8, -8)
-                corners = [(r.left(), r.top(), False, False), (r.right(), r.top(), True, False),
-                           (r.left(), r.bottom(), False, True), (r.right(), r.bottom(), True, True)]
-                used = None
-                for text, s in ((la, -1), (lb, 1)):
-                    best = None
-                    for k, (qx, qy, right, bottom) in enumerate(corners):
-                        dist = ((qx - cx) * nx + (qy - cy) * ny) * s
-                        if k != used and (best is None or dist > best[0]):
-                            best = (dist, k, qx, qy, right, bottom)
-                    _, k, qx, qy, right, bottom = best
-                    used = k
-                    tag(text, qx, qy - th if bottom else qy, right=right)
+                sizes = [(fm.horizontalAdvance(la) + 14, th), (fm.horizontalAdvance(lb) + 14, th)]
+                ox, oy = clip.left(), clip.top()
+                avoid = []
+                pp = getattr(self.window(), "perf_panel", None)
+                if pp is not None and pp.isVisible():      # not under the performance panel
+                    g_ = pp.geometry()
+                    avoid.append((g_.x() - ox - 6, g_.y() - oy - 6, g_.width() + 12, g_.height() + 12))
+                pos = compare_export.place_tags(clip.width(), clip.height(), 8, sizes, (cx - ox, cy - oy), (nx, ny),
+                                                "bottom" if low else None, avoid)
+                for text, (tx, ty) in zip((la, lb), pos):
+                    tag(text, ox + tx, oy + ty)
         else:
             if self.side_swap:
                 la, lb = lb, la
@@ -1496,8 +1748,10 @@ class Viewer(QOpenGLWidget):
                 p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0), 2))
                 p.drawLine(QtCore.QPointF(vw / 2, 0), QtCore.QPointF(vw / 2, vh))
             else:
-                tag(la, max(4, x / dpr + 6), max(4, y / dpr + 6))
-                tag(lb, max(4, (x + w / 2) / dpr + 6), max(4, y / dpr + 6))
+                ty = min(vh - p.fontMetrics().height() - 16, (y + h) / dpr - p.fontMetrics().height() - 12) if low \
+                    else max(4, y / dpr + 6)
+                tag(la, max(4, x / dpr + 6), ty)
+                tag(lb, max(4, (x + w / 2) / dpr + 6), ty)
         if self.b_missing:
             fm = p.fontMetrics()
             text = "⚠ " + self.b_missing
@@ -1517,12 +1771,35 @@ class Viewer(QOpenGLWidget):
         if self.fit_mode and not self.pano and self.model is None:
             self.fit()                       # images refit; a 3D camera keeps its view on resize
 
+    def _cam_locked(self):
+        """True (with a note in the status bar) while View ▸ Lock camera is on."""
+        if not getattr(self.r3d, "cam_locked", False):
+            return False
+        w = self.window()
+        if hasattr(w, "statusBar") and not w.statusBar().currentMessage().startswith("Camera locked"):
+            w.statusBar().showMessage("Camera locked – Alt+L (or View ▸ Lock camera) unlocks it", 3000)
+        return True
+
     # ---- mouse ----
     def wheelEvent(self, e):
         steps = e.angleDelta().y() / 120.0
         if steps:
             if self.model is not None:
-                self.r3d.zoom(steps)
+                if self._cam_locked():
+                    return
+                k = getattr(self.r3d, "cam_speed", 1.0) * (0.2 if e.modifiers() & QtCore.Qt.ControlModifier else 1.0)
+                if e.modifiers() & QtCore.Qt.ShiftModifier:   # Shift + wheel: the lens (zoom, the camera stays)
+                    import camanim
+                    r_ = self.r3d
+                    lens = camanim.lens_of(r_.FOV) * (1.08 ** (steps * k))
+                    r_.FOV = camanim.fov_of(max(4.0, min(1200.0, lens)))
+                    w = self.window()
+                    if hasattr(w, "statusBar"):
+                        w.statusBar().showMessage(f"Lens {camanim.lens_of(r_.FOV):.0f} mm  (FOV {r_.FOV:.1f}°) – "
+                                                  "Shift + wheel; View ▸ Camera… for exact values", 2500)
+                    self.update()
+                    return
+                self.r3d.zoom(steps * k)                  # Ctrl: fine
                 self.update()
             elif self.pano:
                 self.set_fov(self.fov / (1.15 ** steps))
@@ -1533,6 +1810,8 @@ class Viewer(QOpenGLWidget):
         return getattr(self.window(), "ann", None)
 
     def mousePressEvent(self, e):
+        if self.crop_press(e):                             # drawing / editing the view crop
+            return
         alt = bool(e.modifiers() & QtCore.Qt.AltModifier)
         mx, my = e.position().x(), e.position().y()
         ov = self.overlays
@@ -1652,6 +1931,8 @@ class Viewer(QOpenGLWidget):
             QtGui.QCursor.setPos(self.mapToGlobal(QtCore.QPoint(int(nx), int(ny))))
 
     def mouseMoveEvent(self, e):
+        if self.crop_move(e):
+            return
         if getattr(self, "anim_scrub", None) is not None:
             ab = self.window().anim_bar
             last, acc, i0 = self.anim_scrub
@@ -1709,11 +1990,15 @@ class Viewer(QOpenGLWidget):
                 pos = e.position()
                 dx, dy = pos.x() - self.look_last.x(), pos.y() - self.look_last.y()
                 self.look_last = pos
-                if abs(dx) < self.width() * 0.5 and abs(dy) < self.height() * 0.5:
+                if self.r3d.cam_locked:
+                    self._cam_locked()                  # (says so; clicks still select)
+                elif abs(dx) < self.width() * 0.5 and abs(dy) < self.height() * 0.5:
+                    k = getattr(self.r3d, "cam_speed", 1.0) * \
+                        (0.2 if e.modifiers() & QtCore.Qt.ControlModifier else 1.0)     # Ctrl: fine
                     if self.drag3d == "orbit":
-                        self.r3d.orbit(dx, dy)
+                        self.r3d.orbit(dx * k, dy * k)
                     else:
-                        self.r3d.pan(dx, dy, self.height())
+                        self.r3d.pan(dx * k, dy * k, self.height())
                     self.update()
                     self._wrap_cursor(pos)
             return
@@ -1913,6 +2198,8 @@ class Viewer(QOpenGLWidget):
         return min(max(u, 0.0), 0.999999), min(max(v, 0.0), 0.999999)
 
     def mouseReleaseEvent(self, e):
+        if self.crop_release(e):
+            return
         if getattr(self, "anim_scrub", None) is not None:
             self.anim_scrub = None
             return
@@ -1960,6 +2247,14 @@ class Viewer(QOpenGLWidget):
             self.wipe_drag = None
         c = getattr(self, "click3d", None)
         self.click3d = None
+        if self.model is not None and c and not c[1] and e.button() == QtCore.Qt.LeftButton and \
+                e.modifiers() & QtCore.Qt.AltModifier:
+            d = e.position() - c[0]
+            if abs(d.x()) + abs(d.y()) < 4:              # Alt+click: that point becomes the camera's target
+                r = self.devicePixelRatioF()
+                w = self.window()
+                if hasattr(w, "look_at_point"):
+                    w.look_at_point(e.position().x() * r, e.position().y() * r)
         if self.model is not None and c and c[1] and e.button() == QtCore.Qt.LeftButton:
             d = e.position() - c[0]
             if abs(d.x()) + abs(d.y()) < 4:              # a click, not a drag: select what is under it
@@ -1972,6 +2267,12 @@ class Viewer(QOpenGLWidget):
 
     def mouseDoubleClickEvent(self, e):
         w = self.window()
+        if self.model is not None and e.button() == QtCore.Qt.LeftButton and hasattr(w, "_face_pick_on") and \
+                w._face_pick_on():
+            r = self.devicePixelRatioF()
+            w._face_clicked(e.position().x() * r, e.position().y() * r,
+                            bool(e.modifiers() & QtCore.Qt.ControlModifier), island=True)
+            return
         if self.model is not None and e.button() == QtCore.Qt.LeftButton and \
                 any(getattr(self.model.meshes[i], "prim", None) for i in getattr(w, "sel_meshes", ()) if
                     i < len(self.model.meshes)):
@@ -2019,7 +2320,7 @@ MARKER_COLOURS = [("Red", "#ff5a50"), ("Orange", "#ff9f40"), ("Yellow", "#ffd66b
 class MarkerDialog(QtWidgets.QDialog):
     """Name, frame and colour of a timeline marker."""
 
-    def __init__(self, parent, frame, name="", colour="#ff9f40", frames=None, existing=False):
+    def __init__(self, parent, frame, name="", colour="#ff9f40", frames=None, existing=False, length=1):
         super().__init__(parent)
         self.setWindowTitle("Edit marker" if existing else "Add marker")
         lay = QtWidgets.QFormLayout(self)
@@ -2031,6 +2332,23 @@ class MarkerDialog(QtWidgets.QDialog):
         self.sp.setRange(lo, hi)
         self.sp.setValue(frame)
         lay.addRow("Frame", self.sp)
+        self.sp_len = QtWidgets.QSpinBox()                 # a marker can span frames (like After Effects)
+        self.sp_len.setRange(1, max(1, (hi - lo + 1) if frames else 10 ** 7))
+        self.sp_len.setValue(max(1, int(length or 1)))
+        self.sp_len.setSuffix(" frames")
+        self.sp_len.setToolTip("How many frames the marker covers – 1: a single frame; more: a range\n"
+                               "(drawn as a bar above the timeline, e.g. a shot, a take, a part to fix)")
+        self.lb_len = QtWidgets.QLabel()
+        self.lb_len.setStyleSheet("color:#999;")
+        lr = QtWidgets.QHBoxLayout()
+        lr.addWidget(self.sp_len)
+        lr.addWidget(self.lb_len, 1)
+        lay.addRow("Length", lr)
+        upd = lambda *_: self.lb_len.setText("" if self.sp_len.value() <= 1 else
+                                             f"  to frame {self.sp.value() + self.sp_len.value() - 1}")
+        self.sp.valueChanged.connect(upd)
+        self.sp_len.valueChanged.connect(upd)
+        upd()
         self.colour = colour
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(3)
@@ -2079,13 +2397,17 @@ class MarkerDialog(QtWidgets.QDialog):
         self.accept()
 
     def value(self):
-        return {"frame": self.sp.value(), "name": self.ed.text().strip(), "colour": self.colour}
+        v = {"frame": self.sp.value(), "name": self.ed.text().strip(), "colour": self.colour}
+        if self.sp_len.value() > 1:
+            v["length"] = self.sp_len.value()
+        return v
 
 
 class Timeline(QtWidgets.QWidget):
     scrubbed = QtCore.Signal(int)
     markerMenu = QtCore.Signal(int, QtCore.QPoint)      # index under the mouse, global position
     markerEdit = QtCore.Signal(int)                     # index of the marker frame double-clicked
+    camKeyMoved = QtCore.Signal(int, int)               # a camera key dragged: from index, to index
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -2247,7 +2569,20 @@ class Timeline(QtWidgets.QWidget):
             p.setFont(f)
             fm = p.fontMetrics()
             last_right = -1e9
-            for idx, frame, name, colour in sorted(self.markers, key=lambda mk: mk[0]):
+            # ranges (markers with a length): thin bars above the track, overlapping ones in lanes
+            for (idx, _fr, _nm, colour, i_end, _ln), lane in self._range_lanes():
+                c = QtGui.QColor(colour if self.marker_show["colour"] else "#d8d8d8")
+                xa = track.left() + track.width() * idx / self.n
+                xb = track.left() + track.width() * (i_end + 1) / self.n
+                y = self.RANGE_Y + lane * self.RANGE_STEP
+                c.setAlpha(230)
+                p.fillRect(QtCore.QRectF(xa, y, max(2.0, xb - xa), self.RANGE_H), c)
+                c.setAlpha(45)                            # a faint band over the track
+                p.fillRect(QtCore.QRectF(xa, track.top(), max(2.0, xb - xa), track.height()), c)
+                c.setAlpha(230)
+                p.setPen(QtGui.QPen(c, 1))
+                p.drawLine(QtCore.QPointF(xb - 0.5, y), QtCore.QPointF(xb - 0.5, track.bottom()))   # its end
+            for idx, frame, name, colour, *_r in sorted(self.markers, key=lambda mk: mk[0]):
                 xm = track.left() + track.width() * (idx + 0.5) / self.n
                 c = QtGui.QColor(colour if self.marker_show["colour"] else "#d8d8d8")
                 p.setPen(QtGui.QPen(c, 2))
@@ -2268,6 +2603,18 @@ class Timeline(QtWidgets.QWidget):
                     p.setPen(c)
                     p.drawText(QtCore.QRectF(xm + 3, 18, tw + 2, 16), QtCore.Qt.AlignLeft, txt)
                     last_right = xm + 3 + tw
+        # camera keys: small blue diamonds on the track
+        ck = getattr(self, "cam_keys", None)
+        if ck:
+            p.setPen(QtGui.QPen(QtGui.QColor(10, 20, 40), 1))
+            p.setBrush(QtGui.QColor(120, 175, 255))
+            yc = track.center().y()
+            for idx in ck:
+                if 0 <= idx < self.n:
+                    xk = track.left() + track.width() * (idx + 0.5) / self.n
+                    p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(xk, yc - 5), QtCore.QPointF(xk + 5, yc),
+                                                   QtCore.QPointF(xk, yc + 5), QtCore.QPointF(xk - 5, yc)]))
+            p.setBrush(QtCore.Qt.NoBrush)
         # labels
         p.setPen(QtGui.QColor(150, 150, 150))
         f = p.font()
@@ -2311,6 +2658,36 @@ class Timeline(QtWidgets.QWidget):
                 best = (d, idx)
         return best[1] if best else None
 
+    RANGE_Y, RANGE_H, RANGE_STEP, RANGE_LANES = 7, 3, 4, 4
+
+    def _range_lanes(self):
+        """[(marker, lane)] for the markers with a length: overlapping ones go to the next lane (at most 4)."""
+        rs = sorted((mk for mk in self.markers if len(mk) > 5 and mk[5] > 1), key=lambda mk: (mk[0], -mk[4]))
+        ends, out = [], []
+        for mk in rs:
+            lane = next((k for k, e in enumerate(ends) if e < mk[0]), None)
+            if lane is None:
+                if len(ends) < self.RANGE_LANES:
+                    ends.append(-1)
+                    lane = len(ends) - 1
+                else:
+                    lane = self.RANGE_LANES - 1
+            ends[lane] = max(ends[lane], mk[4])
+            out.append((mk, lane))
+        return out
+
+    def range_at(self, x, y):
+        """The range marker whose bar is under (x, y), or None."""
+        if not self.markers or self.n == 0:
+            return None
+        m = 8
+        w = self.width() - 2 * m
+        for mk, lane in reversed(self._range_lanes()):
+            yb = self.RANGE_Y + lane * self.RANGE_STEP
+            if yb - 2 <= y <= yb + self.RANGE_H + 2 and m + w * mk[0] / self.n - 2 <= x <= m + w * (mk[4] + 1) / self.n + 2:
+                return mk
+        return None
+
     def marker_at(self, x, tol=5):
         """The marker near x (closest), or None."""
         if not self.markers or self.n == 0:
@@ -2325,16 +2702,83 @@ class Timeline(QtWidgets.QWidget):
                 best = (d, mk)
         return best[1] if best else None
 
+    SNAP_PX = 16
+
+    def snap_points(self):
+        """Frames the playhead snaps to with Shift held: [(index, what)]."""
+        pts = [(0, "Start"), (self.n - 1, "End")]
+        if self.rng:
+            pts += [(self.rng[0], "In"), (self.rng[1], "Out")]
+        for mk in self.markers:
+            nm = mk[2] if len(mk) > 2 and mk[2] else "Marker"
+            pts.append((mk[0], nm))
+            if len(mk) > 5 and mk[5] > 1:
+                pts.append((mk[4], f"{nm} (end)"))
+        pts += [(i, "Note") for i in self.notes]
+        pts += [(i, "Bad frame") for i in self.bad] + [(i, "Small file") for i in self.small]
+        pts += [(i, "NaN / fireflies") for i in self.pixel_bad]
+        for i in self.gaps:
+            pts += [(i, "Missing frames"), (i + 1, "Missing frames")]
+        pts += [(i, "Camera key") for i in (getattr(self, "cam_keys", None) or [])]
+        return [(int(i), w) for i, w in pts if 0 <= i < self.n]
+
     def _scrub(self, x):
         if self.n == 0:
             return
-        self.scrubbed.emit(self._index_at(x))
+        i = self._index_at(x)
+        if QtWidgets.QApplication.keyboardModifiers() & QtCore.Qt.ShiftModifier:
+            m = 8
+            w = max(1, self.width() - 2 * m)
+            px = lambda k: m + w * (k + 0.5) / self.n
+            best = min(self.snap_points(), key=lambda p: abs(px(p[0]) - x), default=None)
+            if best is not None and abs(px(best[0]) - x) <= self.SNAP_PX:
+                i = best[0]
+                fr = self.frames[i] if i < len(self.frames) else i + 1
+                QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(int(px(i)), -8)),
+                                            f"▼ {best[1]} – frame {fr}", self)
+            else:
+                QtWidgets.QToolTip.hideText()
+        self.scrubbed.emit(i)
+
+    def cam_key_at(self, x, y):
+        """The camera key (index) whose diamond is under (x, y), or None."""
+        ck = getattr(self, "cam_keys", None)
+        if not ck or self.n == 0 or not (6 - 7 <= y <= 16 + 7):
+            return None
+        m = 8
+        w = self.width() - 2 * m
+        best = None
+        for idx in ck:
+            d = abs(m + w * (idx + 0.5) / self.n - x)
+            if d <= 6 and (best is None or d < best[0]):
+                best = (d, idx)
+        return best[1] if best else None
+
+    def mouseReleaseEvent(self, e):
+        d = getattr(self, "_ck_drag", None)
+        if d is not None:
+            self._ck_drag = None
+            src, to = d
+            self.cam_keys = getattr(self, "_ck_keep", self.cam_keys)
+            if to != src:
+                self.camKeyMoved.emit(src, to)
+            self.update()
 
     def mousePressEvent(self, e):
         if self.n == 0:
             return
+        if e.button() == QtCore.Qt.LeftButton:
+            ck = self.cam_key_at(e.position().x(), e.position().y())
+            if ck is not None and getattr(self, "cam_keys_locked", False):
+                self.scrubbed.emit(ck)            # locked keys: a click only goes to the key
+                return
+            if ck is not None:                    # drag a camera key to another frame
+                self._ck_drag = [ck, ck]
+                self._ck_keep = list(self.cam_keys)
+                self.scrubbed.emit(ck)
+                return
         if e.button() == QtCore.Qt.RightButton:
-            mk = self.marker_at(e.position().x())
+            mk = self.marker_at(e.position().x()) or self.range_at(e.position().x(), e.position().y())
             self.markerMenu.emit(mk[0] if mk else self._index_at(e.position().x()), e.globalPosition().toPoint())
             return
         mk = self.marker_at(e.position().x())
@@ -2349,17 +2793,35 @@ class Timeline(QtWidgets.QWidget):
         self._scrub(e.position().x())
 
     def mouseDoubleClickEvent(self, e):
-        mk = self.marker_at(e.position().x())
+        mk = self.marker_at(e.position().x()) or self.range_at(e.position().x(), e.position().y())
         if mk is not None and e.button() == QtCore.Qt.LeftButton:
             self.markerEdit.emit(mk[0])
 
     def mouseMoveEvent(self, e):
+        d = getattr(self, "_ck_drag", None)
+        if d is not None and e.buttons() & QtCore.Qt.LeftButton:
+            to = self._index_at(e.position().x())
+            if to != d[1] and (to == d[0] or to not in self._ck_keep):
+                d[1] = to
+                self.cam_keys = [to if k == d[0] else k for k in self._ck_keep]
+                self.setToolTip(f"Camera key → frame {self.frames[to] if to < len(self.frames) else to + 1}")
+                self.update()
+            return
         if e.buttons() & QtCore.Qt.LeftButton:
             self._scrub(e.position().x())
             return
-        mk = self.marker_at(e.position().x())
-        tip = f"Frame {mk[1]}" + (f" – {mk[2]}" if mk[2] else "") + "\nDouble-click to edit, right-click for more" \
-            if mk else self._problem_tip(e.position().x())
+        if self.cam_key_at(e.position().x(), e.position().y()) is not None:
+            tip = "Camera key – drag it to another frame, right-click for more"
+            if tip != self.toolTip():
+                self.setToolTip(tip)
+            return
+        mk = self.marker_at(e.position().x()) or self.range_at(e.position().x(), e.position().y())
+        if mk and len(mk) > 5 and mk[5] > 1:
+            tip = f"Frames {mk[1]} – {mk[1] + mk[5] - 1}  ({mk[5]} frames)" + (f" – {mk[2]}" if mk[2] else "") + \
+                "\nDouble-click to edit, right-click for more (In / Out to this range)"
+        else:
+            tip = f"Frame {mk[1]}" + (f" – {mk[2]}" if mk[2] else "") + "\nDouble-click to edit, right-click for more" \
+                if mk else self._problem_tip(e.position().x())
         ni = self.note_at(e.position().x()) if not mk else None
         if ni is not None:
             fr = self.frames[ni] if ni < len(self.frames) else ni
@@ -2566,12 +3028,13 @@ class ExportModelDialog(QtWidgets.QDialog):
         self.cb_fbx_up.setCurrentIndex(max(0, self.cb_fbx_up.findData(s.value("mexp_fbx_axes", "z_cm"))))
         self.lb_fbx_up = QtWidgets.QLabel("FBX for")
         form.addRow(self.lb_fbx_up, self.cb_fbx_up)
-        self.ck_fbx_ascii = QtWidgets.QCheckBox("Write FBX as text (ASCII) – Blender can't open that")
+        self.ck_fbx_ascii = QtWidgets.QCheckBox("Write FBX as text (ASCII) – rarely needed; Blender can't open it")
         self.ck_fbx_ascii.setToolTip("Off (default): binary FBX, which every program reads.\n"
                                      "On: FBX 7.4 text – readable in a text editor; 3ds Max, Maya and Unreal open it")
         self.ck_fbx_ascii.setChecked(s.value("mexp_fbx_ascii", "false") in (True, "true"))
         self.ck_fbx_ascii.toggled.connect(self._update)
         form.addRow("", self.ck_fbx_ascii)
+        self.cb_fbx_up.currentIndexChanged.connect(self._update)   # Blender: the text choice is not shown
         self.cb_pose = None
         if getattr(m, "skeleton", None) is not None:      # an animated model: which pose goes into the file
             self.cb_pose = QtWidgets.QComboBox()
@@ -2587,11 +3050,24 @@ class ExportModelDialog(QtWidgets.QDialog):
             ab = main.anim_bar
             rg = ab.range_idx()
             self.cb_takes.addItem(f"All takes, whole  ({len(m.skeleton.anims)})", "all")
-            self.cb_takes.addItem(f"The take shown, In – Out" + (f"  (frames {rg[0] + 1} – {rg[1] + 1})" if rg else
-                                                                  "  (whole – no In / Out set)"), "inout")
-            self.cb_takes.setCurrentIndex(max(0, self.cb_takes.findData(s.value("mexp_takes", "all"))))
+            tk = ab.anim().name if ab.anim() is not None else "the take shown"
+            self.cb_takes.addItem(f"In – Out of “{tk}”" + (f"  (frames {rg[0] + 1} – {rg[1] + 1})" if rg else
+                                                         "  (no In / Out set: the whole take)"), "inout")
+            self.cb_takes.setToolTip("All takes from start to end, or only the part between In and Out (Alt+I / Alt+O\n"
+                                     "on the animation bar) of the take shown")
+            # an In / Out set on the timeline: that is most likely what is wanted
+            self.cb_takes.setCurrentIndex(1 if rg else max(0, self.cb_takes.findData(s.value("mexp_takes", "all"))))
             self.lb_takes = QtWidgets.QLabel("Animation")
             form.addRow(self.lb_takes, self.cb_takes)
+            self.ck_keep_fr = QtWidgets.QCheckBox("Keep the frame numbers (In – Out starts at its own frame, not at 1)")
+            self.ck_keep_fr.setToolTip("Off: the In – Out part starts at frame 1 (Blender) / 0 (Unreal).\n"
+                                       "On: it keeps EXR View's frame numbers – frame 61 here is frame 61 in Blender\n"
+                                       "(Unreal counts from 0: frame 60). Use the same choice for the camera.")
+            self.ck_keep_fr.setChecked(s.value("exp_keep_frames", "false") in (True, "true"))
+            form.addRow("", self.ck_keep_fr)
+            self.cb_takes.currentIndexChanged.connect(
+                lambda *_: self.ck_keep_fr.setEnabled(self.cb_takes.currentData() == "inout"))
+            self.ck_keep_fr.setEnabled(self.cb_takes.currentData() == "inout")
         self.ck_shown_tex = None
         shown = self._shown_texture_name()
         if shown:                       # the UV checker or a temporary picture is on the model now
@@ -2677,6 +3153,7 @@ class ExportModelDialog(QtWidgets.QDialog):
             animated = self.cb_pose.currentData() == "animated"
             self.cb_takes.setVisible(animated)
             self.lb_takes.setVisible(animated)
+            self.ck_keep_fr.setVisible(animated)
             if animated and ext not in (".glb", ".gltf", ".fbx"):
                 notes.insert(0, "<b style='color:#e6aa3c'>Animated export writes FBX, GLB or glTF – choose one of "
                                 "them above</b>")
@@ -2698,7 +3175,12 @@ class ExportModelDialog(QtWidgets.QDialog):
                      "GLB / USDZ)")
         self.cb_fbx_up.setVisible(ext == ".fbx")
         self.lb_fbx_up.setVisible(ext == ".fbx")
-        self.ck_fbx_ascii.setVisible(ext == ".fbx")
+        blender = self.cb_fbx_up.currentData() == "z_m"
+        if blender and self.ck_fbx_ascii.isChecked():     # Blender reads only binary FBX
+            self.ck_fbx_ascii.blockSignals(True)
+            self.ck_fbx_ascii.setChecked(False)
+            self.ck_fbx_ascii.blockSignals(False)
+        self.ck_fbx_ascii.setVisible(ext == ".fbx" and not blender)
         if ext == ".fbx":
             notes.append(("FBX as text (7.4 ASCII) – 3ds Max, Maya and Unreal read it, <b>Blender does not</b>"
                           if self.ck_fbx_ascii.isChecked() else
@@ -2769,6 +3251,7 @@ class ExportModelDialog(QtWidgets.QDialog):
         if self.cb_pose is not None:
             s.setValue("mexp_pose", self.cb_pose.currentData())
             s.setValue("mexp_takes", self.cb_takes.currentData())
+            s.setValue("exp_keep_frames", "true" if self.ck_keep_fr.isChecked() else "false")
         s.setValue("mexp_what", what)
         if self.ck_shown_tex is not None:
             s.setValue("mexp_shown_tex", self.ck_shown_tex.isChecked())
@@ -2822,16 +3305,17 @@ class ExportModelDialog(QtWidgets.QDialog):
                     if self.cb_takes.currentData() == "inout" and ab.anim() is not None:
                         lo, hi = ab.play_bounds()
                         takes = [(ab.cb_take.currentIndex(), lo, hi)]
+                    keep_t = bool(takes) and self.ck_keep_fr.isChecked()
                     obl = [ob] if not isinstance(ob, list) else ob
                     if p.lower().endswith(".fbx"):
                         import fbx_anim
                         fbx_anim.write(p, main.viewer.model, obl, z_up, mpu,
                                        fbx_z_up=self.cb_fbx_up.currentData().startswith("z"),
                                        fbx_metres=self.cb_fbx_up.currentData().endswith("_m"), takes=takes,
-                                       binary=model_export.FBX_BINARY)
+                                       binary=model_export.FBX_BINARY, keep_time=keep_t)
                     else:
                         gltf_anim.write(p, main.viewer.model, obl, z_up, mpu,
-                                        binary=p.lower().endswith(".glb"), takes=takes)
+                                        binary=p.lower().endswith(".glb"), takes=takes, keep_time=keep_t)
                     continue
                 with (contextlib.nullcontext() if frame else anim3d.at_rest(main.viewer.model)):
                     model_export.export(p, main.viewer.model, ob, z_up, mpu, at_origin=self.ck_origin.isChecked(),
@@ -2921,6 +3405,12 @@ def _short_n(n):
     if n >= 1_000:
         return f"{n / 1e3:.1f}k"
     return str(n)
+
+
+def _translate4(off):
+    P = np.identity(4)
+    P[:3, 3] = off
+    return P
 
 
 class ObjectsPanel(QtWidgets.QWidget):
@@ -3376,10 +3866,26 @@ class ObjectsPanel(QtWidgets.QWidget):
             return
         if 0 <= r < len(self.parents):
             st = getattr(self.main, "lod_state", None)
-            ix = self._meshes_of(r)
+            mods = QtWidgets.QApplication.keyboardModifiers()
+            rows = [r]
+            if mods & (QtCore.Qt.ShiftModifier | QtCore.Qt.ControlModifier):
+                # Shift / Ctrl: every object row the list has selected (a range, or added one by one)
+                rows = []
+                for it in self.lst.selectedItems():
+                    dd = it.data(0, self.ROLE)
+                    if dd and dd[0] == "obj" and 0 <= dd[1] < len(self.parents) and \
+                            not self._row_locked(dd[1], "sel"):
+                        rows.append(dd[1])
+                if not rows:
+                    self.main.select_objects(set())
+                    return
+            ix = []
+            for rr in rows:
+                ix += self._meshes_of(rr)
             if st and st["mode"] == "file":
                 ix = [i for i in ix if i in st["groups"][st["shown"]]]
-            self.main.select_objects(set(ix), self.parents[r][0])
+            name = self.parents[rows[0]][0] if len(rows) == 1 else f"{len(rows)} objects"
+            self.main.select_objects(set(ix), name)
 
     def group_of(self, mesh_index):
         for n, ix, _t in self.groups:
@@ -3583,6 +4089,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.grade.from_json(self.settings.value("grade", ""))
         self.grade_changed(save=False)
         self.viewer.show_labels = self.settings.value("cmp_labels", True) in (True, "true")
+        self.viewer.labels_bottom = self.settings.value("cmp_names_bottom", False) in (True, "true")
         self.cache_b = None
         self.b_index = {}          # frame number -> index in seq_b
         self.b_by_number = False   # B follows A by frame number (else by position)
@@ -3603,6 +4110,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ann = annotate.Controller(self)
         import pbr
         pbr.load_settings(self.viewer.r3d.pbr, self.settings)
+        self.notes3d = []          # notes on the 3D model [{"kind": object / point / frame, …}] (beside the model)
+        self._note_pick = None     # a note waiting for its point (the next click on the model)
         self.notes = []            # notes on frames [{"frame", "text", "author", "time", "done"}] (beside the sequence)
         self.settings.remove("markers_map")        # markers were remembered per sequence in 1.29
         try:
@@ -3638,6 +4147,9 @@ class MainWindow(QtWidgets.QMainWindow):
         lay.addWidget(self.split, 1)
         import anim3d
         self.anim_bar = anim3d.make_bar(self)              # play animated 3D models (shown only for them)
+        import camanim
+        self.cam_bar = camanim.make_bar(self)              # camera keys (View ▸ Camera animation, Ctrl+K)
+        lay.addWidget(self.cam_bar)
         lay.addWidget(self.anim_bar)
         lay.addWidget(self.transport)
         self.setCentralWidget(central)
@@ -4015,12 +4527,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_overlays.setToolTip("Centre cross, grid, thirds, safe areas, aspect masks … (Ctrl+')\n"
                                      "The arrow: choose overlays, rulers (Ctrl+R) and guides (Ctrl+;)")
         self.act_overlays.toggled.connect(lambda on: (self.overlays.set(on=bool(on)), self.overlays_changed()))
-        self.overlay_menu = QtWidgets.QMenu(self)
-        self.overlay_menu.aboutToShow.connect(self._fill_overlay_menu)
+        if getattr(self, "overlay_menu", None) is None:   # (the 3D bar may have made it already)
+            self.overlay_menu = QtWidgets.QMenu(self)
+            self.overlay_menu.aboutToShow.connect(self._fill_overlay_menu)
         self.act_overlays.setMenu(self.overlay_menu)
         w = tb2.widgetForAction(self.act_overlays)
         if isinstance(w, QtWidgets.QToolButton):
             w.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        self._add_crop_action(tb2)
         # Guides: coloured while guides are shown; a click hides / shows them; the arrow: rulers and guides
         self.act_guides = tb2.addAction("Guides")
         self.act_guides.setCheckable(True)
@@ -4261,7 +4775,8 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("Ctrl+;", lambda: self._toggle_overlay("guides_on"))
         sc("Ctrl+L", self.toggle_guides_lock)
         sc("I", self.set_in)
-        sc("Alt+O", lambda: self._anim_on() and self.anim_bar.set_out())
+        sc("Alt+I", self.set_in)                           # 3D: Alt+I / Alt+O (O is the Outliner there)
+        sc("Alt+O", lambda: self.anim_bar.set_out() if self._anim_on() else (self.seq and self.set_out()))
         sc("O", lambda: self.toggle_outliner(not self.outliner.isVisible()) if self.viewer.model is not None
            else self.set_out())                  # 3D: the Outliner; images: out point
         sc("Alt+X", self.clear_in_out)
@@ -4285,6 +4800,7 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("Home", self.go_start)
         sc("End", self.go_end)
         sc("F", self.viewer.fit)
+        sc("Ctrl+F", self.fit_selected)
         # 3D: Ctrl+0 … 9 keeps the camera view, 0 … 9 brings it back (as in Unreal); sequences: 1 / 2 zoom, 0 exposure
         for k in range(10):
             kp = QtGui.QShortcut(QtGui.QKeySequence(QtCore.QKeyCombination(QtCore.Qt.ControlModifier | QtCore.Qt.KeypadModifier, QtCore.Qt.Key(QtCore.Qt.Key_0.value + k))),
@@ -4312,7 +4828,17 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("Shift+L", self.toggle_hdri_bg)
         sc("C", lambda: self._chan_key(0))
         sc("Ctrl+Z", lambda: self.undo_edit() if self.viewer.model is not None else None)
+        sc("Ctrl+Y", lambda: self.redo_edit() if self.viewer.model is not None else None)
+        sc("Ctrl+Shift+Z", lambda: self.redo_edit() if self.viewer.model is not None else None)
         sc("Ctrl+B", lambda: self.drop_to_origin() if self.viewer.model is not None else None)
+        sc("Alt+B", lambda: self.restore_transforms() if self.viewer.model is not None else None)
+        for k_, (key_, _lab) in enumerate(self.VIEW_PRESETS):
+            sc(f"Alt+{k_ + 1}", lambda kk=key_: self.view_preset(kk) if self.viewer.model is not None else None)
+        sc("Alt+0", lambda: self.toggle_ortho() if self.viewer.model is not None else None)
+        sc("Alt+L", lambda: self.toggle_cam_lock() if self.viewer.model is not None else None)
+        sc("Ctrl+K", lambda: self.cam_bar.key_here() if self.viewer.model is not None else None)
+        sc("Ctrl+Alt+K", lambda: self.cam_bar.delete_here() if self.viewer.model is not None else None)
+        sc("Ctrl+Shift+V", lambda: self.show_camera_window() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+X", lambda: self.show_textures() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+L", lambda: self.show_lods() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+W", lambda: self.auto_uv() if self.viewer.model is not None else None)
@@ -4359,7 +4885,15 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("Insert", lambda: self.toggle_pivot_only() if self.viewer.model is not None else None)
         sc("V", lambda: self.btn_snap_vertex.toggle() if self.viewer.model is not None and self.btn_snap.isEnabled()
            else None)
-        sc("Escape", self.measure_escape)
+        sc("Escape", lambda: self.toggle_clean_view(False) if getattr(self, "clean_state", None) else
+           self.crop_edit_toggle(False) if getattr(self.viewer, "crop_edit", False) else
+           (None if self._note_pick_cancel() else
+            self.set_uv_faces({}) if getattr(self, "uv_face_sel", None) else self.measure_escape()))
+        sc("Shift+C", lambda: self.crop_edit_toggle())
+        sc("Ctrl+Shift+C", lambda: self.copy_view())
+        tab = QtGui.QShortcut(QtGui.QKeySequence("Tab"), self)  # this window only: dialogs keep their Tab
+        tab.setContext(QtCore.Qt.WindowShortcut)
+        tab.activated.connect(lambda: self.toggle_clean_view())
         sc("Return", lambda: self.measure_finish() if self.viewer.model is not None else None)
         sc("Enter", lambda: self.measure_finish() if self.viewer.model is not None else None)
         sc("Backspace", lambda: self.measure_back() if self.viewer.model is not None else None)
@@ -4378,7 +4912,8 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("M", self.toggle_sound)
         sc("Alt+S", self.toggle_sound)
         sc("S", self.toggle_wave)
-        sc("Ctrl+S", self.save_session)
+        sc("Ctrl+S", lambda: self.save_scene(ask=not self._is_scene()) if self.viewer.model is not None
+           else self.save_session())
 
     # ---------- A|B compare toolbar (shown only while B is open) ----------
     def _build_toolbar_b(self):
@@ -4623,6 +5158,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_zup.setCheckable(True)
         self.act_zup.setToolTip("The model uses Z as up (e.g. exported from 3ds Max) – rotate it upright (U)")
         self.act_zup.toggled.connect(self._toggle_zup)
+        self.act_zup_mem = tb.addAction("Remember")
+        self.act_zup_mem.setCheckable(True)
+        self.act_zup_mem.setToolTip("Remember Z-up (on or off) for this file: next time it opens already turned the\n"
+                                    "right way. Click again to forget it.")
+        self.act_zup_mem.toggled.connect(self._toggle_zup_memory)
         tb.addWidget(QtWidgets.QLabel("  Units "))
         self.cb_units3d = QtWidgets.QComboBox()
         self.cb_units3d.addItems(["from file"] + [n for n, _ in model3d.UNIT_CHOICES])
@@ -4634,8 +5174,31 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cb_units3d.currentIndexChanged.connect(self._apply_units)
         tb.addWidget(self.cb_units3d)
         tb.addSeparator()
+        self.act_overlays3d = tb.addAction("Overlays")
+        self.act_overlays3d.setCheckable(True)
+        self.act_overlays3d.setChecked(bool(self.overlays.s["on"]))
+        self.act_overlays3d.setToolTip("Centre cross, grid, thirds, golden ratio, diagonals, safe areas and aspect masks\n"
+                                       "over the 3D view (Ctrl+') – the same ones as for pictures; the arrow chooses")
+        self.act_overlays3d.toggled.connect(lambda on: (self.overlays.set(on=bool(on)), self.overlays_changed()))
+        if getattr(self, "overlay_menu", None) is None:
+            self.overlay_menu = QtWidgets.QMenu(self)
+            self.overlay_menu.aboutToShow.connect(self._fill_overlay_menu)
+        self.act_overlays3d.setMenu(self.overlay_menu)
+        w3 = tb.widgetForAction(self.act_overlays3d)
+        if isinstance(w3, QtWidgets.QToolButton):
+            w3.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        self._add_crop_action(tb)
+        self.btn_view3d = QtWidgets.QToolButton()
+        self.btn_view3d.setText("View")
+        self.btn_view3d.setToolTip("Front, back, left, right, top, bottom and isometric views (Alt+1 … 7) and\n"
+                                   "perspective / orthographic (Alt+0)")
+        self.btn_view3d.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        m_v = QtWidgets.QMenu(self.btn_view3d)
+        m_v.aboutToShow.connect(lambda: self._fill_view_menu(m_v))
+        self.btn_view3d.setMenu(m_v)
+        tb.addWidget(self.btn_view3d)
         a = tb.addAction("Fit")
-        a.setToolTip("Frame the model (F or double-click)")
+        a.setToolTip("Frame the model (F or double-click); Ctrl+F frames only the selected objects")
         a.triggered.connect(self.viewer.fit)
         # the editing tools in a second row (one row no longer fits)
         tb = QtWidgets.QToolBar("3D tools")
@@ -4660,12 +5223,21 @@ class MainWindow(QtWidgets.QMainWindow):
         m_mod.aboutToShow.connect(lambda: self._fill_model_menu(m_mod))
         self.btn_model.setMenu(m_mod)
         tb.addWidget(self.btn_model)
+        self.btn_prims = QtWidgets.QToolButton()
+        self.btn_prims.setText("Simple meshes")
+        self.btn_prims.setToolTip("Box, plane, sphere, cylinder, cone, capsule – quick stand-ins for checks\n"
+                                  "(Shift+A: a box; double-click one for its sizes, Delete removes it)")
+        self.btn_prims.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        m_pr = QtWidgets.QMenu(self.btn_prims)
+        m_pr.aboutToShow.connect(lambda: self._fill_prims_menu(m_pr))
+        self.btn_prims.setMenu(m_pr)
+        tb.addWidget(self.btn_prims)
         tb.addSeparator()
         self.gizmo_btns = {}
         for mode, txt, key, tip in (("select", "Select", "Q", "Select objects (click), no gizmo"),
-                                    ("move", "Move", "W", "Move the selected objects (or the whole model)"),
-                                    ("rotate", "Rotate", "E", "Rotate around each object's pivot"),
-                                    ("scale", "Scale", "R", "Scale around each object's pivot (centre box: uniform)"),
+                                    ("move", "Move", "W", "Move the selected objects (or the whole model)\nHold Shift / Ctrl+Shift / Ctrl: 1 / 10 / 0.1 grid steps"),
+                                    ("rotate", "Rotate", "E", "Rotate around each object's pivot\nHold Shift / Ctrl+Shift / Ctrl: 15° / 45° / 1° steps"),
+                                    ("scale", "Scale", "R", "Scale around each object's pivot (centre box: uniform)\nHold Shift / Ctrl+Shift / Ctrl: 10 / 50 / 1 % steps"),
                                     ("measure", "Measure", "K", "Measure distances and areas: click points on the model")):
             b = QtWidgets.QToolButton()
             b.setText(txt)
@@ -4724,6 +5296,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_uv.setToolTip("Show the UV map next to the model: islands, overlaps, wire, checker;\n"
                                "drag the bar between them to change the sizes")
         self.act_uv.toggled.connect(self.toggle_uv_panel)
+        self.act_drop = tb.addAction("Drop to origin")
+        self.act_drop.setToolTip("Pivot to the bottom, move to 0, 0, 0 and reset the transforms – the whole model\n"
+                                 "or the selected objects (Ctrl+B; also in the Model menu)")
+        self.act_drop.triggered.connect(self.drop_to_origin)
+        tb.removeAction(self.act_drop)
+        tb.insertAction(self.act_uv, self.act_drop)          # before UV map: UV map and Auto UV side by side
         self.act_autouv = tb.addAction("Auto UV")
         self.act_autouv.setToolTip("Unwrap the model (or the selected objects) automatically: new UVs – smart\n"
                                    "projection or xatlas, packed into the UV square (Ctrl+Shift+W)")
@@ -4736,6 +5314,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_retopo.setToolTip("Retopology: a new, light mesh over a heavy one (AI models, scans) – quads or\n"
                                    "triangles – with new UVs and the original's look baked on (Ctrl+Shift+Q)")
         self.act_retopo.triggered.connect(self.retopology)
+        b = QtWidgets.QToolButton()
+        b.setText("Notes")
+        b.setCheckable(True)
+        b.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        b.setToolTip("Notes on the model (Alt+N): on an object, pinned to a point with a pointer, or on a frame of\n"
+                     "an animation. Coloured while they are shown; a click hides / shows them. The arrow: the Notes\n"
+                     "window (N). Kept in a small file beside the model, so colleagues see them too.")
+        b.clicked.connect(lambda *_: self.toggle_notes3d_shown())
+        m_n3 = QtWidgets.QMenu(b)
+        m_n3.addAction("Notes window…\tN").triggered.connect(self.show_notes3d)
+        m_n3.addSeparator()
+        m_n3.addAction("Hide / show notes\tAlt+N").triggered.connect(self.toggle_notes3d_shown)
+        b.setMenu(m_n3)
+        self.btn_notes3d = b
+        tb.addWidget(b)
         b = QtWidgets.QToolButton()
         b.setText("Save view")
         b.setToolTip("Save the 3D view as a PNG / JPEG image, up to 4× the window size, optionally with a\n"
@@ -4761,9 +5354,24 @@ class MainWindow(QtWidgets.QMainWindow):
         before = acts[k + 1] if k + 1 < len(acts) else None
         sv = self.tb_main.insertWidget(before, b) if before is not None else self.tb_main.addWidget(b)
         self._save_view_action = sv
+        self.act_scene_tb = QtGui.QAction("Save scene", self)
+        self.act_scene_tb.setToolTip("Save the whole 3D scene as it is now – merged characters, simple meshes, moves,\n"
+                                     "Retopo, UVs, pivots, locks, camera, animation – in one .exrscene file that opens\n"
+                                     "again exactly so (Ctrl+S; Ctrl+S again saves into the same file)")
+        self.act_scene_tb.triggered.connect(lambda: self.save_scene(ask=True))
+        self.tb_main.insertAction(self.act_export_main, self.act_scene_tb)
+        self.act_merge_tb = QtGui.QAction("Merge", self)
+        self.act_merge_tb.setToolTip("Merge another model (still or animated) into the open one – e.g. two characters\n"
+                                     "talking (Ctrl+Shift+I)")
+        self.act_merge_tb.triggered.connect(lambda: self.merge_model() if self.viewer.model is not None else None)
+        self.tb_main.insertAction(self.act_export_main, self.act_merge_tb)
+        self.act_convert_tb = QtGui.QAction("Convert folder", self)
+        self.act_convert_tb.setToolTip("Convert a whole folder of 3D models to another format in one go")
+        self.act_convert_tb.triggered.connect(self.show_convert)
+        self.tb_main.insertAction(sv, self.act_convert_tb)
         # the mouse hint and About go to the top bar in 3D (this bar is full): see _set_model_mode
         tm = self.tb_main
-        self._tb_main_3d_only = [self._save_view_action]
+        self._tb_main_3d_only = [self._save_view_action, self.act_scene_tb, self.act_merge_tb, self.act_convert_tb]
         self._tb_main_always = []
         spacer = QtWidgets.QWidget()
         spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
@@ -4772,6 +5380,11 @@ class MainWindow(QtWidgets.QMainWindow):
         hint.setToolTip("Left-drag: orbit · Middle / Alt / Shift + drag: pan · Wheel: zoom · double-click: fit")
         hint.setStyleSheet("color:#999;")
         self._tb_main_3d_only.append(tm.addWidget(hint))
+        a = tm.addAction("Clean view")
+        a.setToolTip("Only the picture / the 3D view: every bar and panel hidden, the keys keep working;\n"
+                     "the timeline comes up at the bottom edge (Tab; Tab or Esc to come back)")
+        a.triggered.connect(lambda *_: self.toggle_clean_view())
+        self._tb_main_always.append(a)
         a = tm.addAction("Settings")
         a.setToolTip("Images: RAM cache, frame rate and reading threads\n"
                      "3D: background, largest texture size and saved model checks")
@@ -5196,6 +5809,12 @@ class MainWindow(QtWidgets.QMainWindow):
         w.move(pos)
 
     def _model_clicked(self, x, y, ctrl):
+        if getattr(self, "_note_pick", None) is not None:   # a note waiting for its point
+            self._note_pick_place(x, y)
+            return
+        if self._face_pick_on():                            # the UV panel picks faces
+            self._face_clicked(x, y, ctrl)
+            return
         if getattr(self, "pivot_only", False) and self.gizmo.mode == "move" and \
                 QtWidgets.QApplication.keyboardModifiers() & QtCore.Qt.ShiftModifier:
             self.pivot_to_point(x, y)
@@ -5262,14 +5881,32 @@ class MainWindow(QtWidgets.QMainWindow):
         locked = getattr(self, "lock_move", set())
         m = self.viewer.model
         sk = getattr(m, "skeleton", None) if m is not None else None
-        if sk is not None:                                # animated: the animation places its own parts
+        if sk is not None:                                # animated: a character moves as a whole (its skeleton)
             if grp is None:
-                return [], "Animated model: select a still object (e.g. a simple mesh) to move it"
-            still = [(n, ix) for n, ix in grp if not any(i in sk.skins for i in ix) and n not in locked]
-            if not still:
-                return [], "Animated parts can't be moved – the animation places them on every frame"
-            k = len(grp) - len(still)
-            return still, (f"{k} animated / locked object(s) left where they are" if k else "")
+                if locked:
+                    return [], "Some objects are locked against moving – select the objects to move"
+                return None, ""
+            out, done, k = [], set(), 0
+            chars = anim3d.characters(sk)
+            for n, ix in grp:
+                if n in locked:
+                    k += 1
+                    continue
+                sk_ix = [i for i in ix if i in sk.skins]
+                if not sk_ix:
+                    out.append((n, ix))
+                    continue
+                for roots, meshes in chars:
+                    if meshes & set(sk_ix) and not (meshes & done):
+                        done |= meshes
+                        names = {m.meshes[i].name for i in meshes}
+                        if names & locked:
+                            k += 1
+                            continue
+                        out.append((n, sorted(meshes)))   # all its parts, around this object's pivot
+            if not out:
+                return [], "The selected object(s) are locked against moving – click the red lock to unlock"
+            return out, (f"{k} locked object(s) left where they are" if k else "")
         if grp is None:
             if locked:
                 return [], "Some objects are locked against moving – select the objects to move"
@@ -5529,8 +6166,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.viewer.model is None:
             return
         if mode in ("move", "rotate", "scale") and getattr(self.viewer.model, "skeleton", None) is not None:
-            self.statusBar().showMessage("Animated model: Move / Rotate / Scale work on still objects only (e.g. "
-                                         "simple meshes) – the animation places its own parts", 6000)
+            self.statusBar().showMessage("Animated model: a character moves, turns and scales as a whole – the "
+                                         "animation goes along" + ("; scale is the same on all axes" if mode == "scale"
+                                                                   else ""), 5000)
         r = self.viewer.r3d
         if mode not in ("move", "rotate") and getattr(self, "pivot_only", False):
             self.pivot_only = False
@@ -5568,7 +6206,7 @@ class MainWindow(QtWidgets.QMainWindow):
         hdr = menu.addAction(f"Pivot – {who}")
         hdr.setEnabled(False)
         sk_ = getattr(m, "skeleton", None)                    # animated: the skeleton places its parts
-        locked = sk_ is not None and not (grp and not any(i in sk_.skins for _n, ix in grp for i in ix))
+        locked = False                                    # animated characters move as a whole (2.47)
         first = len(menu.actions())
         for key, label in model_export.PIVOTS:
             a = menu.addAction("    " + label)
@@ -5583,6 +6221,9 @@ class MainWindow(QtWidgets.QMainWindow):
         a.triggered.connect(self.move_to_origin)
         a = menu.addAction(f"Drop to origin – {who}  (pivot to the bottom, move to 0, 0, 0, reset transforms)\tCtrl+B")
         a.triggered.connect(self.drop_to_origin)
+        a = menu.addAction(f"Restore transforms – {who}  (undo only Move / Rotate / Scale / Drop, keep the rest)"
+                           "\tAlt+B")
+        a.triggered.connect(self.restore_transforms)
         if locked:
             for x in menu.actions()[first:]:
                 if not x.isSeparator():
@@ -5597,30 +6238,31 @@ class MainWindow(QtWidgets.QMainWindow):
         a = menu.addAction("Undo\tCtrl+Z")
         a.setEnabled(bool(self.edit_undo))
         a.triggered.connect(self.undo_edit)
+        a = menu.addAction("Redo\tCtrl+Y")
+        a.setEnabled(self._redo_valid())
+        a.triggered.connect(self.redo_edit)
+        menu.addAction("Why and how to fix – preparing a model…").triggered.connect(self.show_model_guide)
         a = menu.addAction("Back to the file (reload)")
         a.setEnabled(bool(getattr(m, "edited", False)))
         a.triggered.connect(lambda: self._reopen_model(m.path))
+        mid = next((getattr(m.meshes[i], "merge_id", None) for i in sorted(self.sel_meshes) if i < len(m.meshes)
+                    and getattr(m.meshes[i], "merge_id", None)), None)
+        import merge3d
+        cur_mode = merge3d.part_mode(m, mid) if mid else None
+        if cur_mode is not None:
+            menu.addSeparator()
+            mm = menu.addMenu("Merged animation – when it ends")
+            for k_, lab in (("hold", "Hold its last pose"), ("loop", "Loop"), ("pingpong", "Ping-Pong")):
+                x = mm.addAction(lab)
+                x.setCheckable(True)
+                x.setChecked(cur_mode == k_)
+                x.triggered.connect(lambda _=False, k=k_, mid_=mid: self.set_merged_after(mid_, k))
         menu.addSeparator()
-        import prims
-        sm = menu.addMenu("Simple meshes (box, sphere, cylinder …)")
-        for kk, lab in prims.KINDS:
-            sm.addAction(f"Add {lab.lower()}…" + ("\tShift+A" if kk == "box" else "")).triggered.connect(
-                lambda _=False, k=kk: self.add_simple_mesh(k))
-        sm.addSeparator()
-        has_sel_prim = any(getattr(m.meshes[i], "prim", None) for i in self.sel_meshes if i < len(m.meshes))
-        a = sm.addAction("Sizes of the selected simple mesh…\tDouble-click")
-        a.setEnabled(has_sel_prim)
-        a.triggered.connect(self.edit_simple_mesh)
-        a = sm.addAction("Delete the selected simple meshes\tDelete")
-        a.setEnabled(has_sel_prim)
-        a.triggered.connect(self.delete_simple_meshes)
-        menu.addAction("Merge another model…  (still or animated)\tCtrl+Shift+I").triggered.connect(self.merge_model)
         nmiss = sum(len(getattr(mt, "missing", {})) for mt in m.materials)
         menu.addAction("Textures…  (find missing, set maps)" + (f"  –  {nmiss} missing" if nmiss else "")
                        + "\tCtrl+Shift+X").triggered.connect(self.show_textures)
         menu.addAction(("Collision…  (animated model: no LODs)" if getattr(m, "skeleton", None) is not None else
                         "LODs and collision…  (for Unreal, Unity …)") + "\tCtrl+Shift+L").triggered.connect(self.show_lods)
-        menu.addAction("Convert a folder of 3D models…").triggered.connect(self.show_convert)
 
 
     def _sync_snap_button(self):
@@ -5845,15 +6487,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _anim_locked(self):
         """Animated model: pivots, Move to 0, 0, 0 and Drop to origin are off – the skeleton places the mesh on
         every frame, so such changes would not stay. True (with a note) when locked."""
-        m = self.viewer.model
-        if m is not None and getattr(m, "skeleton", None) is not None:
-            grp = self._edit_groups()
-            if grp and not any(i in m.skeleton.skins for _n, ix in grp for i in ix):
-                return False                              # only still objects selected (simple meshes, props)
-            self.statusBar().showMessage("Animated model: pivot changes, Move to 0, 0, 0 and Drop to origin work on "
-                                         "still objects only (e.g. simple meshes) – select one", 6000)
-            return True
-        return False
+        return False                                      # since 2.47 animated characters move as a whole
 
     def set_pivot(self, which):
         if self._anim_locked():
@@ -6008,17 +6642,53 @@ class MainWindow(QtWidgets.QMainWindow):
                     None if m.meshes[i].edges is None else m.meshes[i].edges.astype(np.float64).copy(),
                     None if getattr(m.meshes[i], "node_pivot", None) is None else np.array(m.meshes[i].node_pivot))
                 for i in idx}
+        sk = getattr(m, "skeleton", None)
+        psnap = anim3d.place_snapshot(sk, anim3d.roots_of(sk, idx)) if sk is not None else None
         self.edit_undo.append(("xform", snap, (dict(self.obj_pivots), np.array(self.model_pivot)),
-                               dict(self.obj_frames)))
+                               dict(self.obj_frames), psnap, self._xf_snapshot(idx)))
+        self._drop_parts(parts)
+        r.set_check_highlights([])
+        r.set_heat([])
+        self._geometry_edited()
+        r.fit()
+        self.viewer.update()
+        who = "the whole model" if grp is None else (grp[0][0] if len(grp) == 1 else f"{len(grp)} objects")
+        self.statusBar().showMessage(f"Dropped to the origin: {who} – pivot at the bottom, at 0, 0, 0, transforms "
+                                     "reset (Ctrl+Z undoes)" + (f"  ·  {note}" if note else ""), 6000)
+
+    def _drop_parts(self, parts):
+        """Drop to origin of [(name or None, mesh indices)] – no Undo step (the callers keep one)."""
+        m = self.viewer.model
+        r = self.viewer.r3d
+        sk = getattr(m, "skeleton", None)
+        idx = sorted({i for _n, ix in parts for i in ix})
         for name, ix in parts:
             meshes = [m.meshes[i] for i in ix]
-            if name is None:                              # the whole model: its base (shown objects)
+            for i in ix:
+                m.meshes[i].xf_dropped = True             # Restore transforms drops it again
+            if sk is not None and any(i in sk.skins for i in ix):
+                # animated: the bottom centre as the take's FIRST frame has it (a walk may start far away)
+                ixs = [i for i in ix if name is not None or i not in r.hidden] or ix
+                pts = [anim3d.first_frame_points(sk, m, [i for i in ixs if i in sk.skins], self.anim_bar.anim())]
+                pts += [m.meshes[i].positions for i in ixs if i not in sk.skins and len(m.meshes[i].positions)]
+                P = np.concatenate(pts).astype(np.float64)
+                up = 2 if r.z_up else 1
+                piv = (P.min(0) + P.max(0)) / 2.0
+                piv[up] = P[:, up].min()
+                still = self._place_animated(ix, _translate4(-piv))
+                self._xf_conj([i for i in ix if i not in still], _translate4(-piv))
+                meshes = [m.meshes[i] for i in still]
+            elif name is None:                            # the whole model: its base (shown objects)
                 shown = [me for k, me in enumerate(m.meshes) if k not in r.hidden] or meshes
                 piv = model_export.anchor(shown, "bottom", r.z_up)
             else:
                 piv = model_export.anchor(meshes, "bottom", r.z_up)
             model_export.move_meshes(meshes, -piv)
+            self._xf_conj([i for i in ix if m.meshes[i] in meshes], _translate4(-piv))
             for me in meshes:                             # reset transforms: at the origin, world axes
+                if not hasattr(me, "xf_node0"):           # Restore transforms brings these back
+                    me.xf_node0 = (None if getattr(me, "node_pivot", None) is None else np.array(me.node_pivot),
+                                   None if getattr(me, "node_rot", None) is None else np.array(me.node_rot))
                 me.node_pivot = np.zeros(3)
                 me.node_rot = np.identity(3)
             if name is None:
@@ -6031,14 +6701,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.obj_pivots[name] = np.zeros(3)
                 self.obj_frames[name] = np.identity(3)
         r.dirty_meshes |= set(idx)
-        r.set_check_highlights([])
-        r.set_heat([])
-        self._geometry_edited()
-        r.fit()
-        self.viewer.update()
-        who = "the whole model" if grp is None else (grp[0][0] if len(grp) == 1 else f"{len(grp)} objects")
-        self.statusBar().showMessage(f"Dropped to the origin: {who} – pivot at the bottom, at 0, 0, 0, transforms "
-                                     "reset (Ctrl+Z undoes)" + (f"  ·  {note}" if note else ""), 6000)
 
     def move_to_origin(self):
         """Move the whole model (or each selected object) so its pivot is at 0, 0, 0."""
@@ -6068,7 +6730,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _apply_moves(self, moves, whole, sign=1.0):
         m = self.viewer.model
         for ix, off in moves:
-            model_export.move_meshes([m.meshes[i] for i in ix], sign * off)
+            still = self._place_animated(ix, _translate4(sign * off))
+            model_export.move_meshes([m.meshes[i] for i in still], sign * off)
+            self._xf_conj(ix, _translate4(sign * off))  # kept by Restore transforms (not a Move)
             if whole:
                 self.model_pivot = self.model_pivot + sign * off
                 for n in list(self.obj_pivots):
@@ -6080,6 +6744,139 @@ class MainWindow(QtWidgets.QMainWindow):
                 if self._single_object():             # one object: the model's pivot goes along
                     self.model_pivot = self.model_pivot + sign * off
         self._model_geometry_changed(refit=whole)
+
+    def _drop_on_open(self, model):
+        if self.viewer.model is not model:
+            return
+        self.select_objects(set())
+        self.drop_to_origin()
+        model.edited = False                              # opened like this: nothing to save yet
+        self.statusBar().showMessage("Animated model dropped to the origin (Settings ▸ Animated) – Ctrl+Z undoes it",
+                                     6000)
+
+    def _xf_add(self, ix, X):
+        """Keep what Move / Rotate / Scale / Drop to origin did to each mesh (Restore transforms undoes it)."""
+        m = self.viewer.model
+        for i in ix:
+            if i < len(m.meshes):
+                me = m.meshes[i]
+                me.xf = np.asarray(X, np.float64) @ getattr(me, "xf", np.identity(4))
+
+    def _xf_conj(self, ix, T):
+        """A placement that Restore transforms keeps (Drop to origin, Move to 0, 0, 0): the moves made before
+        are seen from the new place (T·X·T⁻¹), so taking them back leaves the object where T put it."""
+        m = self.viewer.model
+        Ti = np.linalg.inv(T)
+        for i in ix:
+            if i < len(m.meshes):
+                me = m.meshes[i]
+                X = getattr(me, "xf", None)
+                if X is not None:
+                    me.xf = T @ X @ Ti
+
+    def _xf_snapshot(self, ix):
+        m = self.viewer.model
+        return {i: (np.array(getattr(m.meshes[i], "xf", np.identity(4))), getattr(m.meshes[i], "xf_dropped", False))
+                for i in ix if i < len(m.meshes)}
+
+    def restore_transforms(self):
+        """Model ▸ Restore transforms: only what Move / Rotate / Scale, Drop to origin and Move to 0, 0, 0 did
+        is taken back (the selected objects, else all) – other changes (Retopo, UVs, fixes …) stay."""
+        m = self.viewer.model
+        if m is None:
+            return
+        grp, _note = self._move_groups()
+        ix = sorted(set(range(len(m.meshes)))) if grp in (None, []) and not self.sel_meshes else \
+            sorted({i for _n, gix in (grp or []) for i in gix})
+        todo = [i for i in ix if not np.allclose(getattr(m.meshes[i], "xf", np.identity(4)), np.identity(4),
+                                                 atol=1e-9)]
+        if not todo:
+            self.statusBar().showMessage("Nothing to restore – not moved, turned or scaled since opening", 4000)
+            return
+        self.lod_back_to_base()
+        sk = getattr(m, "skeleton", None)
+        snap = {i: (m.meshes[i].positions.astype(np.float64).copy(), m.meshes[i].normals.astype(np.float64).copy(),
+                    None if m.meshes[i].edges is None else m.meshes[i].edges.astype(np.float64).copy(),
+                    None if getattr(m.meshes[i], "node_pivot", None) is None else np.array(m.meshes[i].node_pivot))
+                for i in todo}
+        psnap = anim3d.place_snapshot(sk, anim3d.roots_of(sk, todo)) if sk is not None else None
+        self.edit_undo.append(("xform", snap, (dict(self.obj_pivots), np.array(self.model_pivot)),
+                               dict(self.obj_frames), psnap, self._xf_snapshot(todo)))
+        done = set()
+        if sk is not None:                                # characters: their placement taken back
+            for roots, meshes in anim3d.characters(sk):
+                mine = [i for i in todo if i in meshes]
+                if not mine:
+                    continue
+                inv = np.linalg.inv(getattr(m.meshes[mine[0]], "xf"))
+                anim3d.place_apply(sk, anim3d.place_snapshot(sk, roots), inv)
+                for i in meshes:
+                    m.meshes[i].xf = np.identity(4)
+                done |= set(meshes)
+            self.anim_bar.apply()
+        for i in todo:
+            if i in done:
+                continue
+            me = m.meshes[i]
+            inv = np.linalg.inv(me.xf)
+            R, tt = inv[:3, :3], inv[:3, 3]
+            me.positions = np.ascontiguousarray(me.positions.astype(np.float64) @ R.T + tt, np.float32)
+            nn = me.normals.astype(np.float64) @ np.linalg.inv(R)
+            me.normals = np.ascontiguousarray(nn / np.maximum(np.linalg.norm(nn, axis=1, keepdims=True), 1e-30),
+                                              np.float32)
+            if me.edges is not None:
+                me.edges = np.ascontiguousarray(me.edges.astype(np.float64) @ R.T + tt, np.float32)
+            n0 = getattr(me, "xf_node0", None)
+            if n0 is not None:
+                me.node_pivot, me.node_rot = n0
+                del me.xf_node0
+            elif getattr(me, "node_pivot", None) is not None:
+                me.node_pivot = np.asarray(me.node_pivot) @ R.T + tt
+            me.xf = np.identity(4)
+            self.viewer.r3d.dirty_meshes.add(i)
+        names = {m.meshes[i].name for i in todo}
+        for n, gix, _t in self.objects_panel.groups:     # pivots and axes as the file has them again
+            if n in names:
+                self.obj_pivots[n] = model_export.original_pivot([m.meshes[i] for i in gix])
+                self.obj_frames.pop(n, None)
+        if self._single_object():
+            self.model_pivot = np.array(self.obj_pivots[self._single_object()], np.float64)
+        elif not self.sel_meshes:
+            self.model_pivot = np.zeros(3)
+        # dropped to the origin before: it stays there (pivot under the feet), only turned / scaled back
+        if any(getattr(m.meshes[i], "xf_dropped", False) for i in todo):
+            if not self.sel_meshes and all(getattr(me, "xf_dropped", False) for me in m.meshes):
+                self._drop_parts([(None, list(range(len(m.meshes))))])
+            else:
+                parts, seen = [], set()
+                for n, gix in (self._move_groups()[0] or [(g[0], g[1]) for g in self.objects_panel.groups]):
+                    gix = [i for i in gix if i in todo or i in done]
+                    if gix and any(getattr(m.meshes[i], "xf_dropped", False) for i in gix) and not seen & set(gix):
+                        seen |= set(gix)
+                        parts.append((n, gix))
+                if parts:
+                    self._drop_parts(parts)
+            for i in todo:
+                m.meshes[i].xf = np.identity(4)
+        self._update_pivot_marks()
+        self._geometry_edited()
+        self.viewer.update()
+        self.statusBar().showMessage(f"Transforms restored: {len(names)} object(s) as in the file – other changes "
+                                     "kept (Ctrl+Z undoes)", 6000)
+
+    def _place_animated(self, ix, P):
+        """Animated model: the characters among these meshes are placed by P (their top nodes and keys, so
+        the animation goes along); the still meshes among them are returned for the caller to move."""
+        m = self.viewer.model
+        sk = getattr(m, "skeleton", None) if m is not None else None
+        if sk is None:
+            return list(ix)
+        skinned = [i for i in ix if i in sk.skins]
+        roots = anim3d.roots_of(sk, skinned)
+        if roots:
+            anim3d.place_apply(sk, anim3d.place_snapshot(sk, roots), P)
+            self.anim_bar.apply()
+        return [i for i in ix if i not in sk.skins]
 
     def _model_geometry_changed(self, refit=False):
         self._rebuild_collision()                         # the shapes follow the model
@@ -6684,7 +7481,7 @@ class MainWindow(QtWidgets.QMainWindow):
         note = QtWidgets.QLabel("<span style='color:#999'>" + (
             "New sizes keep where it stands and how it is turned (a gizmo scale is replaced by these sizes)."
             if edit else "It stands on the floor where the view looks; move it with the gizmo (W / E / R). "
-            "Model ▸ Simple meshes ▸ Sizes… changes it later, Delete removes it.") + "</span>")
+            "Simple meshes ▸ Sizes… changes it later, Delete removes it.") + "</span>")
         note.setWordWrap(True)
         form.addRow(note)
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
@@ -6696,6 +7493,23 @@ class MainWindow(QtWidgets.QMainWindow):
             return None
         out = {key: sp.value() / shown / k_ for key, sp in spins.items()}
         return cb.currentData(), out, ed_name.text().strip() or cb.currentText()
+
+    def _fill_prims_menu(self, sm):
+        import prims
+        sm.clear()
+        m = self.viewer.model
+        for kk, lab in prims.KINDS:
+            sm.addAction(f"Add {lab.lower()}…" + ("\tShift+A" if kk == "box" else "")).triggered.connect(
+                lambda _=False, k=kk: self.add_simple_mesh(k))
+        sm.addSeparator()
+        has_sel = m is not None and any(getattr(m.meshes[i], "prim", None) for i in self.sel_meshes
+                                        if i < len(m.meshes))
+        a = sm.addAction("Sizes of the selected simple mesh…\tDouble-click")
+        a.setEnabled(has_sel)
+        a.triggered.connect(self.edit_simple_mesh)
+        a = sm.addAction("Delete the selected simple meshes\tDelete")
+        a.setEnabled(has_sel)
+        a.triggered.connect(self.delete_simple_meshes)
 
     def _prim_meshes(self):
         m = self.viewer.model
@@ -6747,6 +7561,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _objects_changed(self):
         """Meshes were added or removed: the object list, buffers and checks follow."""
+        if getattr(self, "uv_face_sel", None):
+            self.set_uv_faces({})                         # face numbers of other meshes now
         m = self.viewer.model
         hid = set(self.viewer.r3d.hidden)
         self.objects_panel.load(m)
@@ -6822,15 +7638,33 @@ class MainWindow(QtWidgets.QMainWindow):
         m = self.viewer.model
         if m is None:
             return
-        sel = [i for i in sorted(self.sel_meshes) if getattr(m.meshes[i], "prim", None)]
+        def deletable(me):
+            return getattr(me, "prim", None) or getattr(me, "merged_from", None)
+        sel = [i for i in sorted(self.sel_meshes) if i < len(m.meshes) and deletable(m.meshes[i])]
         if not sel:
             if self.sel_meshes:
-                self.statusBar().showMessage("Only simple meshes can be deleted here – the file's own objects stay "
-                                             "(H hides them)", 5000)
+                self.statusBar().showMessage("Only simple meshes and merged models can be deleted – the file's own "
+                                             "objects stay (H hides them)", 5000)
             return
+        sk = getattr(m, "skeleton", None)
+        # an animated merged model goes as a whole (no half character, no bones without a body)
+        ids = {m.meshes[i].merge_id for i in sel if getattr(m.meshes[i], "merge_id", None) and sk is not None
+               and any(getattr(m.meshes[k], "merge_id", None) == m.meshes[i].merge_id and k in sk.skins
+                       for k in range(len(m.meshes)))}
+        if ids:
+            whole = [k for k, me in enumerate(m.meshes) if getattr(me, "merge_id", None) in ids]
+            extra = sorted(set(whole) - set(sel))
+            if extra:
+                names = ", ".join(sorted({os.path.basename(m.meshes[k].merged_from) for k in whole}))
+                if QtWidgets.QMessageBox.question(
+                        self, "Delete", f"{names} is an animated merged model – delete all of it "
+                        f"({len(whole)} objects, with its animation)?") != QtWidgets.QMessageBox.Yes:
+                    return
+            sel = sorted(set(sel) | set(whole))
+        skins = {i: sk.skins[i] for i in sel if sk is not None and i in sk.skins}
         gone = [(i, m.meshes[i]) for i in sel]
         self._remove_meshes(sel)
-        self.edit_undo.append(("prim_del", gone))
+        self.edit_undo.append(("prim_del", gone, skins))
         self.select_objects(set(), "")
         names = ", ".join(me.name for _i, me in gone)
         m.uv_changes = list(getattr(m, "uv_changes", []) or []) + [f"Simple mesh deleted: {names}"]
@@ -6930,27 +7764,17 @@ class MainWindow(QtWidgets.QMainWindow):
         form = QtWidgets.QFormLayout(dlg)
         cb_where = QtWidgets.QComboBox()
         for k, lab in (("front", "In front of it (where it looks)"), ("behind", "Behind it"),
-                       ("right", "On its right"), ("left", "On its left"), ("same", "At the same place (as in its file)")):
+                       ("right", "On its right"), ("left", "On its left"), ("same", "At the same place (as in its file)"),
+                       ("origin", "At 0, 0, 0 (dropped to the origin, like Ctrl+B)")):
             cb_where.addItem(lab, k)
         cb_where.setCurrentIndex(max(0, cb_where.findData(s.value("merge_where", "front"))))
         form.addRow("Place", cb_where)
-        sp_turn = QtWidgets.QDoubleSpinBox()
-        sp_turn.setRange(-360, 360)
-        sp_turn.setDecimals(1)
-        sp_turn.setSuffix(" °")
-        sp_turn.setValue(0.0)
-        turn_row = QtWidgets.QHBoxLayout()
-        turn_row.addWidget(sp_turn)
-        for deg in (0, 90, 180, -90):
-            bt = QtWidgets.QPushButton(f"{deg}°")
-            bt.clicked.connect(lambda _=False, d=deg: sp_turn.setValue(d))
-            turn_row.addWidget(bt)
-        form.addRow("Turn it further (about the up axis)", turn_row)
         cb_face = QtWidgets.QComboBox()
         cb_face.addItem("Towards it (face to face)", "towards")
         cb_face.addItem("The way it looks", "same")
         cb_face.addItem("As in its file", "")
-        cb_face.setToolTip("Which way the merged character looks (found from its left / right joints); Turn adds to it")
+        cb_face.setToolTip("Which way the merged character looks (found from its left / right joints) – turn it more\n"
+                           "later with Rotate (E, Shift for 15° steps)")
         cb_face.setCurrentIndex(max(0, cb_face.findData(s.value("merge_face", "towards"))))
         form.addRow("Looking", cb_face)
         unit_m = (1.0 / float(a.mpu)) if a.mpu else 1.0
@@ -6965,8 +7789,13 @@ class MainWindow(QtWidgets.QMainWindow):
         sp_gap.setValue(float(s.value("merge_gap_m", gap_m) or gap_m) * shown)
         sp_gap.setToolTip("How far apart they stand (between the nearest sides)")
         form.addRow("Distance between them", sp_gap)
-        cb_where.currentIndexChanged.connect(lambda _i: sp_gap.setValue(
-            (0.8 if cb_where.currentData() in ("front", "behind") else 0.3) * shown))
+        def where_changed(_i=None):
+            w_ = cb_where.currentData()
+            sp_gap.setEnabled(w_ not in ("same", "origin"))
+            if _i is not None:
+                sp_gap.setValue((0.8 if w_ in ("front", "behind") else 0.3) * shown)
+        cb_where.currentIndexChanged.connect(where_changed)
+        where_changed()
         cb_take = sp_t0 = None
         if skb is not None and skb.anims:
             cb_take = QtWidgets.QComboBox()
@@ -6984,6 +7813,16 @@ class MainWindow(QtWidgets.QMainWindow):
             sp_t0.setValue(float(s.value("merge_t0", 0.0) or 0.0))
             sp_t0.setToolTip("Its animation starts this many seconds later (it waits in its first pose)")
             form.addRow("It starts after", sp_t0)
+        cb_after = None
+        if skb is not None and skb.anims and ska is not None and ska.anims:
+            cb_after = QtWidgets.QComboBox()
+            for k_, lab in (("hold", "Holds its last pose"), ("loop", "Loops (starts again)"),
+                            ("pingpong", "Ping-Pong (back and forth)")):
+                cb_after.addItem(lab, k_)
+            cb_after.setCurrentIndex(max(0, cb_after.findData(s.value("merge_after", "hold"))))
+            cb_after.setToolTip("When its animation is shorter than the open model's take – can be changed later\n"
+                                "(select it ▸ Model menu ▸ Merged animation)")
+            form.addRow("When its animation ends", cb_after)
         units = ""
         if a.mpu and b.mpu and abs(float(a.mpu) - float(b.mpu)) > 1e-9:
             units = f"Units: {b.units or '?'} → {a.units or '?'} (scaled ×{float(b.mpu) / float(a.mpu):g})"
@@ -6992,7 +7831,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if b.up_axis != a.up_axis:
             units += ("  ·  " if units else "") + f"Up axis {b.up_axis} → {a.up_axis}"
         lb = QtWidgets.QLabel(("<span style='color:#999'>" + units + "<br>" if units else "<span style='color:#999'>") +
-                              "Ctrl+Z takes it out again. Export saves both in one file (animated FBX / glTF too)."
+                              "Afterwards move / turn it like any object (W / E / R). Ctrl+Z takes it out again. "
+                              "Export saves both in one file (animated FBX / glTF too)."
                               "</span>")
         lb.setWordWrap(True)
         form.addRow(lb)
@@ -7003,9 +7843,8 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addRow(bb)
         if dlg.exec() != QtWidgets.QDialog.Accepted:
             return
-        where, turn = cb_where.currentData(), sp_turn.value()
+        where, turn = cb_where.currentData(), 0.0
         s.setValue("merge_where", where)
-        s.setValue("merge_turn", turn)
         t0 = sp_t0.value() if sp_t0 is not None else 0.0
         if sp_t0 is not None:
             s.setValue("merge_t0", t0)
@@ -7020,7 +7859,10 @@ class MainWindow(QtWidgets.QMainWindow):
         try:                                              # placed beside the open model as shown now
             M = merge3d.placement(a, b, turn, where, gap=gap_m * unit_m if a.mpu else gap_m, b_take=bt,
                                   a_pose=a_pose, align=cb_face.currentData())
-            out = merge3d.merge(a, b, M, bt, t0)
+            after = cb_after.currentData() if cb_after is not None else "hold"
+            if cb_after is not None:
+                s.setValue("merge_after", after)
+            out = merge3d.merge(a, b, M, bt, t0, after=after)
         except Exception as ex:                          # noqa: BLE001
             QtWidgets.QMessageBox.warning(self, "Merge", f"Could not merge the models (nothing was changed):\n{ex}")
             return
@@ -7038,6 +7880,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer.update()
         self.statusBar().showMessage(f"Merged {os.path.basename(p)} – F fits both, Ctrl+Z takes it out", 8000)
 
+    def set_merged_after(self, merge_id, mode, undo=True):
+        """The merged character's animation (shorter than the take) holds / loops / ping-pongs to the end."""
+        import merge3d
+        m = self.viewer.model
+        old = merge3d.set_part_mode(m, merge_id, mode)
+        if old is None:
+            return
+        if undo and old != mode:
+            self.edit_undo.append(("mergeafter", merge_id, old))
+        m.edited = True
+        ab = self.anim_bar
+        ab.last_off = None
+        ab.apply()
+        self.viewer.update()
+        self.statusBar().showMessage({"hold": "The merged animation holds its last pose", "loop": "The merged "
+                                      "animation loops", "pingpong": "The merged animation goes back and forth"}[mode]
+                                     + " (Ctrl+Z undoes; export keeps it)", 5000)
+
     def freeze_pose(self):
         """Freeze pose: the animated model becomes a still mesh in the pose shown now (no bones, no
         animation) – Export then saves that pose. One Undo step brings the animation back."""
@@ -7052,6 +7912,7 @@ class MainWindow(QtWidgets.QMainWindow):
         what = "rest pose" if a is None else f"{a.name}, frame {ab.sp_frame.value()}"
         state = (sk, ab.t, ab.cb_take.currentIndex(), ab.loops, ab.bt_rest.isChecked())
         m.skeleton = None
+        QtCore.QTimer.singleShot(0, self._sync_gizmo_buttons)
         ab.set_model(m)                                  # no skeleton: the bar goes away
         self.edit_undo.append(("unskin", state))
         m.uv_changes = list(getattr(m, "uv_changes", []) or []) + [f"Pose frozen: {what} (no bones)"]
@@ -7098,10 +7959,79 @@ class MainWindow(QtWidgets.QMainWindow):
         self._model_geometry_changed()
         self.objects_panel.refresh()
 
+    REDO_MAX = 10
+
+    def _redo_snapshot(self):
+        """The open model and its state as they are now (pickled), to come back to with Redo."""
+        import pickle
+        m = self.viewer.model
+        keep = m.__dict__.pop("scene_state", None)
+        try:
+            data = pickle.dumps(m, protocol=pickle.HIGHEST_PROTOCOL)
+        finally:
+            if keep is not None:
+                m.scene_state = keep
+        return data, self._scene_state(), bool(getattr(m, "edited", False))
+
     def undo_edit(self):
         if not self.edit_undo or self.viewer.model is None:
             return
+        try:
+            snap = self._redo_snapshot()
+        except Exception:                                 # noqa: BLE001
+            snap = None
+        entry = self.edit_undo[-1]
+        st = getattr(self, "redo_stack", []) if self._redo_valid() else []   # an edit since: the old redos go
+        self._undo_edit_entry()
+        if snap is not None and self.viewer.model is not None:
+            st.append((snap, entry, len(self.edit_undo), id(self.edit_undo[-1]) if self.edit_undo else None))
+            self.redo_stack = st[-self.REDO_MAX:]
+
+    def _redo_valid(self):
+        """Redo holds only while nothing new was done after the last Undo."""
+        st = getattr(self, "redo_stack", [])
+        if not st or self.viewer.model is None:
+            return False
+        _snap, _e, n, top = st[-1]
+        return len(self.edit_undo) == n and (id(self.edit_undo[-1]) if self.edit_undo else None) == top
+
+    def redo_edit(self):
+        """Redo (Ctrl+Y / Ctrl+Shift+Z): the model as it was before the last Undo."""
+        import pickle
+        if not self._redo_valid():
+            self.redo_stack = []
+            self.statusBar().showMessage("Nothing to redo", 3000)
+            return
+        (data, state, edited), entry, _n, _top = self.redo_stack.pop()
+        rest = list(self.edit_undo) + [entry]
+        later = list(self.redo_stack)
+        old = self.viewer.model
+        model = pickle.loads(data)
+        model.path = old.path
+        model.scene_state = state
+        model.scene_app = ""
+        self._redo_restoring = True
+        try:
+            self.show_model_now(model)
+        finally:
+            self._redo_restoring = False
+        self.edit_undo = rest
+        model.edited = edited
+        self.redo_stack = [(sn, e, n, top) for sn, e, n, top in later]
+        # the stack's checks point at the list as it is now
+        if self.redo_stack:
+            sn, e, _n2, _t2 = self.redo_stack[-1]
+            self.redo_stack[-1] = (sn, e, len(self.edit_undo), id(self.edit_undo[-1]) if self.edit_undo else None)
+        self.statusBar().showMessage("Redone – Ctrl+Z undoes it again", 3000)
+
+    def _undo_edit_entry(self):
+        if not self.edit_undo or self.viewer.model is None:
+            return
         entry = self.edit_undo.pop()
+        if entry[0] == "camkeys":                          # camera keys: as they were
+            self.cam_bar.restore_keys(entry[1])
+            self.statusBar().showMessage("Undone (camera keys)", 3000)
+            return
         if entry[0] == "frames":                           # a turned pivot: its axes back
             self.obj_frames = dict(entry[1])
             self.pivot_turned = set(entry[2])
@@ -7172,6 +8102,9 @@ class MainWindow(QtWidgets.QMainWindow):
                     m.uv_changes = ch[:-1]
             elif entry[0] == "prim_del":
                 self._insert_meshes(entry[1])
+                sk_ = getattr(m, "skeleton", None)
+                if len(entry) > 2 and sk_ is not None:
+                    sk_.skins.update(entry[2])              # the deleted animated parts' skins back
                 ch = getattr(m, "uv_changes", None)
                 if ch and ch[-1].startswith("Simple mesh deleted"):
                     m.uv_changes = ch[:-1]
@@ -7203,10 +8136,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.viewer.update()
             self.statusBar().showMessage("Undone – the merged model is out again", 3000)
             return
+        if entry[0] == "mergeafter":
+            self.set_merged_after(entry[1], entry[2], undo=False)
+            return
         if entry[0] == "unskin":                           # Freeze pose: the bones and the animation back
             sk, t0, take, loops, rest = entry[1]
             m = self.viewer.model
             m.skeleton = sk
+            QtCore.QTimer.singleShot(0, self._sync_gizmo_buttons)
             ab = self.anim_bar
             ab.set_model(m)
             ab.cb_take.setCurrentIndex(max(0, take))
@@ -7233,8 +8170,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage("Undone", 3000)
             return
         if entry[0] == "xform":                            # a gizmo drag: put the vertices back
-            _k, snap, (piv, mpiv), frames = entry
+            _k, snap, (piv, mpiv), frames = entry[:4]
             m = self.viewer.model
+            if len(entry) > 5 and entry[5]:
+                for i, x in entry[5].items():
+                    if i < len(m.meshes):
+                        m.meshes[i].xf, m.meshes[i].xf_dropped = x
+            if len(entry) > 4 and entry[4] and getattr(m, "skeleton", None) is not None:
+                anim3d.place_restore(m.skeleton, entry[4])  # the characters' placement back
+                self.anim_bar.apply()
             for i, (p0, n0, e0, np0) in snap.items():
                 me = m.meshes[i]
                 me.positions = np.ascontiguousarray(p0, np.float32)
@@ -7304,6 +8248,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer.update()
         self.objects_panel.show_selection(meshes)
         self._update_pivot_marks()
+        self._sync_gizmo_buttons()
         if meshes:
             tris = sum(len(self.viewer.model.meshes[i].indices) // 3 for i in meshes)
             self.statusBar().showMessage(f"Selected: {self.sel_name}  ({tris:,} triangles)".replace(",", " ")
@@ -7407,8 +8352,59 @@ class MainWindow(QtWidgets.QMainWindow):
         if r.model is not None and r.z_up != on:
             r.toggle_up()
             self.viewer.update()
+        if getattr(self, "act_zup_mem", None) is not None and self.act_zup_mem.isChecked():
+            self._zup_memory_set(on)                      # remembered: the new state is the one kept
+
+    def _zup_key(self):
+        m = self.viewer.model
+        p = getattr(m, "path", "") if m is not None else ""
+        return os.path.normcase(os.path.abspath(p)) if p else ""
+
+    def _zup_memory(self):
+        try:
+            return json.loads(self.settings.value("zup_memory", "{}") or "{}")
+        except (TypeError, ValueError):
+            return {}
+
+    def _zup_memory_set(self, value):
+        k = self._zup_key()
+        if not k:
+            return
+        mem = self._zup_memory()
+        if value is None:
+            mem.pop(k, None)
+        else:
+            mem[k] = bool(value)
+        self.settings.setValue("zup_memory", json.dumps(mem))
+
+    def _toggle_zup_memory(self, on):
+        if not self._zup_key():
+            return
+        self._zup_memory_set(self.viewer.r3d.z_up if on else None)
+        self.statusBar().showMessage(("Remembered: this file opens with Z-up " + ("on" if self.viewer.r3d.z_up else "off"))
+                                     if on else "Forgotten: this file opens as the file says again", 4000)
+
+    def _sync_gizmo_buttons(self):
+        """Animated model: Move / Rotate / Scale and Drop to origin are greyed out unless only still objects are
+        selected (simple meshes, still merged models) – the skeleton places the animated parts on every frame."""
+        m = self.viewer.model
+        if m is None or not hasattr(self, "gizmo_btns"):
+            return
+        sk = getattr(m, "skeleton", None)
+        ok = True                                          # animated characters move as a whole now (2.47)
+        for k in ("move", "rotate", "scale"):
+            if k in self.gizmo_btns:
+                self.gizmo_btns[k].setEnabled(ok)
+        for w in (self.btn_snap, self.cb_gizmo_axes, getattr(self, "act_drop", None)):
+            if w is not None:
+                w.setEnabled(ok)
+        if not ok and self.gizmo.mode in ("move", "rotate", "scale"):
+            self.set_gizmo_mode("select")
 
     def _set_model_mode(self, on):
+        if getattr(self, "_crop_mode", on) != on and getattr(self.viewer, "crop", None):
+            self.crop_clear()                             # a picture's crop means nothing for 3D, and back
+        self._crop_mode = on
         if not on:
             self.toggle_check_panel(False)       # the side panels belong to the 3D view
             self.toggle_uv_panel(False)
@@ -7437,6 +8433,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if exp_act is not None:
             exp_act.setToolTip(self.EXPORT_TIP_3D if on else self.EXPORT_TIP_2D)
         self.transport.setVisible(not on)
+        if not on and getattr(self, "cam_bar", None) is not None:
+            self.cam_bar.reset()
+            self._cam_model_path = None
         if not on:
             self.apply_view_settings()       # restores the OCIO widgets' visibility
 
@@ -7611,6 +8610,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.perf_panel = perf.PerfPanel(self)
         on = (not self.perf_panel.isVisible()) if on is None else bool(on)
         self.perf_panel.set_on(on)
+        self.viewer.update()                              # corner notes move below / back up
         self.btn_perf.blockSignals(True)
         self.btn_perf.setChecked(on)
         self.btn_perf.blockSignals(False)
@@ -7649,7 +8649,11 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.viewer.set_overlay("")
         self.viewer.frame = None
+        r_ = self.viewer.r3d
+        keep_cam = (r_.yaw, r_.pitch, r_.dist, np.array(r_.target), r_.z_up) if r_.cam_locked else None
         self.viewer.set_model(model)
+        if keep_cam is not None:                          # Lock camera: the next model is seen the same way
+            r_.yaw, r_.pitch, r_.dist, r_.target = keep_cam[0], keep_cam[1], keep_cam[2], keep_cam[3]
         self.anim_bar.set_model(model)
         if getattr(self, "btn_unfreeze", None) is not None:
             self.btn_unfreeze.hide()
@@ -7658,19 +8662,52 @@ class MainWindow(QtWidgets.QMainWindow):
                 [self.btn_snap, self.cb_gizmo_axes]:      # animated: they work on the still objects only
             w.setEnabled(True)
             w.setToolTip(w.toolTip().split("\n\n(off")[0].split("\n\n(animated")[0] +
-                         ("\n\n(animated model: still objects only, e.g. simple meshes)" if animated else ""))
-        if animated and getattr(self, "pivot_only", False):
-            self.toggle_pivot_only(False)
-        if animated and self.gizmo.mode in ("move", "rotate", "scale"):
-            self.set_gizmo_mode("select")
+                         ("\n\n(animated model: a character moves as a whole, its animation goes along)"
+                          if animated else ""))
         meshcheck.forget()
         if self.check_bar.isVisible():
             QtCore.QTimer.singleShot(0, lambda: self.check_bar.run(fresh=False))   # the panels follow the new model
         if self.uv_panel.isVisible():
             QtCore.QTimer.singleShot(0, self.uv_panel.run)
+        k = self._zup_key()
+        mem = self._zup_memory()
+        if k in mem and bool(mem[k]) != bool(self.viewer.r3d.z_up):
+            self.viewer.r3d.z_up = bool(mem[k])           # remembered for this file
+            self.viewer.r3d.fit()
+        self.act_zup_mem.blockSignals(True)
+        self.act_zup_mem.setChecked(k in mem)
+        self.act_zup_mem.blockSignals(False)
         self.act_zup.blockSignals(True)
         self.act_zup.setChecked(self.viewer.r3d.z_up)
         self.act_zup.blockSignals(False)
+        self._sync_gizmo_buttons()
+        self.viewer.r3d.cam_note = ""
+        if getattr(self, "cam_bar", None) is not None and getattr(self, "_cam_model_path", None) != model.path:
+            self._cam_model_path = model.path
+            self.cam_bar.reset()                          # camera keys belong to the scene they were made in
+            if not self.viewer.r3d.cam_locked:
+                self.viewer.r3d.FOV = 35.0                # the default lens again (about 38 mm)
+            r9 = self.viewer.r3d
+            try:
+                r9.cam_speed = float(self.settings.value("cam_speed", 1.0))
+            except (TypeError, ValueError):
+                r9.cam_speed = 1.0
+        if not getattr(self, "_bg_pic_loaded", False):    # the background picture of the last session
+            self._bg_pic_loaded = True
+            r3_ = self.viewer.r3d
+            r3_.bg_pic_mode = self.settings.value("bg_pic_mode", "fill") or "fill"
+            try:
+                r3_.bg_pic_dim = float(self.settings.value("bg_pic_dim", 1.0))
+            except (TypeError, ValueError):
+                r3_.bg_pic_dim = 1.0
+            bp = self.settings.value("bg_pic_path", "") or ""
+            if bp and os.path.isfile(bp):
+                self.set_bg_picture(bp, quiet=True)
+        if self.viewer.r3d.ortho_auto:                    # a Front / Top … view of the last model
+            self.viewer.r3d.ortho = self.viewer.r3d.ortho_auto = False
+        if animated and model.path and self.settings.value("anim_drop_on_open", "false") == "true" and \
+                not getattr(model, "merged", None) and getattr(model, "scene_state", None) is None:
+            QtCore.QTimer.singleShot(0, lambda: self._drop_on_open(model))
         self._fill_map_combo(model)
         self.viewer.r3d.tex_chan = -1
         n_sets = meshcheck.uv_set_count(model)
@@ -7703,6 +8740,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer.r3d.length_fmt = self._length_text   # distances in the units in use
         self.viewer.r3d.area_fmt = self._area_text
         self.viewer.r3d.lod_note_fn = self._lod_note
+        self.viewer.r3d.notes3d_fn = self._notes3d_items
+        self.viewer.r3d.corner_top_fn = self._corner_top
         nmiss = sum(len(getattr(mt, "missing", {})) for mt in model.materials)
         if nmiss:
             QtCore.QTimer.singleShot(300, lambda n=nmiss: self.statusBar().showMessage(
@@ -7746,8 +8785,177 @@ class MainWindow(QtWidgets.QMainWindow):
         self.session_path = ""
         if pend and os.path.normcase(pend[0]) == os.path.normcase(os.path.abspath(model.path)):
             self._apply_model_session(pend[1], pend[2])
+        self._notes3d_load(model)
+        self.set_uv_faces({})
+        if getattr(model, "scene_state", None) is not None:
+            self._apply_scene_state(model)
         if model.warnings:
             self.statusBar().showMessage(f"{len(model.warnings)} warning(s) – right-click the model for details", 6000)
+
+    # ---------- scenes (.exrscene) ----------
+    def save_scene(self, ask=True):
+        """Save scene (Ctrl+S in 3D): the open model as it is now, with everything done to it, in one file."""
+        import scene3d
+        m = self.viewer.model
+        if m is None:
+            return
+        cur = m.path if m.path.lower().endswith(scene3d.EXT) else ""
+        p = cur
+        if ask or not p:
+            start = cur or os.path.splitext(m.path)[0] + scene3d.EXT
+            p, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save scene", start,
+                                                         f"EXR View scene (*{scene3d.EXT})")
+            if not p:
+                return
+            if not p.lower().endswith(scene3d.EXT):
+                p += scene3d.EXT
+        state = self._scene_state()
+        old_path, old_edited = m.path, getattr(m, "edited", False)
+        try:
+            m.source_path = getattr(m, "source_path", None) or m.path
+            m.path = p                                    # the scene is its file from now on
+            size = self._run_busy("Save scene", f"Saving {os.path.basename(p)} …",
+                                  lambda: scene3d.save(p, m, state, VERSION))
+        except Exception as ex:                          # noqa: BLE001
+            m.path, m.edited = old_path, old_edited
+            QtWidgets.QMessageBox.warning(self, "Save scene", f"Could not save the scene:\n{ex}")
+            return
+        self._after_scene_saved(m, p, old_path, size)
+
+    def _scene_state(self):
+        """Everything about the open 3D model that is not in the model itself (pivots, locks, camera …)."""
+        m = self.viewer.model
+        r = self.viewer.r3d
+        ab = self.anim_bar
+        state = {
+            "pivots": {k: np.asarray(v, np.float64) for k, v in self.obj_pivots.items()},
+            "model_pivot": np.asarray(self.model_pivot, np.float64),
+            "frames": {k: np.asarray(v, np.float64) for k, v in self.obj_frames.items()},
+            "model_frame": np.asarray(getattr(self, "model_frame", np.identity(3)), np.float64),
+            "lock_sel": set(self.lock_sel), "lock_move": set(self.lock_move),
+            "pivot_turned": set(getattr(self, "pivot_turned", set())),
+            "hidden": self.objects_panel.hidden_names(),
+            "z_up": bool(r.z_up),
+            "camera": (float(r.yaw), float(r.pitch), float(r.dist), np.asarray(r.target, np.float64)),
+            "fov": float(r.FOV),
+            "display": self.cb_disp3d.currentIndex(),
+            "map": self.cb_map3d.currentText(), "textures": self.act_tex3d.isChecked(),
+            "grid": self.act_grid3d.isChecked(), "axes": self.act_axes3d.isChecked(),
+            "ortho": (bool(r.ortho), bool(r.ortho_auto)),
+            "camanim": self.cam_bar.state(),
+            "crop": (list(self.viewer.crop) if getattr(self.viewer, "crop", None) else None,
+                     float(getattr(self.viewer, "crop_aspect", 0.0) or 0.0),
+                     (self.viewer.width(), self.viewer.height()), bool(getattr(self.viewer, "crop_hidden", False))),
+            "bg_pic": (getattr(r, "bg_pic_path", "") if r.bg_pic is not None else "", r.bg_pic_mode, r.bg_pic_dim),
+            "units": self.cb_units3d.currentText(),
+            "anim": None if getattr(m, "skeleton", None) is None else {
+                "take": ab.cb_take.currentIndex(), "t": float(ab.t), "marks": copy.deepcopy(ab.marks),
+                "rest": ab.bt_rest.isChecked(), "place": ab.cb_place.currentIndex()},
+            "frozen_note": getattr(r, "frozen_note", ""),
+            "notes3d": [dict(n) for n in getattr(self, "notes3d", [])],
+        }
+        return state
+
+    def _after_scene_saved(self, m, p, old_path, size):
+        # the camera views kept for the source file come along
+        try:
+            allv = json.loads(self.settings.value("cam_views", "{}") or "{}")
+            ok_ = os.path.normcase(os.path.abspath(old_path))
+            nk = os.path.normcase(os.path.abspath(p))
+            if ok_ in allv and nk not in allv:
+                allv[nk] = allv[ok_]
+                self.settings.setValue("cam_views", json.dumps(allv))
+        except Exception:                                 # noqa: BLE001
+            pass
+        self._add_recent(os.path.abspath(p))
+        self.mark_exported()                              # leaving now asks nothing: it is saved
+        self.setWindowTitle(f"{os.path.basename(p)}  —  {os.path.dirname(p)}  —  {APP_NAME} {VERSION}")
+        self.statusBar().showMessage(f"Scene saved: {os.path.basename(p)} ({size / 1024 ** 2:.1f} MB) – open it "
+                                     "like any model; Ctrl+S saves it again", 6000)
+
+    def _apply_scene_state(self, model):
+        st = model.scene_state or {}
+        r = self.viewer.r3d
+        self.obj_pivots = dict(st.get("pivots", self.obj_pivots))
+        self.model_pivot = np.asarray(st.get("model_pivot", self.model_pivot), np.float64)
+        self.obj_frames = dict(st.get("frames", {}))
+        self.model_frame = np.asarray(st.get("model_frame", np.identity(3)))
+        self.lock_sel, self.lock_move = set(st.get("lock_sel", ())), set(st.get("lock_move", ()))
+        self.pivot_turned = set(st.get("pivot_turned", ()))
+        r.pick_skip = self._locked_meshes(self.lock_sel)
+        if bool(st.get("z_up", r.z_up)) != bool(r.z_up):
+            r.z_up = bool(st["z_up"])
+            self.act_zup.blockSignals(True)
+            self.act_zup.setChecked(r.z_up)
+            self.act_zup.blockSignals(False)
+        d = st.get("display")
+        if d is not None and 0 <= d < self.cb_disp3d.count():
+            self.cb_disp3d.setCurrentIndex(d)
+        for act, key in ((self.act_tex3d, "textures"), (self.act_grid3d, "grid"), (self.act_axes3d, "axes")):
+            if key in st:
+                act.setChecked(bool(st[key]))
+        mi = self.cb_map3d.findText(st.get("map", ""))
+        if mi >= 0:
+            self.cb_map3d.setCurrentIndex(mi)
+        u = self.cb_units3d.findText(st.get("units", ""))
+        if u >= 0:
+            self.cb_units3d.setCurrentIndex(u)
+        an = st.get("anim")
+        ab = self.anim_bar
+        if an and getattr(model, "skeleton", None) is not None:
+            ab.marks = an.get("marks", {}) or {}
+            ab.cb_take.setCurrentIndex(max(0, min(an.get("take", 0), ab.cb_take.count() - 1)))
+            ab.bt_rest.setChecked(bool(an.get("rest", False)))
+            if 0 <= an.get("place", -1) < ab.cb_place.count():
+                ab.cb_place.setCurrentIndex(an["place"])
+            ab.t = float(an.get("t", 0.0))
+            ab.apply()
+            try:
+                ab._marks_changed()
+            except Exception:                             # noqa: BLE001
+                pass
+        if st.get("frozen_note"):
+            r.frozen_note = st["frozen_note"]
+        self.objects_panel.refresh()
+        self.objects_panel.set_hidden_names(st.get("hidden", []))
+        r.ortho, r.ortho_auto = st.get("ortho", (False, False))
+        r.FOV = float(st.get("fov", 35.0))
+        if "camanim" in st:
+            self.cam_bar.load_state(st["camanim"])
+        if "crop" in st:
+            c_, a_, sz = st["crop"][:3]
+            self.viewer.crop_hidden = bool(st["crop"][3]) if len(st["crop"]) > 3 else False
+            v_ = self.viewer
+            v_.crop = list(c_) if c_ else None
+            v_.crop_aspect = float(a_ or 0.0)
+            v_.crop_edit = False
+            v_._crop_size = tuple(sz)                    # it follows the view's size from the one it was saved at
+            self._crop_sync()
+        if "bg_pic" in st:
+            bp, r.bg_pic_mode, r.bg_pic_dim = st["bg_pic"]
+            if bp and os.path.isfile(bp):
+                self.set_bg_picture(bp, quiet=True)
+            elif not bp:
+                r.set_bg_picture(None)
+        cam = st.get("camera")
+        if cam:
+            r.yaw, r.pitch, r.dist = cam[0], cam[1], cam[2]
+            r.target = np.asarray(cam[3], np.float32)
+            r._grid_dirty = True
+        self._update_pivot_marks()
+        self.exported_sig = ()
+        model.edited = False
+        model.scene_state = None
+        self.viewer.update()
+        if getattr(self, "_redo_restoring", False):
+            return
+        self.statusBar().showMessage(f"Scene opened: {os.path.basename(model.path)}"
+                                     + (f"  (saved by EXR View {model.scene_app})" if getattr(model, "scene_app", "")
+                                        else ""), 6000)
+
+    def _is_scene(self):
+        m = self.viewer.model
+        return m is not None and m.path.lower().endswith(".exrscene")
 
     def _apply_model_session(self, d, p):
         import numpy as np
@@ -8226,9 +9434,13 @@ class MainWindow(QtWidgets.QMainWindow):
             want = overlays.RULER * v._dpr() / 2 if self.overlays.s.get("rulers") else 0.0
             if abs(v.pan.x() - want) > 0.5 or abs(v.pan.y() - want) > 0.5:
                 v.fit()                                   # rulers shown / hidden: Fit makes room for them
-        self.act_overlays.blockSignals(True)
-        self.act_overlays.setChecked(bool(self.overlays.s["on"]))
-        self.act_overlays.blockSignals(False)
+        for a_ in (self.act_overlays, getattr(self, "act_overlays3d", None)):
+            if a_ is not None:
+                a_.blockSignals(True)
+                a_.setChecked(bool(self.overlays.s["on"]))
+                a_.blockSignals(False)
+        if v.model is not None:
+            v.update()
         if getattr(self, "_overlay_panel", None) is not None and self._overlay_panel.isVisible():
             self._overlay_panel.load()
         self.viewer.update()
@@ -8271,15 +9483,42 @@ class MainWindow(QtWidgets.QMainWindow):
             a.setCheckable(True)
             a.setChecked(bool(ov.s["aspect"]) and abs(float(ov.s["ratio"]) - v) < 1e-3)
             a.triggered.connect(lambda _=False, v=v: (ov.set(aspect=True, ratio=v, on=True), self.overlays_changed()))
-        m.addSeparator()
-        a = m.addAction("Burn-in\tCtrl+Shift+B")
+        am.addSeparator()
+        a = am.addAction(f"Custom: {overlays.custom_label(ov.s)}")
         a.setCheckable(True)
-        a.setChecked(self.burn_preview is not None)
-        a.triggered.connect(lambda *_: self.burn_clicked())
+        a.setChecked(bool(ov.s["aspect"]) and float(ov.s["ratio"]) <= 0)
+        a.triggered.connect(lambda: (ov.set(aspect=True, ratio=0.0, on=True), self.overlays_changed()))
+        am.addAction("Custom ratio…").triggered.connect(self._custom_aspect)
         m.addSeparator()
-        m.addAction("Rulers and guides: the Guides button next to this one").setEnabled(False)
-        m.addSeparator()
+        if self.viewer.model is None:                     # pictures only
+            a = m.addAction("Burn-in\tCtrl+Shift+B")
+            a.setCheckable(True)
+            a.setChecked(self.burn_preview is not None)
+            a.triggered.connect(lambda *_: self.burn_clicked())
+            m.addSeparator()
+            m.addAction("Rulers and guides: the Guides button next to this one").setEnabled(False)
+            m.addSeparator()
         m.addAction("Overlay settings…").triggered.connect(self.show_overlay_panel)
+
+    def _custom_aspect(self):
+        """Overlays ▸ Aspect ratio mask ▸ Custom ratio…: any width × height (projections, LED walls …)."""
+        ov = self.overlays
+        cur = f"{float(ov.s.get('custom_w', ov.s['custom_ratio'])):g} x {float(ov.s.get('custom_h', 1.0)):g}"
+        while True:
+            txt, ok = QtWidgets.QInputDialog.getText(
+                self, "Custom aspect ratio", "Width × height – e.g. 5760 x 1080, 32:9 or 2.4:", text=cur)
+            if not ok:
+                return
+            wh = overlays.parse_ratio(txt)
+            if wh:
+                break
+            QtWidgets.QMessageBox.information(self, "Custom aspect ratio",
+                                              "Type two numbers like 5760 x 1080 or 32:9, or one like 2.4 "
+                                              "(between 1 : 100 and 100 : 1).")
+            cur = txt
+        ov.set(aspect=True, on=True, ratio=0.0, custom_w=wh[0], custom_h=wh[1], custom_ratio=wh[0] / wh[1])
+        self.overlays_changed()
+        self.statusBar().showMessage(f"Aspect ratio mask: {overlays.custom_label(ov.s)}", 4000)
 
     def _guides_clicked(self, *_):
         ov = self.overlays
@@ -8862,6 +10101,12 @@ class MainWindow(QtWidgets.QMainWindow):
             usage()
             self.statusBar().showMessage(f"Removed {n} saved check(s)", 4000)
         b_clear.clicked.connect(clear)
+        ck_drop = QtWidgets.QCheckBox("Drop animated models to the origin when they open")
+        ck_drop.setToolTip("Like Ctrl+B at once: the character's bottom centre on the first frame goes to 0, 0, 0\n"
+                           "(handy for motion capture that stands far from the origin). Ctrl+Z undoes it.")
+        ck_drop.setChecked(s.value("anim_drop_on_open", "false") == "true")
+        ck_drop.toggled.connect(lambda v: s.setValue("anim_drop_on_open", "true" if v else "false"))
+        form.addRow("Animated", ck_drop)
         import appearance
         appearance.add_controls(form, self, bg_rows)
         lay.addLayout(form)
@@ -8903,7 +10148,7 @@ class MainWindow(QtWidgets.QMainWindow):
         <p><b>Shortcuts:</b> Space play/pause · Shift+Space play backwards · ←/→ or , / . step ·
         Home/End · F fit · 1/2 zoom 100%/200% · +/−/0 exposure · R G B A L C channels ·
         T checker · P 360 view · Q flip A/B · Shift+Q compare mode · Shift+N A/B names · Ctrl+G grade ·
-        Alt+S (or M) sound on / off · S waveform · Shift+↑/↓ volume · Ctrl+S save session · F2 rename · Shift+F freeze · I / O in / out · Alt+X clear in / out ·
+        Alt+S (or M) sound on / off · S waveform · Shift+↑/↓ volume · Ctrl+S save session (3D: save scene) · F2 rename · Shift+F freeze · I / O in / out · Alt+X clear in / out ·
         Ctrl+M marker · Alt+←/→ markers · N note · Alt+N show / hide notes · Shift+D draw tools · Alt+D show / hide shapes · Ctrl+Shift+M metadata · Alt+M metadata fields · Alt+Shift+←/→ notes · Ctrl+' overlays · Ctrl+R rulers · Ctrl+; guides · Ctrl+L lock guides ·
         PgUp/PgDn layer · Ctrl+O open · Ctrl+Shift+O open B · Ctrl+E export · Ctrl+P print · Ctrl+T tileable texture<br>
         <b>Mouse:</b> left-drag scrub · middle-drag or Alt+left-drag pan · wheel zoom ·
@@ -9214,8 +10459,9 @@ class MainWindow(QtWidgets.QMainWindow):
         a = m.addAction("Open session…")
         a.setToolTip("Open a saved review: sequences, compare, grade, sound, view settings")
         a.triggered.connect(self.open_session_dialog)
-        a = m.addAction("Save session…\tCtrl+S")
-        a.setToolTip("Save everything as it is now into one small .exrv file")
+        a = m.addAction("Save scene…\tCtrl+S" if self.viewer.model is not None else "Save session…\tCtrl+S")
+        a.setToolTip("3D: the whole scene in one .exrscene file" if self.viewer.model is not None else
+                     "Save everything as it is now into one small .exrv file")
         a.setEnabled(self.seq is not None or self.viewer.model is not None)
         a.triggered.connect(self.save_session)
         ss = m.addMenu("Sessions of this sequence")
@@ -9776,6 +11022,12 @@ class MainWindow(QtWidgets.QMainWindow):
         a.setCheckable(True)
         a.setChecked(self.viewer.show_labels)
         a.triggered.connect(self.toggle_cmp_labels)
+        a = m.addAction("A / B names at the bottom")
+        a.setCheckable(True)
+        a.setChecked(self.viewer.labels_bottom)
+        a.setToolTip("The names in the bottom corners – e.g. when the pictures have their own burn-in at the top")
+        a.triggered.connect(lambda on: (setattr(self.viewer, "labels_bottom", on),
+                                        self.settings.setValue("cmp_names_bottom", on), self.viewer.update()))
         m.addSeparator()
         a = m.addAction("Swap A ↔ B (sides)")
         a.setEnabled(has_b)
@@ -9965,7 +11217,9 @@ class MainWindow(QtWidgets.QMainWindow):
             fr = self.seq.frames
             for m in self.markers:
                 i = min(len(fr) - 1, bisect.bisect_left(fr, m["frame"]))
-                tl.append((i, m["frame"], m["name"], m["colour"]))
+                ln = max(1, int(m.get("length", 1) or 1))
+                ie = min(len(fr) - 1, max(i, bisect.bisect_right(fr, m["frame"] + ln - 1) - 1))
+                tl.append((i, m["frame"], m["name"], m["colour"], ie, ln))
         self.timeline.markers = tl
         self.timeline.update()
 
@@ -9980,7 +11234,8 @@ class MainWindow(QtWidgets.QMainWindow):
         k = self._marker_index(frame)
         last = self.settings.value("marker_colour", "#ff9f40")
         cur = self.markers[k] if k is not None else {"name": "", "colour": last}
-        dlg = MarkerDialog(self, frame, cur["name"], cur["colour"], self.seq.frames, existing=k is not None)
+        dlg = MarkerDialog(self, frame, cur["name"], cur["colour"], self.seq.frames, existing=k is not None,
+                           length=cur.get("length", 1))
         if dlg.exec() != QtWidgets.QDialog.Accepted:
             return
         if dlg.deleted and k is not None:
@@ -10127,6 +11382,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def toggle_notes_shown(self):
         """Notes button / Alt+N: hide or show the notes."""
         if self.viewer.model is not None:
+            self.toggle_notes3d_shown()
             return
         if not self.notes:                               # nothing to show or hide: write the first one
             self._sync_window_buttons()
@@ -10141,6 +11397,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def show_notes(self, focus_text=False, keep=False):
         """The Notes window (N: write a note for the frame on screen)."""
         if self.viewer.model is not None:
+            self.show_notes3d()
             return
         import notes
         if not self.notes_shown():
@@ -10156,6 +11413,361 @@ class MainWindow(QtWidgets.QMainWindow):
         if focus_text or not self.notes:
             w.ed.setFocus()
         self._sync_window_buttons()
+
+    # ---------- notes in 3D (on an object, a point, a frame) ----------
+    def _selected_object_name(self):
+        if not self.sel_meshes:
+            return ""
+        names = self.objects_panel.names_of(self.sel_meshes)
+        if len(names) == 1:
+            return names[0]
+        return self.sel_name if self.sel_name in names else ""
+
+    def _corner_top(self):
+        """Where notes in the top-right corner start: below the performance panel when it is shown."""
+        pp = getattr(self, "perf_panel", None)
+        return float(pp.geometry().bottom() + 8) if pp is not None and pp.isVisible() else 10.0
+
+    def _take_name(self):
+        an = self.anim_bar.anim() if self.viewer.model is not None else None
+        return (an.name or "") if an is not None else ""
+
+    def notes3d_frame(self):
+        """The frame number shown (1-based) of an animated model, or None."""
+        ab = self.anim_bar
+        if self.viewer.model is None or getattr(self.viewer.model, "skeleton", None) is None or ab.anim() is None:
+            return None
+        return ab.idx_of(ab.t) + 1
+
+    def notes3d_shown(self):
+        return self.settings.value("notes3d_in_view", "true") in (True, "true")
+
+    def set_notes3d_shown(self, on):
+        self.settings.setValue("notes3d_in_view", bool(on))
+        w = getattr(self, "_notes3d_win", None)
+        if w is not None:
+            w.ck_view.blockSignals(True)
+            w.ck_view.setChecked(bool(on))
+            w.ck_view.blockSignals(False)
+        self._notes3d_to_timeline()
+        self._sync_notes3d_button()
+        self.viewer.update()
+
+    def _notes3d_load(self, model):
+        import notes3d
+        if getattr(self, "_redo_restoring", False):
+            return                                        # Redo: the notes stay as they are
+        got = notes3d.load(model.path) if model is not None and model.path else None
+        if got is None:
+            st = getattr(model, "scene_state", None) or {}
+            got = [notes3d.clean(n) for n in st.get("notes3d", []) or []]
+        self.notes3d = got
+        self._note_pick_cancel()
+        self._notes3d_refresh()
+
+    def notes3d_changed(self, refill=True):
+        """After an edit: written beside the model at once."""
+        import notes3d
+        m = self.viewer.model
+        if m is not None and m.path and notes3d.save(m.path, self.notes3d) == "" and self.notes3d:
+            self.statusBar().showMessage("Notes could not be saved (the folder cannot be written)", 5000)
+        if refill:
+            self._notes3d_refresh()
+        else:
+            self._notes3d_to_timeline()
+            self.viewer.update()
+
+    def _notes3d_refresh(self):
+        self._notes3d_to_timeline()
+        w = getattr(self, "_notes3d_win", None)
+        if w is not None:
+            w.fill()
+        self._sync_notes3d_button()
+        self.viewer.update()
+
+    def _notes3d_to_timeline(self):
+        ab = getattr(self, "anim_bar", None)
+        tl = getattr(ab, "tl", None)
+        if tl is None:
+            return
+        marks = {}
+        if self.notes3d_shown() and self.viewer.model is not None:
+            take = self._take_name()
+            for n in self.notes3d:
+                if n["kind"] == "frame" and n.get("frame") and (not n.get("take") or n["take"] == take):
+                    marks.setdefault(int(n["frame"]) - 1, []).append((n["text"], n["done"]))
+        tl.notes = marks
+        tl.update()
+
+    def _sync_notes3d_button(self):
+        b = getattr(self, "btn_notes3d", None)
+        if b is None:
+            return
+        n = len(getattr(self, "notes3d", []))
+        w = getattr(self, "_notes3d_win", None)
+        on = (self.notes3d_shown() and n > 0) or (w is not None and w.isVisible())
+        b.blockSignals(True)
+        b.setChecked(on)
+        b.blockSignals(False)
+        b.setText(f"Notes ({n})" if n else "Notes")
+
+    def toggle_notes3d_shown(self):
+        if not self.notes3d:
+            self.show_notes3d()
+            return
+        on = not self.notes3d_shown()
+        self.set_notes3d_shown(on)
+        self.statusBar().showMessage((f"Notes shown ({len(self.notes3d)})" if on
+                                      else f"Notes hidden ({len(self.notes3d)} kept)") +
+                                     " – the arrow next to Notes: the Notes window", 3000)
+
+    def show_notes3d(self):
+        import notes3d
+        if self.viewer.model is None:
+            return
+        if not self.notes3d_shown():
+            self.set_notes3d_shown(True)
+        w = getattr(self, "_notes3d_win", None)
+        if w is None:
+            w = self._notes3d_win = notes3d.make_window(self, QtCore, QtWidgets, QtGui)
+            self._place_tool_window(w, "notes3d")
+            t = self._notes3d_timer = QtCore.QTimer(self)
+            t.setInterval(300)
+            t.timeout.connect(lambda: w.state_changed() if w.isVisible() else None)
+            t.start()
+        w.fill()
+        w.show()
+        w.raise_()
+        w.activateWindow()
+        w.ed.setFocus()
+        self._sync_notes3d_button()
+
+    def _note_pick_pending(self):
+        return getattr(self, "_note_pick", None) is not None
+
+    def _note_pick_cancel(self):
+        if getattr(self, "_note_pick", None) is not None:
+            self._note_pick = None
+            self.viewer.unsetCursor()
+            self.statusBar().showMessage("Note on a point: cancelled", 2500)
+            w = getattr(self, "_notes3d_win", None)
+            if w is not None:
+                w.state_changed()
+            return True
+        return False
+
+    def notes3d_add(self, kind, text, author):
+        import notes3d
+        m = self.viewer.model
+        if m is None:
+            return False
+        if kind == "point":
+            self._note_pick = (text, author)
+            self.viewer.setCursor(QtCore.Qt.CrossCursor)
+            self.statusBar().showMessage("Click the model where the note goes – Esc cancels", 15000)
+            w = getattr(self, "_notes3d_win", None)
+            if w is not None:
+                w.state_changed()
+            return True
+        if kind == "object":
+            name = self._selected_object_name()
+            if not name:
+                self.statusBar().showMessage("Select one object first (click it, or in the Outliner)", 4000)
+                return False
+            self.notes3d.append(notes3d.new("object", text, author, object=name))
+        else:
+            fr = self.notes3d_frame()
+            if fr is None:
+                self.statusBar().showMessage("Frame notes are for animated models", 4000)
+                return False
+            self.notes3d.append(notes3d.new("frame", text, author, frame=fr, take=self._take_name()))
+        self.notes3d_changed()
+        return True
+
+    def show_model_guide(self):
+        import helptext
+        self._model_guide = helptext.show(self, "3D models – why and how to fix", helptext.MODEL_3D, QtCore,
+                                          QtWidgets)
+        self._model_guide.resize(720, 760)
+
+    # ---------- faces picked in the UV panel (and on the model) ----------
+    def set_uv_faces(self, sel):
+        self.uv_face_sel = {int(k): np.asarray(v, np.int64) for k, v in (sel or {}).items() if len(v)}
+        self.viewer.r3d.face_sel = self.uv_face_sel
+        n = sum(len(v) for v in self.uv_face_sel.values())
+        try:
+            self.uv_panel.canvas.update()
+        except Exception:                                 # noqa: BLE001
+            pass
+        self.viewer.update()
+        if n:
+            self.statusBar().showMessage(f"{n} face(s) picked – Ctrl+click adds / takes away, double-click: the "
+                                         "whole island, Esc clears", 6000)
+
+    def _face_pick_on(self):
+        return self.viewer.model is not None and self.uv_panel.isVisible() and self.uv_panel.face_mode() and \
+            self.gizmo.mode == "select"
+
+    def _face_clicked(self, x, y, ctrl, island=False):
+        """A click on the model while the UV panel picks faces: the face there (double-click: its island)."""
+        import meshcheck
+        r = self.viewer.r3d
+        h = r.ray_hit(x, y)
+        if h is None:
+            if not ctrl:
+                self.set_uv_faces({})
+            return
+        k, t = h[0], int(getattr(r, "last_hit_tri", 0))
+        tris = meshcheck.island_of(self.viewer.model.meshes[k], t, self.uv_panel.uv_set) if island else [t]
+        self.uv_panel._pick(k, tris, ctrl, add_only=island)
+
+    def notes3d_move(self, k, kind):
+        """The selected note to another place: a point (the next click), the selected object or this frame."""
+        if not 0 <= k < len(self.notes3d):
+            return
+        n = self.notes3d[k]
+        if kind == "point":
+            self._note_pick = ("move", k)
+            self.viewer.setCursor(QtCore.Qt.CrossCursor)
+            self.statusBar().showMessage("Click the model where the note goes now – Esc cancels", 15000)
+            w = getattr(self, "_notes3d_win", None)
+            if w is not None:
+                w.state_changed()
+            return
+        if kind == "object":
+            name = self._selected_object_name()
+            if not name:
+                self.statusBar().showMessage("Select one object first (click it, or in the Outliner)", 4000)
+                return
+            for key in ("vert", "point", "mesh", "frame", "take"):
+                n.pop(key, None)
+            n.update(kind="object", object=name)
+            where = f"object {name}"
+        else:
+            fr = self.notes3d_frame()
+            if fr is None:
+                return
+            for key in ("vert", "point", "mesh", "frame", "take"):
+                n.pop(key, None)
+            n.update(kind="frame", object="", frame=fr, take=self._take_name())
+            where = f"frame {fr}"
+        self.notes3d_changed()
+        self.statusBar().showMessage(f"Note moved to {where}", 3000)
+
+    def _note_pick_place(self, x, y):
+        import notes3d
+        r = self.viewer.r3d
+        m = self.viewer.model
+        h = r.ray_hit(x, y, skip_locked=False)
+        if h is None:
+            self.statusBar().showMessage("Click on the model – Esc cancels", 4000)
+            return
+        k, p, _tri = h
+        me = m.meshes[k]
+        P = np.asarray(me.positions, np.float64)
+        vi = int(np.argmin(((P - np.asarray(p, np.float64)) ** 2).sum(1))) if len(P) else None
+        grp = self.objects_panel.group_of(k)
+        text, author = self._note_pick
+        self._note_pick = None
+        self.viewer.unsetCursor()
+        where = dict(object=grp[0] if grp else me.name, mesh=me.name, vert=vi, point=[float(v) for v in p])
+        if text == "move":                                 # an existing note moved to this point
+            if 0 <= author < len(self.notes3d):
+                n = self.notes3d[author]
+                for key in ("frame", "take"):
+                    n.pop(key, None)
+                n.update(kind="point", **where)
+                self.notes3d_changed()
+                self.statusBar().showMessage("Note moved to this point", 3000)
+            w = getattr(self, "_notes3d_win", None)
+            if w is not None:
+                w.state_changed()
+            return
+        self.notes3d.append(notes3d.new("point", text, author, **where))
+        self.notes3d_changed()
+        w = getattr(self, "_notes3d_win", None)
+        if w is not None:
+            w.note_placed()
+        self.statusBar().showMessage("Note placed – it follows the object (Notes window: edit, tick Done)", 4000)
+
+    def _notes3d_anchor(self, n):
+        """Where a note points, in model space (now – moved or animated), or None."""
+        m = self.viewer.model
+        if m is None:
+            return None
+        r = self.viewer.r3d
+        if n["kind"] == "point":
+            for k, me in enumerate(m.meshes):
+                if me.name == n.get("mesh", n.get("object")):
+                    if k in r.hidden:
+                        return None
+                    vi = n.get("vert")
+                    if vi is not None and 0 <= vi < len(me.positions):
+                        return np.asarray(me.positions[vi], np.float64)
+                    break
+            return np.asarray(n["point"], np.float64) if n.get("point") else None
+        if n["kind"] == "object":
+            ix = next((ix for nm, ix, _t in self.objects_panel.groups if nm == n.get("object")), None)
+            if ix is None:
+                return None
+            ix = [i for i in ix if i < len(m.meshes) and i not in r.hidden]
+            if not ix:
+                return None
+            P = np.concatenate([np.asarray(m.meshes[i].positions, np.float64) for i in ix])
+            lo, hi = P.min(0), P.max(0)
+            c = (lo + hi) / 2
+            up = 2 if r.z_up else 1
+            c[up] = hi[up]                                 # the top of the object
+            return c
+        return None
+
+    def _notes3d_items(self):
+        """What the 3D view draws: [(kind, anchor or None, head, text, done)]."""
+        if self.viewer.model is None or not self.notes3d or not self.notes3d_shown():
+            return []
+        show_done = self.settings.value("notes3d_show_done", "true") in (True, "true")
+        fr = self.notes3d_frame()
+        take = self._take_name() if fr is not None else ""
+        out = []
+        for n in self.notes3d:
+            if n["done"] and not show_done:
+                continue
+            head = ("✓ " if n["done"] else "") + (n["author"] or "Note")
+            if n["kind"] == "frame":
+                if fr is None or n.get("frame") != fr or (n.get("take") and n["take"] != take):
+                    continue
+                out.append(("frame", None, f"Frame {fr}  ·  {head}", n["text"], n["done"]))
+                continue
+            a = self._notes3d_anchor(n)
+            if a is not None:
+                out.append((n["kind"], a, (f"{n.get('object')}  ·  " if n["kind"] == "object" else "") + head,
+                            n["text"], n["done"]))
+        return out
+
+    def notes3d_goto(self, n, turn=False):
+        """A note clicked in the list: its object selected (Where double-clicked: the view turns to it)."""
+        m = self.viewer.model
+        if m is None:
+            return
+        if n["kind"] == "frame":
+            sk = getattr(m, "skeleton", None)
+            if n.get("take") and sk is not None:
+                i = next((k for k, an in enumerate(sk.anims) if an.name == n["take"]), -1)
+                if i >= 0 and i != self.anim_bar.cb_take.currentIndex():
+                    self.anim_bar.cb_take.setCurrentIndex(i)
+            self.anim_bar._scrubbed(int(n.get("frame", 1)) - 1)
+            return
+        ix = next((ix for nm, ix, _t in self.objects_panel.groups if nm == n.get("object")), None)
+        if ix is not None:
+            self.select_objects(set(ix), n.get("object"))
+        if turn:
+            a = self._notes3d_anchor(n)
+            r = self.viewer.r3d
+            if n["kind"] == "point" and a is not None and not self.viewer._cam_locked():
+                pw = (np.asarray(r.model_matrix(), np.float64) @ np.append(a, 1.0))[:3]
+                self._cam_fly({"yaw": r.yaw, "pitch": r.pitch, "dist": r.dist, "target": pw})
+            elif ix is not None:
+                self.fit_selected()
 
     # ---------- metadata ----------
     def meta_overlay_on(self):
@@ -10253,6 +11865,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 lambda: self.edit_marker_at(i))
             m.addAction("Delete marker").triggered.connect(lambda: self.delete_marker_at(i))
             m.addAction("Go to this marker").triggered.connect(lambda: self.goto(i))
+            ln = int(mk.get("length", 1) or 1)
+            if ln > 1:
+                m.addAction(f"In / Out to this range  ({frame} – {frame + ln - 1})").triggered.connect(
+                    lambda: self._inout_to_marker(frame, ln))
         a = m.addAction("Previous marker\tAlt+←")
         a.setEnabled(bool(self.markers))
         a.triggered.connect(lambda: self.jump_marker(-1))
@@ -10280,6 +11896,16 @@ class MainWindow(QtWidgets.QMainWindow):
         a.setEnabled(rg is not None or self._trim_restorable())
         a.triggered.connect(self.show_trim)
         m.exec(gpos)
+
+    def _inout_to_marker(self, frame, ln):
+        fr = self.seq.frames
+        a = min(len(fr) - 1, bisect.bisect_left(fr, frame))
+        b = min(len(fr) - 1, max(a, bisect.bisect_right(fr, frame + ln - 1) - 1))
+        self.goto(a)
+        self.set_in()
+        self.goto(b)
+        self.set_out()
+        self.goto(a)
 
     def _marker_show(self, key, on):
         self.timeline.marker_show[key] = bool(on)
@@ -10354,12 +11980,16 @@ class MainWindow(QtWidgets.QMainWindow):
         views = allv.get(key, {})
         if save:
             views[str(k)] = {"yaw": float(r.yaw), "pitch": float(r.pitch), "dist": float(r.dist),
-                             "target": [float(v) for v in np.asarray(r.target, np.float64)], "z_up": bool(r.z_up)}
+                             "target": [float(v) for v in np.asarray(r.target, np.float64)], "z_up": bool(r.z_up),
+                             "ortho": bool(r.ortho), "fov": float(r.FOV)}
             allv[key] = views
             if len(allv) > 300:                            # keep the newest models
                 for old in list(allv)[:len(allv) - 300]:
                     allv.pop(old, None)
             self.settings.setValue("cam_views", json.dumps(allv))
+            r.cam_note = f"CAMERA {k}" + ("  ·  ORTHOGRAPHIC" if r.ortho else "") + "  –  kept"
+            r.cam_note_state = (r.yaw, r.pitch, r.dist, *np.asarray(r.target, np.float64))
+            self.viewer.update()
             self.statusBar().showMessage(f"Camera view {k} kept – press {k} to come back to it", 3500)
             return
         v = views.get(str(k))
@@ -10367,10 +11997,402 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage(f"No camera view {k} for this model yet – Ctrl+{k} keeps the view shown",
                                          3500)
             return
+        if self.viewer._cam_locked():
+            return
         if bool(v.get("z_up", r.z_up)) != r.z_up and hasattr(self, "act_zup"):
             self.act_zup.toggle()                          # the view was kept with the other up axis
+        if "ortho" in v:                                   # kept orthographic: back to that too
+            r.ortho, r.ortho_auto = bool(v["ortho"]), False
+            r._grid_dirty = True
+        r.cam_note, r.cam_note_state = f"CAMERA {k}" + ("  ·  ORTHOGRAPHIC" if r.ortho else ""), None
         self._cam_fly(v)
         self.statusBar().showMessage(f"Camera view {k}", 1500)
+
+    VIEW_PRESETS = [("front", "Front"), ("back", "Back"), ("left", "Left"), ("right", "Right"), ("top", "Top"),
+                    ("bottom", "Bottom"), ("iso", "Isometric")]
+
+    def _fill_view_menu(self, menu):
+        menu.clear()
+        r = self.viewer.r3d
+        for k_, (key_, lab) in enumerate(self.VIEW_PRESETS):
+            menu.addAction(f"{lab}\tAlt+{k_ + 1}").triggered.connect(lambda _=False, kk=key_: self.view_preset(kk))
+        menu.addSeparator()
+        a = menu.addAction("Orthographic\tAlt+0")
+        a.setCheckable(True)
+        a.setChecked(bool(r.ortho))
+        a.triggered.connect(lambda _=False: self.toggle_ortho())
+        menu.addAction("Clean view\tTab").triggered.connect(lambda: self.toggle_clean_view())
+        menu.addSeparator()
+        a = menu.addAction("Camera animation (keys on the timeline)")
+        a.setCheckable(True)
+        a.setChecked(self.cam_bar.isVisible())
+        a.triggered.connect(lambda on: self.cam_bar.show_bar(bool(on)))
+        menu.addAction("Camera… (exact numbers)\tCtrl+Shift+V").triggered.connect(self.show_camera_window)
+        a = menu.addAction("Show the camera target")
+        a.setCheckable(True)
+        a.setChecked(bool(getattr(r, "show_target", False)))
+        a.triggered.connect(lambda on: (setattr(r, "show_target", bool(on)), self.viewer.update()))
+        sm = menu.addMenu("Mouse speed (Ctrl while dragging: fine)")
+        for k_, lab in ((0.35, "Slow"), (0.6, "Medium"), (1.0, "Normal"), (1.6, "Fast")):
+            x = sm.addAction(lab)
+            x.setCheckable(True)
+            x.setChecked(abs(getattr(r, "cam_speed", 1.0) - k_) < 1e-3)
+            x.triggered.connect(lambda _=False, k=k_: (setattr(r, "cam_speed", k),
+                                                       self.settings.setValue("cam_speed", k)))
+        a = menu.addAction("Lock camera\tAlt+L")
+        a.setCheckable(True)
+        a.setChecked(bool(r.cam_locked))
+        a.triggered.connect(lambda _=False: self.toggle_cam_lock())
+        menu.addSeparator()
+        bm = menu.addMenu("Background picture" + ("  (on)" if r.bg_pic is not None else ""))
+        bm.addAction("Choose a picture…").triggered.connect(self.choose_bg_picture)
+        rec = [p_ for p_ in (self.settings.value("bg_pic_recent", []) or []) if isinstance(p_, str)][:6]
+        if isinstance(self.settings.value("bg_pic_recent", []), str):
+            rec = [self.settings.value("bg_pic_recent")]
+        for p_ in rec:
+            if os.path.isfile(p_):
+                bm.addAction(os.path.basename(p_)).triggered.connect(lambda _=False, q=p_: self.set_bg_picture(q))
+        bm.addSeparator()
+        for k_, lab in (("fill", "Fill the view (cut to fit)"), ("fit", "Whole picture (bars)"), ("stretch", "Stretch")):
+            x = bm.addAction(lab)
+            x.setCheckable(True)
+            x.setChecked(r.bg_pic_mode == k_)
+            x.triggered.connect(lambda _=False, k=k_: self._bg_pic_opt(mode=k))
+        dm = bm.addMenu("Brightness")
+        for d_ in (1.0, 0.75, 0.5, 0.3):
+            x = dm.addAction(f"{int(d_ * 100)} %")
+            x.setCheckable(True)
+            x.setChecked(abs(r.bg_pic_dim - d_) < 1e-3)
+            x.triggered.connect(lambda _=False, d=d_: self._bg_pic_opt(dim=d))
+        bm.addSeparator()
+        x = bm.addAction("No background picture")
+        x.setEnabled(r.bg_pic is not None)
+        x.triggered.connect(lambda: self.set_bg_picture(None))
+
+
+    def view_preset(self, key):
+        """Front / Back / Left / Right / Top / Bottom (orthographic, as in Blender) or Isometric – the camera
+        glides there around the point it looks at; turning the view by hand goes back to perspective."""
+        r = self.viewer.r3d
+        if self.viewer._cam_locked():
+            return
+        top = math.pi / 2 - 1e-4
+        yaw, pitch = {"front": (0.0, 0.0), "back": (math.pi, 0.0), "left": (-math.pi / 2, 0.0),
+                      "right": (math.pi / 2, 0.0), "top": (0.0, top), "bottom": (0.0, -top),
+                      "iso": (math.pi / 4, math.atan(1 / math.sqrt(2)))}[key]
+        if not r.ortho:
+            r.ortho, r.ortho_auto = True, True            # Alt+0 keeps it on for good
+        lab = dict(self.VIEW_PRESETS)[key]
+        r.cam_note, r.cam_note_state = f"{lab.upper()}  ·  ORTHOGRAPHIC", None
+        self._cam_fly({"yaw": yaw, "pitch": pitch, "dist": r.dist, "target": np.asarray(r.target, np.float64)})
+
+    def choose_bg_picture(self):
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Background picture", self.settings.value("bg_pic_dir", "") or "",
+            "Pictures (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp *.exr *.hdr *.tga);;All (*)")
+        if p:
+            self.settings.setValue("bg_pic_dir", os.path.dirname(p))
+            self.set_bg_picture(p)
+
+    def set_bg_picture(self, path, quiet=False):
+        """Your own picture behind the 3D model (PBR: the HDRI still lights it; also without PBR).
+        Kept for the next start; None takes it away."""
+        r = self.viewer.r3d
+        if not path:
+            r.set_bg_picture(None)
+            self.settings.setValue("bg_pic_path", "")
+            self.viewer.update()
+            if not quiet:
+                self.statusBar().showMessage("Background picture off", 3000)
+            return
+        img = QtGui.QImage(path)
+        if img.isNull():                                  # EXR / HDR and others: through OpenImageIO
+            try:
+                import OpenImageIO as oiio_
+                buf = oiio_.ImageBuf(path)
+                px = np.asarray(buf.get_pixels(oiio_.FLOAT), np.float32)
+                if px.ndim == 2:
+                    px = px[:, :, None]
+                rgb = px[:, :, :3] if px.shape[2] >= 3 else np.repeat(px[:, :, :1], 3, axis=2)
+                rgb = np.clip(np.where(rgb <= 0.0031308, rgb * 12.92, 1.055 * np.power(np.maximum(rgb, 0), 1 / 2.4)
+                                       - 0.055), 0, 1)
+                rgba = np.concatenate([rgb, np.ones(rgb.shape[:2] + (1,), np.float32)], axis=2)
+                arr = (rgba * 255 + 0.5).astype(np.uint8)
+            except Exception as ex:                      # noqa: BLE001
+                if not quiet:
+                    QtWidgets.QMessageBox.warning(self, "Background picture", f"Could not read the picture:\n{ex}")
+                return
+        else:
+            big = max(img.width(), img.height())
+            if big > 8192:
+                img = img.scaled(8192, 8192, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+            img = img.convertToFormat(QtGui.QImage.Format_RGBA8888)
+            arr = np.frombuffer(img.constBits(), np.uint8).reshape(img.height(), img.bytesPerLine())[
+                :, :img.width() * 4].reshape(img.height(), img.width(), 4).copy()
+        r.set_bg_picture(arr)
+        r.bg_pic_path = path
+        self.settings.setValue("bg_pic_path", path)
+        rec = self.settings.value("bg_pic_recent", []) or []
+        rec = [rec] if isinstance(rec, str) else list(rec)
+        rec = [path] + [q for q in rec if q != path]
+        self.settings.setValue("bg_pic_recent", rec[:6])
+        self.viewer.update()
+        if not quiet:
+            self.statusBar().showMessage(f"Background picture: {os.path.basename(path)} – View ▸ Background picture "
+                                         "for fill / fit, brightness or off (PBR: the HDRI still lights)", 6000)
+
+    def _bg_pic_opt(self, mode=None, dim=None):
+        r = self.viewer.r3d
+        if mode:
+            r.bg_pic_mode = mode
+            self.settings.setValue("bg_pic_mode", mode)
+        if dim is not None:
+            r.bg_pic_dim = float(dim)
+            self.settings.setValue("bg_pic_dim", float(dim))
+        self.viewer.update()
+
+    def export_camera(self):
+        """Camera bar ▸ Export…: the camera (its keys, every frame; or the view as it is) as FBX / GLB."""
+        import camexport
+        m = self.viewer.model
+        if m is None:
+            return
+        cb = self.cam_bar
+        anim = cb.animated()
+        n = cb.nframes() if cb.cam.keys else 1
+        fps = (self.anim_bar.fps()[0] if anim else cb.cam.fps) or 30.0
+        s = self.settings
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Export camera")
+        form = QtWidgets.QFormLayout(dlg)
+        cb_fmt = QtWidgets.QComboBox()
+        for k_, lab in (("fbx_ue", "FBX – Z up, centimetres (Unreal)"), ("fbx_max", "FBX – Z up, centimetres (3ds Max)"),
+                        ("fbx_zm", "FBX – Z up, metres (Blender)"),
+                        ("fbx_ycm", "FBX – Y up, centimetres (Maya)"), ("glb", "GLB – glTF, Y up, metres (lens not animated)"),
+                        ("ms", "3ds Max script (.ms) – makes the camera in 3ds Max (Scripting ▸ Run Script…)")):
+            cb_fmt.addItem(lab, k_)
+        cb_fmt.setCurrentIndex(max(0, cb_fmt.findData(s.value("camexp_fmt", "fbx_ue"))))
+        form.addRow("Format", cb_fmt)
+        cb_rng = QtWidgets.QComboBox()
+        cb_rng.addItem(f"All frames (1 – {n})", (1, n))
+        rg = self.anim_bar.range_idx() if anim else None
+        if rg:
+            cb_rng.addItem(f"In – Out (frames {rg[0] + 1} – {rg[1] + 1})", (rg[0] + 1, rg[1] + 1))
+        if len(cb.cam.keys) >= 2:
+            k0, k1 = cb.cam.keys[0]["f"], cb.cam.keys[-1]["f"]
+            cb_rng.addItem(f"First to last key (frames {k0} – {k1})", (k0, k1))
+        if rg:
+            cb_rng.setCurrentIndex(1)
+        form.addRow("Frames", cb_rng)
+        ck_keep = QtWidgets.QCheckBox("Keep the frame numbers (not starting at 1)")
+        ck_keep.setToolTip("On: frame 61 here is frame 61 in Blender (Unreal counts from 0: frame 60) – as with the\n"
+                           "model export's option of the same name. Off: the range starts at frame 1 (Unreal: 0).")
+        ck_keep.setChecked(s.value("exp_keep_frames", "false") in (True, "true"))
+        form.addRow("", ck_keep)
+        cb_rng.currentIndexChanged.connect(lambda *_: ck_keep.setEnabled(cb_rng.currentData()[0] != 1))
+        ck_keep.setEnabled(cb_rng.currentData()[0] != 1)
+        v = self.viewer
+        crop = None
+        cb_pic = QtWidgets.QComboBox()
+        sp_w, sp_h = QtWidgets.QSpinBox(), QtWidgets.QSpinBox()
+        for sp_, val in ((sp_w, 1920), (sp_h, 1080)):
+            sp_.setRange(16, 16384)
+            sp_.setValue(val)
+        if getattr(v, "crop", None) and not getattr(v, "crop_hidden", False):
+            cw, ch = v.crop_pixels()
+            crop = list(v.crop)                           # the camera sees just the crop (longer lens, shifted)
+            cb_pic.addItem(f"The crop's shape ({cw} × {ch})", ("view", cw / max(1, ch)))
+        else:
+            vw, vh = v.width(), v.height()
+            import viewrec
+            try:                                          # the size Record view is set to
+                rec = viewrec.SIZES[int(s.value("rec_size", 2))][1]
+            except (ValueError, IndexError):
+                rec = (1920, 1080)
+            dpr_ = v.devicePixelRatioF()
+            rec = rec or (int(vw * dpr_) // 2 * 2, int(vh * dpr_) // 2 * 2)
+            cb_pic.addItem(f"Like Record view ({rec[0]} × {rec[1]})", ("size", tuple(rec)))
+            for lab, wh in (("1920 × 1080 (HD 16:9)", (1920, 1080)), ("1280 × 720 (HD 16:9)", (1280, 720)),
+                            ("3840 × 2160 (4K 16:9)", (3840, 2160)), ("2048 × 858 (2.39 : 1)", (2048, 858)),
+                            ("1080 × 1920 (vertical)", (1080, 1920)), ("1024 × 1024 (square)", (1024, 1024)),
+                            ("Custom size", "custom")):
+                cb_pic.addItem(lab, ("size", wh))
+            cb_pic.addItem(f"The view's shape ({vw} × {vh})", ("view", vw / max(1, vh)))
+            saved = s.value("camexp_pic2", "")
+            k_ = -1 if not saved or saved.startswith("Like Record view") else cb_pic.findText(saved)
+            cb_pic.setCurrentIndex(max(0, k_))
+            sp_w.setValue(int(s.value("camexp_w", 1920)))
+            sp_h.setValue(int(s.value("camexp_h", 1080)))
+        cb_pic.setToolTip("The shape of the picture the other program renders – and Record view: the same size there.\n"
+                          "EXR View keeps its vertical field of view; the sides follow the shape. With a crop shown,\n"
+                          "the camera sees just the crop (its shape).")
+        row_p = QtWidgets.QHBoxLayout()
+        row_p.addWidget(cb_pic, 1)
+        row_p.addWidget(sp_w)
+        lbx = QtWidgets.QLabel("×")
+        row_p.addWidget(lbx)
+        row_p.addWidget(sp_h)
+        form.addRow("Picture", row_p)
+
+        def pic_size():
+            kind, val = cb_pic.currentData()
+            if kind == "view":
+                return 1920, int(round(1920 / max(0.01, val)))
+            if val == "custom":
+                return sp_w.value(), sp_h.value()
+            return val
+
+        info = QtWidgets.QLabel()
+        info.setWordWrap(True)
+
+        def pic_changed(*_):
+            custom = cb_pic.currentData()[1] == "custom"
+            for w_ in (sp_w, lbx, sp_h):
+                w_.setVisible(custom)
+            W_, H_ = pic_size()
+            r0, r1 = cb_rng.currentData()
+            info.setText(
+                f"{int(r1) - int(r0) + 1} frame(s) at {fps:g} fps" + (" – the camera keys" if cb.cam.keys
+                                                                      else " – the view as it is now (no keys)")
+                + f"<br>Picture: <b>{W_} × {H_}</b> ({W_ / max(1, H_):.3g} : 1) – set the same size in the other program "
+                  "<b>and in Record view</b>, so the pictures match"
+                  "<br>Lens: film 24 mm high in the picture's shape, focal length animated in FBX"
+                  "<br><span style='color:#999'>Use the same axes / units and the same In – Out as for the model. "
+              "Blender: Output ▸ Format ▸ Resolution and Frame Rate, Frame End = the number of frames "
+              "(Keep the frame numbers: Frame Start / End = the first / last frame). "
+              "Unreal: Sequencer ▸ a Cine Camera ▸ right-click ▸ Import… (FBX, Match by Name Only off) – "
+              "not the Content Browser (a camera is not an asset).</span>")
+        cb_pic.currentIndexChanged.connect(pic_changed)
+        cb_rng.currentIndexChanged.connect(pic_changed)
+        sp_w.valueChanged.connect(pic_changed)
+        sp_h.valueChanged.connect(pic_changed)
+        pic_changed()
+        form.addRow(info)
+        row = QtWidgets.QHBoxLayout()
+        stem = os.path.splitext(os.path.basename(m.path))[0]
+        ed = QtWidgets.QLineEdit(os.path.join(s.value("camexp_dir", "") or os.path.dirname(m.path), stem + "_camera.fbx"))
+        b = QtWidgets.QPushButton("Browse…")
+        row.addWidget(ed, 1)
+        row.addWidget(b)
+        form.addRow("Save to", row)
+
+        def ext_fix(*_):
+            e_ = {"glb": ".glb", "ms": ".ms"}.get(cb_fmt.currentData(), ".fbx")
+            p_ = ed.text()
+            if p_ and not p_.lower().endswith(e_):
+                ed.setText(os.path.splitext(p_)[0] + e_)
+        cb_fmt.currentIndexChanged.connect(ext_fix)
+        ext_fix()
+        b.clicked.connect(lambda: (lambda r_: ed.setText(r_[0]) if r_[0] else None)(
+            QtWidgets.QFileDialog.getSaveFileName(dlg, "Export camera", ed.text(), "FBX (*.fbx);;GLB (*.glb);;3ds Max script (*.ms)")))
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.button(QtWidgets.QDialogButtonBox.Ok).setText("Export")
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        ext_fix()
+        path, fmt = ed.text().strip(), cb_fmt.currentData()
+        if not path:
+            return
+        s.setValue("camexp_fmt", fmt)
+        s.setValue("camexp_dir", os.path.dirname(path))
+        r = v.r3d
+        mpu = self._effective_units()[0]
+        f0, f1 = cb_rng.currentData()
+        frames = list(range(int(f0), int(f1) + 1))
+        keep = ck_keep.isChecked() and int(f0) != 1
+        s.setValue("exp_keep_frames", "true" if ck_keep.isChecked() else "false")
+        pw, ph = pic_size()
+        aspect = pw / max(1, ph)
+        if crop is None:
+            s.setValue("camexp_pic2", cb_pic.currentText())
+            s.setValue("camexp_w", sp_w.value())
+            s.setValue("camexp_h", sp_h.value())
+        try:
+            if fmt == "ms":
+                k = camexport.write_maxscript(path, r, cb.cam, frames, fps, r.z_up, mpu, aspect=aspect, crop=crop,
+                                              keep_time=keep, size=(pw, ph))
+            elif fmt == "glb":
+                k = camexport.write_glb(path, r, cb.cam, frames, fps, r.z_up, mpu, aspect=aspect, crop=crop,
+                                        keep_time=keep)
+            else:
+                k = camexport.write_fbx(path, r, cb.cam, frames, fps, r.z_up, mpu, fbx_z_up=fmt != "fbx_ycm",
+                                        fbx_metres=fmt == "fbx_zm", aspect=aspect, crop=crop,
+                                        unreal=fmt == "fbx_ue", keep_time=keep)
+        except Exception as ex:                          # noqa: BLE001
+            QtWidgets.QMessageBox.warning(self, "Export camera", f"Could not write the camera:\n{ex}")
+            return
+        self.statusBar().showMessage(f"Camera exported: {k} frame(s) → {path}", 8000)
+
+    def show_camera_window(self):
+        import camanim
+        w = getattr(self, "_cam_win", None)
+        if w is None:
+            w = self._cam_win = camanim.CameraWindow(self)
+        w.show()
+        w.raise_()
+
+    def target_to_selection(self):
+        """The camera turns around the selected objects (their centre) – the view glides there."""
+        r = self.viewer.r3d
+        if self.viewer._cam_locked():
+            return
+        sel = [i for i in self.sel_meshes if i not in r.hidden]
+        b = r.bounds_of(sel) if sel else r.visible_bounds()
+        if b is None:
+            return
+        c = (np.asarray(b[0], np.float64) + np.asarray(b[1], np.float64)) / 2
+        self._cam_fly({"yaw": r.yaw, "pitch": r.pitch, "dist": r.dist, "target": c})
+
+    def look_at_point(self, x, y):
+        """Alt+click on the model: that point becomes the camera's target (it turns around it now)."""
+        r = self.viewer.r3d
+        if self.viewer._cam_locked():
+            return
+        hit = r.ray_hit(x, y)
+        if hit is None:
+            self.statusBar().showMessage("Alt+click on the model to make that point the camera's target", 3000)
+            return
+        pw = (np.asarray(r.model_matrix(), np.float64) @ np.append(np.asarray(hit[1], np.float64), 1.0))[:3]
+        eye = r._eye()
+        d = float(np.linalg.norm(eye - pw)) or r.dist
+        self._cam_fly({"yaw": r.yaw, "pitch": r.pitch, "dist": d, "target": pw})
+        r.show_target_until = QtCore.QDateTime.currentMSecsSinceEpoch() + 1500
+        self.statusBar().showMessage("Camera target here – the view turns around this point", 3000)
+
+    def toggle_cam_lock(self):
+        """View ▸ Lock camera (Alt+L): turning, panning, zooming, F, camera views and the preset views do nothing
+        – the view stays put while you select, move objects or play; CAMERA LOCKED shows in the corner."""
+        r = self.viewer.r3d
+        r.cam_locked = not r.cam_locked
+        self.viewer.update()
+        self.statusBar().showMessage("Camera locked – Alt+L unlocks it" if r.cam_locked else "Camera unlocked", 3000)
+
+    def toggle_ortho(self):
+        r = self.viewer.r3d
+        r.ortho = not r.ortho
+        r.ortho_auto = False
+        r._grid_dirty = True
+        self.viewer.update()
+        self.statusBar().showMessage("Orthographic (Alt+0: perspective again)" if r.ortho else "Perspective", 3000)
+
+    def fit_selected(self):
+        """Ctrl+F (3D): the camera glides to frame the selected objects; the angle stays (F frames everything)."""
+        r = self.viewer.r3d
+        if self.viewer.model is None or self.viewer._cam_locked():
+            return
+        sel = [i for i in self.sel_meshes if i not in r.hidden]
+        b = r.bounds_of(sel) if sel else None
+        if b is None:
+            self.statusBar().showMessage("Select an object first (click it, or in the Outliner) – F frames everything",
+                                         4000)
+            return
+        lo, hi = b
+        rad = max(1e-6, float(np.linalg.norm(hi - lo)) / 2)
+        self._cam_fly({"yaw": r.yaw, "pitch": r.pitch, "target": (lo + hi) / 2.0,
+                       "dist": rad / math.sin(math.radians(r.FOV) / 2) * 1.05})
 
     def _cam_fly(self, v):
         """A short glide to the kept view (0.25 s)."""
@@ -10379,6 +12401,7 @@ class MainWindow(QtWidgets.QMainWindow):
         yaw_b = float(v["yaw"])
         yaw_b = a[0] + ((yaw_b - a[0] + math.pi) % (2 * math.pi) - math.pi)   # the short way round
         b = (yaw_b, float(v["pitch"]), float(v["dist"]), np.asarray(v["target"], np.float64))
+        fov_a, fov_b = float(r.FOV), float(v.get("fov", r.FOV))
         tm = QtCore.QElapsedTimer()
         tm.start()
         old = getattr(self, "_cam_timer", None)
@@ -10394,10 +12417,13 @@ class MainWindow(QtWidgets.QMainWindow):
             r.pitch = a[1] + (b[1] - a[1]) * s
             r.dist = math.exp(math.log(max(a[2], 1e-9)) + (math.log(max(b[2], 1e-9)) - math.log(max(a[2], 1e-9))) * s)
             r.target = a[3] + (b[3] - a[3]) * s
+            r.FOV = fov_a + (fov_b - fov_a) * s
             r._grid_dirty = True
             self.viewer.update()
             if u >= 1.0:
                 timer.stop()
+                if getattr(r, "cam_note", "") and getattr(r, "cam_note_state", 0) is None:
+                    r.cam_note_state = (r.yaw, r.pitch, r.dist, *np.asarray(r.target, np.float64))
         timer.timeout.connect(step)
         timer.start()
         step()
@@ -10740,7 +12766,257 @@ class MainWindow(QtWidgets.QMainWindow):
             finally:
                 self._no_leave_ask = False
 
+    # ---------- view crop ----------
+    def _add_crop_action(self, tb):
+        a = getattr(self, "act_crop", None)
+        if a is None:
+            a = self.act_crop = QtGui.QAction("Crop", self)
+            a.setCheckable(True)
+            a.setToolTip("View crop (Shift+C): draw a rectangle on the view – outside it goes dark; drag it, its\n"
+                         "sides or corners to change it. Save view, Record, Export (pictures) and Copy (Ctrl+Shift+C)\n"
+                         "can keep only that part. The arrow: aspect ratio, copy, clear")
+            a.triggered.connect(lambda *_: self.crop_clicked())
+            m = self.crop_menu = QtWidgets.QMenu(self)
+            m.aboutToShow.connect(self._fill_crop_menu)
+            QtCore.QTimer.singleShot(0, self._crop_dim_load)
+            a.setMenu(m)
+        tb.addAction(a)
+        w = tb.widgetForAction(a)
+        if isinstance(w, QtWidgets.QToolButton):
+            w.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+
+    def _fill_crop_menu(self):
+        m = self.crop_menu
+        m.clear()
+        v = self.viewer
+        a = m.addAction("Draw / change the crop\tShift+C")
+        a.setCheckable(True)
+        a.setChecked(bool(getattr(v, "crop_edit", False)))
+        a.triggered.connect(lambda: self.crop_edit_toggle())
+        a = m.addAction("Show the crop  (click on Crop)")
+        a.setCheckable(True)
+        a.setEnabled(bool(getattr(v, "crop", None)))
+        a.setChecked(bool(getattr(v, "crop", None)) and not getattr(v, "crop_hidden", False))
+        a.triggered.connect(lambda on: self.crop_show(bool(on)))
+        am = m.addMenu("Aspect ratio")
+        cur = getattr(v, "crop_aspect", 0.0) or 0.0
+        ov = self.overlays
+        cust = float(ov.s.get("custom_w", ov.s["custom_ratio"])) / max(1e-6, float(ov.s.get("custom_h", 1.0)))
+        for n, val in [("Free", 0.0)] + list(overlays.ASPECTS) + [(f"Custom: {overlays.custom_label(ov.s)}", cust)]:
+            x = am.addAction(n)
+            x.setCheckable(True)
+            x.setChecked(abs(cur - val) < 1e-4)
+            x.triggered.connect(lambda _=False, val=val: self._crop_aspect(val))
+        am.addAction("Custom ratio… (as for the overlays)").triggered.connect(
+            lambda: (self._custom_aspect(), self._crop_aspect(
+                float(ov.s.get("custom_w", 2.0)) / max(1e-6, float(ov.s.get("custom_h", 1.0))))))
+        # darkness outside the crop: a slider in the menu
+        wa = QtWidgets.QWidgetAction(m)
+        box = QtWidgets.QWidget()
+        hl = QtWidgets.QHBoxLayout(box)
+        hl.setContentsMargins(24, 4, 12, 4)
+        hl.addWidget(QtWidgets.QLabel("Darkness outside"))
+        sl = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        sl.setRange(0, 100)
+        sl.setFixedWidth(130)
+        sl.setValue(int(round(100 * float(getattr(v, "crop_dim", 0.5)))))
+        lbv = QtWidgets.QLabel(f"{sl.value()} %")
+        lbv.setFixedWidth(40)
+
+        def dim_changed(val):
+            v.crop_dim = val / 100.0
+            self.settings.setValue("crop_dim", v.crop_dim)
+            lbv.setText(f"{val} %")
+            v.update()
+        sl.valueChanged.connect(dim_changed)
+        hl.addWidget(sl)
+        hl.addWidget(lbv)
+        wa.setDefaultWidget(box)
+        m.addAction(wa)
+        m.addSeparator()
+        has = bool(getattr(v, "crop", None))
+        a = m.addAction("Copy the view (the crop) to the clipboard\tCtrl+Shift+C")
+        a.triggered.connect(self.copy_view)
+        a = m.addAction("Clear the crop")
+        a.setEnabled(has)
+        a.triggered.connect(self.crop_clear)
+
+    def _crop_aspect(self, val):
+        v = self.viewer
+        v.crop_aspect = float(val)
+        r = v.crop_rect()
+        if r is not None and val > 0:                     # the crop takes the ratio around its centre
+            sp, (pw, ph) = v._crop_space()
+            kx, ky = pw / max(1e-6, sp.width()), ph / max(1e-6, sp.height())
+            w, h = r.width() * kx, r.height() * ky
+            if w / max(1e-6, h) > val:
+                w = h * val
+            else:
+                h = w / val
+            c = r.center()
+            v._crop_set_px(c.x() - w / kx / 2, c.y() - h / ky / 2, c.x() + w / kx / 2, c.y() + h / ky / 2)
+        v.update()
+
+    def _crop_dim_load(self):
+        try:
+            self.viewer.crop_dim = float(self.settings.value("crop_dim", 0.5))
+        except (TypeError, ValueError):
+            self.viewer.crop_dim = 0.5
+
+    def crop_clicked(self):
+        """The Crop button: no crop yet – draw one; a crop – show / hide it (Shift+C changes it)."""
+        v = self.viewer
+        if getattr(v, "crop_edit", False):
+            self.crop_edit_toggle(False)
+        elif getattr(v, "crop", None):
+            self.crop_show(bool(getattr(v, "crop_hidden", False)))
+        else:
+            self.crop_edit_toggle(True)
+
+    def crop_show(self, on):
+        v = self.viewer
+        v.crop_hidden = not on
+        self._crop_sync()
+        v.update()
+        self.statusBar().showMessage("Crop shown" if on else "Crop hidden – kept; click Crop to show it again (Save view"
+                                     " / Record / Export leave it out while hidden)", 4000)
+
+    def crop_edit_toggle(self, on=None):
+        v = self.viewer
+        if v.model is None and not self.seq:
+            return
+        on = (not getattr(v, "crop_edit", False)) if on is None else on
+        v.crop_edit = on
+        if on:
+            v.crop_hidden = False                         # changing it shows it
+        if not on:
+            v.unsetCursor()
+            v._crop_drag = None
+        else:
+            v.setCursor(QtCore.Qt.CrossCursor)
+        self._crop_sync()
+        v.update()
+        self.statusBar().showMessage("Crop: drag on the view to draw it, drag inside to move it, the sides / corners "
+                                     "to resize – Shift+C or Esc when done" if on else
+                                     ("Crop kept – Save view, Record, Export and Ctrl+Shift+C can use it; Crop ▸ Clear "
+                                      "removes it" if getattr(v, "crop", None) else "Crop off"), 6000)
+
+    def crop_clear(self):
+        v = self.viewer
+        v.crop = None
+        v.crop_edit = False
+        v.crop_hidden = False
+        v.unsetCursor()
+        self._crop_sync()
+        v.update()
+
+    def _crop_sync(self):
+        a = getattr(self, "act_crop", None)
+        if a is not None:
+            a.blockSignals(True)
+            v = self.viewer
+            a.setChecked((bool(getattr(v, "crop", None)) and not getattr(v, "crop_hidden", False)) or
+                         bool(getattr(v, "crop_edit", False)))
+            a.blockSignals(False)
+
+    def copy_view(self):
+        """Ctrl+Shift+C: the view as seen (only the crop, when there is one) to the clipboard."""
+        import exporter
+        v = self.viewer
+        img = None
+        try:
+            if v.model is not None:
+                d = v._dpr()
+                img = v.render_model_image(int(v.width() * d), int(v.height() * d),
+                                           grid=self.act_grid3d.isChecked(), axes=self.act_axes3d.isChecked())
+            elif self.seq:
+                img = exporter.current_frame_as_seen(self)
+        except Exception as ex:                          # noqa: BLE001
+            self.statusBar().showMessage(f"Could not copy the view: {ex}", 5000)
+            return
+        if img is None:
+            return
+        use = getattr(v, "crop", None) and not getattr(v, "crop_hidden", False)
+        if use:
+            img = exporter.crop_qimage(img, v.crop)
+        QtWidgets.QApplication.clipboard().setImage(img)
+        self.statusBar().showMessage(f"Copied {img.width()} × {img.height()} to the clipboard"
+                                     + ("  (the crop)" if use else ""), 4000)
+
+    # ---------- clean view ----------
+    def toggle_clean_view(self, on=None):
+        """Clean view (Tab): only the picture / 3D view – bars, panels and the status line hidden; every key
+        and the mouse keep working. The timeline (or the animation bar) comes up when the mouse is at the
+        bottom edge. Tab or Esc brings everything back."""
+        st = getattr(self, "clean_state", None)
+        on = (st is None) if on is None else on
+        if on and st is None:
+            if self.viewer.model is None and self.seq is None:
+                return
+            ws = [w for w in self.findChildren(QtWidgets.QToolBar) if w.isVisible()]
+            ws += [w for w in (self.statusBar(), self.outliner, self.uv_panel, self.check_bar, self.banner,
+                               getattr(self, "cam_bar", None))
+                   if w is not None and w.isVisible()]
+            bar = None
+            for b in (self.anim_bar, self.transport):
+                if b.isVisible():
+                    bar = b
+            for w in ws:
+                w.hide()
+            if bar is not None:
+                bar.hide()
+            self.clean_state = {"widgets": ws, "bar": bar, "bar_shown": False}
+            tm = getattr(self, "_clean_timer", None)
+            if tm is None:
+                tm = self._clean_timer = QtCore.QTimer(self)
+                tm.setInterval(80)
+                tm.timeout.connect(self._clean_tick)
+            tm.start()
+            self._clean_hint("CLEAN VIEW  –  Tab or Esc brings the bars back  ·  timeline at the bottom edge")
+        elif not on and st is not None:
+            self._clean_timer.stop()
+            for w in st["widgets"]:
+                w.show()
+            if st["bar"] is not None:
+                st["bar"].show()
+            self.clean_state = None
+            self._clean_hint("")
+        self.viewer.update()
+
+    def _clean_tick(self):
+        st = self.clean_state
+        bar = st and st["bar"]
+        if not bar:
+            return
+        pos = self.mapFromGlobal(QtGui.QCursor.pos())
+        inside = self.rect().contains(pos)
+        reach = (bar.height() + 12) if st["bar_shown"] else 28
+        want = inside and pos.y() >= self.height() - reach
+        if QtWidgets.QApplication.mouseButtons() != QtCore.Qt.NoButton and st["bar_shown"]:
+            want = True                                   # scrubbing: keep it while the button is held
+        if want != st["bar_shown"]:
+            st["bar_shown"] = want
+            bar.setVisible(want)
+
+    def _clean_hint(self, text):
+        lb = getattr(self, "_clean_lb", None)
+        if lb is None:
+            lb = self._clean_lb = QtWidgets.QLabel(self.viewer)
+            lb.setStyleSheet("background: rgba(20,20,22,210); color: #e8e8e8; padding: 6px 12px; border-radius: 5px;")
+            lb.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+        if not text:
+            lb.hide()
+            return
+        lb.setText(text)
+        lb.adjustSize()
+        lb.move(max(0, (self.viewer.width() - lb.width()) // 2), 12)
+        lb.show()
+        lb.raise_()
+        QtCore.QTimer.singleShot(3000, lb.hide)
+
     def open_path(self, path, browse=True):
+        if getattr(self, "clean_state", None):
+            self.toggle_clean_view(False)
         if not path or not os.path.exists(path):
             return
         if not path.lower().endswith(self.LOOK_EXT) and not self.confirm_leave_model("open another file"):
@@ -11275,6 +13551,9 @@ class MainWindow(QtWidgets.QMainWindow):
         model = self.viewer.model
         if not self.seq and model is None:
             QtWidgets.QMessageBox.information(self, APP_NAME, "Open a sequence or a 3D model first.")
+            return
+        if model is not None:                             # 3D: a scene keeps all a session did, and more
+            self.save_scene(ask=True)
             return
         if model is not None:
             start = getattr(self, "session_path", "") or os.path.splitext(model.path)[0] + self.SESSION_EXT
@@ -12101,6 +14380,10 @@ class MainWindow(QtWidgets.QMainWindow):
         return True
 
     def toggle_play(self, d):
+        cb = getattr(self, "cam_bar", None)
+        if self.viewer.model is not None and cb is not None and cb.cam.keys and not cb.animated():
+            cb.toggle_play()                               # a still model with camera keys: play the camera
+            return
         if self.viewer.model is not None and getattr(self, "anim_bar", None) is not None and self.anim_bar.sk:
             self.anim_bar.toggle(d)                        # Space / Shift+Space: play / pause the 3D animation
             return
@@ -12134,7 +14417,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # ---------- Full when paused ----------
     def _full_active(self):
         return (self.ck_full_paused.isChecked() and not self.playing and self.seq is not None
-                and self.cache.proxy > 1 and self.freeze_a is None and getattr(self.seq, "video", None) is None)
+                and self.cache.proxy > 1 and self.freeze_a is None)   # videos too (the decoders are shared safely)
 
     def _full_key(self):
         return (id(self.seq), self.cur, self.cache.layer, self.seq.paths[self.cur] if 0 <= self.cur < len(self.seq)
@@ -12143,8 +14426,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _full_b_active(self):
         cb = self.cache_b
         return (self.ck_full_paused.isChecked() and not self.playing and self.seq_b is not None and cb is not None
-                and cb.proxy > 1 and self.freeze_b is None and getattr(self.seq_b, "video", None) is None
-                and self.viewer.model is None)
+                and cb.proxy > 1 and self.freeze_b is None and self.viewer.model is None)
 
     def _full_b_key(self):
         bi = self.b_idx()

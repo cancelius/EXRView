@@ -59,8 +59,9 @@ def _colmajor(M):
     return np.asarray(M, np.float64).T.reshape(-1)
 
 
-def write(path, model, objs, z_up, mpu, fbx_z_up=True, fbx_metres=False, takes=None, binary=True):
-    """takes: None = every take whole; or [(take index, t0, t1)] (seconds). Returns the number of takes."""
+def write(path, model, objs, z_up, mpu, fbx_z_up=True, fbx_metres=False, takes=None, binary=True, keep_time=False):
+    """takes: None = every take whole; or [(take index, t0, t1)] (seconds). Returns the number of takes.
+    keep_time: an In – Out part keeps its times (its frame numbers), instead of starting at 0."""
     import fbx_bin
     sk = model.skeleton
     fmt, ifmt = mx._fmt, mx._ifmt
@@ -429,6 +430,8 @@ def write(path, model, objs, z_up, mpu, fbx_z_up=True, fbx_metres=False, takes=N
     want = takes if takes is not None else [(k, None, None) for k in range(len(sk.anims))]
     fps_all = []
     span = 0.0
+    span_start = None
+    takes_ = []                                        # (name, start, stop) for the Takes list (3ds Max reads it)
     first_name = ""
     for k, t0, t1 in want:
         an = sk.anims[k]
@@ -438,8 +441,10 @@ def write(path, model, objs, z_up, mpu, fbx_z_up=True, fbx_metres=False, takes=N
         hi = an.duration if t1 is None else float(t1)
         nf = max(1, int(round((hi - lo) * fps)))
         times = np.array([lo + f / fps for f in range(nf)] + [hi])
-        rel = times - lo
-        span = max(span, hi - lo)
+        rel = times if keep_time else times - lo
+        span = max(span, hi if keep_time else hi - lo)
+        start = int(round(lo * KTIME)) if keep_time else 0
+        span_start = start if span_start is None else min(span_start, start)
         ticks = np.round(rel * KTIME).astype(np.int64)
         animated = [i for i in order if i in an.channels]
         if not animated:
@@ -449,11 +454,12 @@ def write(path, model, objs, z_up, mpu, fbx_z_up=True, fbx_metres=False, takes=N
         first_name = first_name or tname
         stop = int(ticks[-1])
         anim_s += [f'\tAnimationStack: {sid}, "AnimStack::{tname}", "" {{', "\t\tProperties70:  {",
-                   f'\t\t\tP: "LocalStart", "KTime", "Time", "",0', f'\t\t\tP: "LocalStop", "KTime", "Time", "",{stop}',
-                   f'\t\t\tP: "ReferenceStart", "KTime", "Time", "",0',
+                   f'\t\t\tP: "LocalStart", "KTime", "Time", "",{start}', f'\t\t\tP: "LocalStop", "KTime", "Time", "",{stop}',
+                   f'\t\t\tP: "ReferenceStart", "KTime", "Time", "",{start}',
                    f'\t\t\tP: "ReferenceStop", "KTime", "Time", "",{stop}', "\t\t}", "\t}",
                    f'\tAnimationLayer: {lid}, "AnimLayer::BaseLayer", "" {{', "\t}"]
         conns.append(f'\tC: "OO",{lid},{sid}')
+        takes_.append((tname, start, stop))
         n_stack += 1
         n_layer += 1
         for i in animated:
@@ -513,7 +519,7 @@ def write(path, model, objs, z_up, mpu, fbx_z_up=True, fbx_metres=False, takes=N
             f'\t\tP: "UnitScaleFactor", "double", "Number", "",{unit:.9g}',
             f'\t\tP: "OriginalUnitScaleFactor", "double", "Number", "",{unit:.9g}',
             f'\t\tP: "TimeMode", "enum", "", "",{mode}',
-            '\t\tP: "TimeSpanStart", "KTime", "Time", "",0',
+            f'\t\tP: "TimeSpanStart", "KTime", "Time", "",{span_start or 0}',
             f'\t\tP: "TimeSpanStop", "KTime", "Time", "",{int(round(span * KTIME))}',
             f'\t\tP: "CustomFrameRate", "double", "Number", "",{fps:.9g}', "\t}", "}"]
     n_model = len(order) + len(parts)
@@ -531,6 +537,17 @@ def write(path, model, objs, z_up, mpu, fbx_z_up=True, fbx_metres=False, takes=N
             f'\t\t\tP: "ActiveAnimStackName", "KString", "", "", "{first_name}"',
             "\t\t}", "\t\tRootNode: 0", "\t}", "}", "References:  {", "}"]
     out = (head + docs + defs + ["Objects:  {"] + attrs + geos + mods + mat_s + vid_s + tex_s + defs_ + poses + anim_s
-           + ["}", "Connections:  {"] + conns + ["}"])
+           + ["}", "Connections:  {"] + conns + ["}"] + takes_section(takes_, first_name))
     fbx_bin.write(path, out, binary=binary)
     return n_stack
+
+
+def takes_section(takes, current):
+    """The Takes list at the end of the file – 3ds Max (and the FBX SDK's take list) read the animation from it."""
+    if not takes:
+        return []
+    out = ["Takes:  {", f'\tCurrent: "{current}"']
+    for name, a, b in takes:
+        out += [f'\tTake: "{name}" {{', f'\t\tFileName: "{name}.tak"', f"\t\tLocalTime: {a},{b}",
+                f"\t\tReferenceTime: {a},{b}", "\t}"]
+    return out + ["}"]
