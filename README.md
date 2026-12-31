@@ -6,6 +6,8 @@ VR stereo frames – and has grown into an everyday toolbox for checking renders
 clients, checking 3D models (from 3ds Max, Blender, Maya or AI tools such as Trellis and Hunyuan3D) and getting
 assets ready for Unreal and Unity.
 
+BETA VERSION – NOT FOR PROFESSIONAL USE!
+
 EXR View has **two modes**, chosen by what you open:
 
 - **Sequences and images** – EXR (with AOVs), PNG, JPEG, TIFF, PSD, video files … one picture or a whole
