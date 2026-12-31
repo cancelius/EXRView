@@ -2,8 +2,8 @@
 1 ICON "app.ico"
 2 ICON "file.ico"
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,19,1,0
-PRODUCTVERSION 1,19,1,0
+FILEVERSION 2,63,2,0
+PRODUCTVERSION 2,63,2,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -13,8 +13,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "EXR View"
       VALUE "ProductName", "EXR View"
-      VALUE "FileVersion", "1.19.1"
-      VALUE "ProductVersion", "1.19.1"
+      VALUE "FileVersion", "2.63.2"
+      VALUE "ProductVersion", "2.63.2"
       VALUE "OriginalFilename", "EXRView.exe"
       VALUE "InternalName", "EXRView"
     END

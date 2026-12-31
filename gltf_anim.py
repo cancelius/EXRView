@@ -20,7 +20,7 @@ def _quat_ok(q):
     return (q / n) if n > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0])
 
 
-def write(path, model, objs, z_up, mpu, binary=True, takes=None):
+def write(path, model, objs, z_up, mpu, binary=True, takes=None, keep_time=False):
     """takes: None = every take whole; or [(take index, t0, t1)] (seconds) – e.g. the current take's In – Out."""
     sk = model.skeleton
     folder = os.path.dirname(path)
@@ -120,7 +120,18 @@ def write(path, model, objs, z_up, mpu, binary=True, takes=None):
             except StopIteration:
                 continue
             skin = sk.skins.get(mi)
-            if skin is None or len(skin.bind_pos) != len(me.positions):
+            if skin is None:                            # a still part (simple mesh, prop): a plain mesh node
+                attrs = {"POSITION": add_acc(me.positions.astype(np.float32), "VEC3", 5126, 34962, True),
+                         "NORMAL": add_acc(me.normals.astype(np.float32), "VEC3", 5126, 34962)}
+                for k, uv in enumerate(getattr(me, "uv_list", []) or []):
+                    attrs[f"TEXCOORD_{k}"] = add_acc(uv.astype(np.float32), "VEC2", 5126, 34962)
+                meshes.append({"name": me.name or obj.name, "primitives": [
+                    {"attributes": attrs, "indices": add_acc(me.indices.astype(np.uint32), "SCALAR", 5125, 34963),
+                     "material": material(me.material)}]})
+                nodes.append({"name": (me.name or obj.name) + "_mesh", "mesh": len(meshes) - 1})
+                nodes[0]["children"].append(len(nodes) - 1)   # under the root: the file's space, as the joints
+                continue
+            if len(skin.bind_pos) != len(me.positions):
                 continue
             attrs = {"POSITION": add_acc(skin.bind_pos.astype(np.float32), "VEC3", 5126, 34962, True),
                      "NORMAL": add_acc(skin.bind_nrm.astype(np.float32), "VEC3", 5126, 34962)}
@@ -166,7 +177,7 @@ def write(path, model, objs, z_up, mpu, binary=True, takes=None):
                             ends.append(anim3d._slerp(tt, vv, te))
                         else:
                             ends.append(anim3d._interp(tt, vv, te))
-                    tt = np.concatenate([[lo], tt[inside], [hi]]) - lo
+                    tt = np.concatenate([[lo], tt[inside], [hi]]) - (0.0 if keep_time else lo)
                     vv = np.concatenate([[ends[0]], vv[inside], [ends[1]]])
                 if path_ == "rotation":
                     vv = vv / np.maximum(np.linalg.norm(vv, axis=1, keepdims=True), 1e-12)

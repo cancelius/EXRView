@@ -1232,7 +1232,10 @@ def make_widgets(main):
             for k, (txt, fn, tip) in enumerate((
                     ("Check again", lambda *_: self.run(fresh=True), "Work the check out again (not from the saved results)"),
                     ("Copy report", self._copy, "Copy the report as text"),
-                    ("Save report…", self._save_report, "Save the report as a text file next to the model"))):
+                    ("Save report…", self._save_report, "Save the report as a text file next to the model"),
+                    ("Why and how to fix…", lambda *_: main.show_model_guide(),
+                     "Why 3D models (AI, scans, other programs) come with problems, the order to prepare one and\n"
+                     "what to do when a result is not good enough"))):
                 b = QtWidgets.QPushButton(txt)
                 b.setToolTip(tip)
                 b.clicked.connect(fn)
@@ -1244,7 +1247,7 @@ def make_widgets(main):
             self.fix_menu = QtWidgets.QMenu(self.btn_fix)
             self.fix_menu.aboutToShow.connect(self._fill_fix_menu)
             self.btn_fix.setMenu(self.fix_menu)
-            g.addWidget(self.btn_fix, 1, 1)
+            g.addWidget(self.btn_fix, 2, 0)
             lay.addLayout(g)
 
         def _fill_fix_menu(self):
@@ -1608,6 +1611,14 @@ def make_widgets(main):
             p.translate(self.off)
             p.scale(self.scale, self.scale)
             p.drawPixmap(0, 0, self.pix)
+            self.panel.paint_face_sel(p, self.scale)        # the picked faces, cyan
+            p.resetTransform()
+            b = getattr(self, "_box", None)
+            if b is not None:                               # the selection box being dragged
+                r = QtCore.QRectF(b[0], b[1]).normalized()
+                p.setPen(QtGui.QPen(QtGui.QColor(40, 220, 255), 1, QtCore.Qt.DashLine))
+                p.setBrush(QtGui.QColor(40, 220, 255, 35))
+                p.drawRect(r)
 
         def wheelEvent(self, e):
             f = 1.25 if e.angleDelta().y() > 0 else 0.8
@@ -1619,24 +1630,48 @@ def make_widgets(main):
             self.update()
 
         def mousePressEvent(self, e):
-            if e.button() in (QtCore.Qt.LeftButton, QtCore.Qt.MiddleButton):
+            faces = self.panel.face_mode()
+            if e.button() == QtCore.Qt.MiddleButton or (e.button() == QtCore.Qt.LeftButton and not faces):
                 self._drag = (e.position(), QtCore.QPointF(self.off))
+            elif e.button() == QtCore.Qt.LeftButton:           # faces: a click picks, a drag draws a box
+                self._box = [e.position(), e.position()]
 
         def mouseMoveEvent(self, e):
             if self._drag is not None:
                 self.off = self._drag[1] + (e.position() - self._drag[0])
                 self.update()
+            elif getattr(self, "_box", None) is not None:
+                self._box[1] = e.position()
+                self.update()
 
         def mouseReleaseEvent(self, e):
             d = self._drag
             self._drag = None
+            ctrl = bool(e.modifiers() & QtCore.Qt.ControlModifier)
+            b = getattr(self, "_box", None)
+            self._box = None
+            if b is not None and e.button() == QtCore.Qt.LeftButton and self.pix is not None:
+                mv = b[1] - b[0]
+                if abs(mv.x()) + abs(mv.y()) < 4:
+                    ip = (e.position() - self.off) / self.scale
+                    self.panel.uv_clicked(ip.x(), ip.y(), ctrl)
+                else:
+                    a_ = (b[0] - self.off) / self.scale
+                    c_ = (b[1] - self.off) / self.scale
+                    self.panel.uv_box(a_.x(), a_.y(), c_.x(), c_.y(), ctrl)
+                self.update()
+                return
             if d is not None and e.button() == QtCore.Qt.LeftButton and self.pix is not None:
                 mv = e.position() - d[0]
                 if abs(mv.x()) + abs(mv.y()) < 4:            # a click: select the object of that UV island
                     ip = (e.position() - self.off) / self.scale
-                    self.panel.uv_clicked(ip.x(), ip.y(), bool(e.modifiers() & QtCore.Qt.ControlModifier))
+                    self.panel.uv_clicked(ip.x(), ip.y(), ctrl)
 
         def mouseDoubleClickEvent(self, e):
+            if self.panel.face_mode() and e.button() == QtCore.Qt.LeftButton and self.pix is not None:
+                ip = (e.position() - self.off) / self.scale
+                if self.panel.uv_island_at(ip.x(), ip.y(), bool(e.modifiers() & QtCore.Qt.ControlModifier)):
+                    return
             self.fit()
 
     class UVPanel(QtWidgets.QWidget):
@@ -1722,6 +1757,16 @@ def make_widgets(main):
                     self.btn_col.setToolTip("Wire colour")
                     self.btn_col.clicked.connect(self._pick_colour)
                     row.addWidget(self.btn_col)
+            self.btn_faces = QtWidgets.QToolButton()
+            self.btn_faces.setText("Faces")
+            self.btn_faces.setCheckable(True)
+            self.btn_faces.setChecked(main.settings.value("uv_face_mode", "true") in (True, "true"))
+            self.btn_faces.setToolTip("Pick faces: a click picks one face, Ctrl+click adds / takes it away, a drag draws\n"
+                                      "a box, a double-click picks the whole island – shown cyan here and on the model\n"
+                                      "(clicking the model picks faces too while this panel is open). Middle-drag pans.\n"
+                                      "Off: a click selects the object, a drag pans. Esc clears the picked faces.")
+            self.btn_faces.toggled.connect(self._faces_toggled)
+            row.addWidget(self.btn_faces)
             row.addStretch(1)
             b = QtWidgets.QToolButton()
             b.setText("Save…")
@@ -1942,11 +1987,176 @@ def make_widgets(main):
             f = lambda x: f"{x:,.0f}".replace(",", " ")
             return f"{f(s[0])} {unit} ({f(s[1])}–{f(s[2])})" + ("" if mpu else " – set the units")
 
+        # ---- picking faces
+        def face_mode(self):
+            return self.btn_faces.isChecked()
+
+        def _faces_toggled(self, on):
+            main.settings.setValue("uv_face_mode", "true" if on else "false")
+            if not on:
+                main.set_uv_faces({})
+            main.statusBar().showMessage("UV panel: click picks faces, drag a box, double-click an island" if on else
+                                         "UV panel: click selects the object, drag pans", 4000)
+
+        def _uv_of(self, ix, iy):
+            """UV (u, v with v down, as drawn) of a point of the picture, or None."""
+            vm = getattr(self, "_view_map", None)
+            if vm is None:
+                return None
+            R, crop, W, H, d = vm
+            if crop is not None:
+                x0, y0, x1, y1 = crop
+                rx, ry = x0 + ix * (x1 - x0) / W, y0 + iy * (y1 - y0) / H
+            else:
+                rx, ry = ix, iy
+            lo, span = np.asarray(d["lo"], float), float(d["span"])
+            return lo[0] + rx / (R - 1) * span, lo[1] + ((R - 1) - ry) / (R - 1) * span
+
+        def _img_of(self, U):
+            """Picture points of UV points U (…, 2) (v down)."""
+            R, crop, W, H, d = self._view_map
+            lo, span = np.asarray(d["lo"], float), float(d["span"])
+            rx = (U[..., 0] - lo[0]) / span * (R - 1)
+            ry = (R - 1) - (U[..., 1] - lo[1]) / span * (R - 1)
+            if crop is not None:
+                x0, y0, x1, y1 = crop
+                rx = (rx - x0) * W / (x1 - x0)
+                ry = (ry - y0) * H / (y1 - y0)
+            return np.stack([rx, ry], -1)
+
+        def _mats(self, model):
+            name = self.cb_mat.currentText()
+            return set(range(len(model.materials))) if name == ALL_MATS_NAME else \
+                set([i for i, m in enumerate(model.materials) if m.name == name] or
+                    [i for i in range(len(model.materials)) if f"material {i}" == name])
+
+        def _tri_uvs(self, me, wrapped):
+            """(uv set used, UV of every triangle (n, 3, 2), v down) of a mesh, or None."""
+            lst = getattr(me, "uv_list", []) or []
+            s_ = self.uv_set if 0 <= self.uv_set < len(lst) else (0 if lst else -1)
+            if s_ < 0:
+                return None
+            uv = lst[s_].astype(np.float64)
+            U = np.column_stack([uv[:, 0], 1.0 - uv[:, 1]])[me.indices.reshape(-1, 3)]
+            if wrapped:
+                U = U - np.floor(U.mean(axis=1, keepdims=True))
+            return U
+
+        def _candidates(self):
+            model = main.viewer.model
+            vm = getattr(self, "_view_map", None)
+            if model is None or vm is None:
+                return []
+            mats = self._mats(model)
+            sel = set(main.sel_meshes) if main.sel_meshes else None    # the UV view shows the selected object only
+            out = []
+            for k, me in enumerate(model.meshes):
+                if me.material not in mats or k in main.viewer.r3d.hidden or (sel is not None and k not in sel):
+                    continue
+                U = self._tri_uvs(me, vm[4].get("wrapped", False))
+                if U is not None:
+                    out.append((k, U))
+            return out
+
+        def _tri_at_uv(self, u, v):
+            wrapped = self._view_map[4].get("wrapped", False)
+            pu, pv = (u % 1.0, v % 1.0) if wrapped else (u, v)
+            for k, U in self._candidates():
+                a, b, c = U[:, 0], U[:, 1], U[:, 2]
+                v0, v1 = c - a, b - a
+                v2 = np.array([pu, pv]) - a
+                d00 = (v0 * v0).sum(1); d01 = (v0 * v1).sum(1); d11 = (v1 * v1).sum(1)
+                d02 = (v0 * v2).sum(1); d12 = (v1 * v2).sum(1)
+                den = d00 * d11 - d01 * d01
+                ok = np.abs(den) > 1e-18
+                den = np.where(ok, den, 1.0)
+                s1 = (d11 * d02 - d01 * d12) / den
+                s2 = (d00 * d12 - d01 * d02) / den
+                hit = np.flatnonzero(ok & (s1 >= 0) & (s2 >= 0) & (s1 + s2 <= 1))
+                if len(hit):
+                    return k, int(hit[0])
+            return None
+
+        def _pick(self, k, tris, ctrl, add_only=False):
+            cur = {kk: set(map(int, v)) for kk, v in (getattr(main, "uv_face_sel", {}) or {}).items()}
+            if not ctrl:
+                cur = {}
+            have = cur.setdefault(k, set())
+            tris = set(int(t) for t in tris)
+            if ctrl and not add_only and tris <= have:
+                have -= tris                               # Ctrl on picked faces: take them away
+            else:
+                have |= tris
+            main.set_uv_faces({kk: np.array(sorted(v), np.int64) for kk, v in cur.items() if v})
+
+        def uv_box(self, ax, ay, bx, by, ctrl):
+            """A box dragged on the UV map: the faces whose middle is inside it."""
+            p0, p1 = self._uv_of(min(ax, bx), max(ay, by)), self._uv_of(max(ax, bx), min(ay, by))
+            if p0 is None:
+                return
+            u0, v0, u1, v1 = p0[0], p0[1], p1[0], p1[1]
+            wrapped = self._view_map[4].get("wrapped", False)
+            cur = {kk: set(map(int, v)) for kk, v in (getattr(main, "uv_face_sel", {}) or {}).items()} if ctrl else {}
+            n = 0
+            for k, U in self._candidates():
+                c = U.mean(axis=1)
+                if wrapped:
+                    c = c % 1.0
+                inside = np.flatnonzero((c[:, 0] >= u0) & (c[:, 0] <= u1) & (c[:, 1] >= v0) & (c[:, 1] <= v1))
+                if len(inside):
+                    cur.setdefault(k, set()).update(int(t) for t in inside)
+                    n += len(inside)
+            main.set_uv_faces({kk: np.array(sorted(v), np.int64) for kk, v in cur.items() if v})
+
+        def uv_island_at(self, ix, iy, ctrl):
+            uv = self._uv_of(ix, iy)
+            hit = self._tri_at_uv(*uv) if uv is not None else None
+            if hit is None:
+                return False
+            k, t = hit
+            self._pick(k, island_of(main.viewer.model.meshes[k], t, self.uv_set), ctrl, add_only=True)
+            return True
+
+        def paint_face_sel(self, p, scale):
+            fs = getattr(main, "uv_face_sel", None)
+            vm = getattr(self, "_view_map", None)
+            model = main.viewer.model
+            if not fs or vm is None or model is None:
+                return
+            wrapped = vm[4].get("wrapped", False)
+            path = QtGui.QPainterPath()
+            for k, tris in fs.items():
+                if k >= len(model.meshes):
+                    continue
+                U = self._tri_uvs(model.meshes[k], wrapped)
+                if U is None:
+                    continue
+                tris = tris[tris < len(U)]
+                P = self._img_of(U[tris])
+                for t in P[:200000]:
+                    path.moveTo(t[0, 0], t[0, 1])
+                    path.lineTo(t[1, 0], t[1, 1])
+                    path.lineTo(t[2, 0], t[2, 1])
+                    path.closeSubpath()
+            p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            p.setPen(QtGui.QPen(QtGui.QColor(40, 220, 255), 1.5 / max(scale, 1e-3)))
+            p.setBrush(QtGui.QColor(40, 220, 255, 90))
+            p.drawPath(path)
+
         def uv_clicked(self, ix, iy, ctrl):
-            """A click on the UV map: select the object whose UVs are there (empty place: clear)."""
+            """A click on the UV map: pick the face there (Faces on), or select the object whose UVs are there."""
             vm = getattr(self, "_view_map", None)
             model = main.viewer.model
             if vm is None or model is None:
+                return
+            if self.face_mode():
+                uv = self._uv_of(ix, iy)
+                hit = self._tri_at_uv(*uv) if uv is not None else None
+                if hit is None:
+                    if not ctrl:
+                        main.set_uv_faces({})
+                    return
+                self._pick(hit[0], [hit[1]], ctrl)
                 return
             R, crop, W, H, d = vm
             if not (0 <= ix < W and 0 <= iy < H):
@@ -2517,6 +2727,41 @@ def write_rgba(path, img, keep_alpha=True):
     out.write_image(data)
     out.close()
     os.replace(tmp, path)
+
+
+def island_of(me, t, uv_set=0):
+    """The triangles of the UV island that triangle t of a mesh belongs to: faces joined through corners with
+    the same place and the same UV."""
+    T = me.indices.reshape(-1, 3)
+    lst = getattr(me, "uv_list", []) or []
+    s_ = uv_set if 0 <= uv_set < len(lst) else 0
+    if not lst:
+        return [t]
+    uv = np.asarray(lst[s_], np.float64)
+    P = np.asarray(me.positions, np.float64)
+    key = np.round(np.column_stack([P * 1e4, uv * 1e6])).astype(np.int64)
+    _u, weld = np.unique(key, axis=0, return_inverse=True)     # corners welded by place and UV
+    weld = weld.reshape(-1)
+    W = weld[T]                                                 # (n, 3)
+    n = len(T)
+    flat = W.reshape(-1)
+    order = np.argsort(flat, kind="stable")                     # corner -> the triangles that use it
+    starts = np.searchsorted(flat[order], np.arange(int(flat.max()) + 2))
+    seen_t = np.zeros(n, bool)
+    seen_c = np.zeros(int(flat.max()) + 1, bool)
+    seen_t[t] = True
+    front = np.array([t])
+    while len(front):                                           # grow over shared corners
+        cs = np.unique(W[front].reshape(-1))
+        cs = cs[~seen_c[cs]]
+        seen_c[cs] = True
+        if not len(cs):
+            break
+        tris = np.concatenate([order[starts[c]:starts[c + 1]] for c in cs]) // 3
+        tris = np.unique(tris)
+        front = tris[~seen_t[tris]]
+        seen_t[front] = True
+    return np.flatnonzero(seen_t)
 
 
 def uv_text(stats):

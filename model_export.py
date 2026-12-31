@@ -207,6 +207,31 @@ def merged(obj, offset):
             cat(M, (0,)).astype(np.int64), mats)
 
 
+def faces_of(obj, T, M):
+    """Faces for FBX / OBJ: quads where a mesh has them (Retopo: poly_sizes), else triangles. Returns (corners: vertex index per corner, face sizes, material per face)."""
+    C, S, MF = [], [], []
+    t0 = 0
+    for me in obj.meshes:
+        n = len(me.indices) // 3
+        tri = T[t0:t0 + n]
+        mt = M[t0:t0 + n]
+        import retopo
+        sz = retopo.sizes_of(me)
+        if sz is not None:
+            c_, s_ = retopo.polygons(tri.reshape(-1), sz)
+            C.append(c_)
+            S.append(s_)
+            first = np.concatenate([[0], np.cumsum(np.where(np.asarray(sz) == 4, 2, 1))[:-1]])
+            MF.append(mt[first])
+        else:
+            C.append(tri.reshape(-1))
+            S.append(np.full(n, 3, np.int64))
+            MF.append(mt)
+        t0 += n
+    cat = lambda L: np.concatenate(L).astype(np.int64) if L else np.zeros(0, np.int64)
+    return cat(C), cat(S), cat(MF)
+
+
 def weld(P):
     """(unique points, index of each point among them): vertices that were split only for UV seams or hard
     normals (same position) become one again, so DCC programs get a connected mesh."""
@@ -239,6 +264,7 @@ def write_obj(path, model, objs, offsets):
     vbase = pbase = 1
     for obj, off in zip(objs, offsets):
         P, N, U, T, M, mats = merged(obj, off)
+        FC, FS, MF = faces_of(obj, T, M)
         lines.append(f"o {obj.name}")
         Pw, pidx = weld(P)                                # one "v" per position: a connected mesh
         lines.extend(f"v {x:.7g} {y:.7g} {z:.7g}" for x, y, z in Pw)
@@ -252,13 +278,13 @@ def write_obj(path, model, objs, offsets):
             if mi not in used:
                 used.append(mi)
             lines.append(f"usemtl {mname}")
-            for a, b, c in T[M == k]:
-                pa, pb, pc = pidx[a] + pbase, pidx[b] + pbase, pidx[c] + pbase
-                a, b, c = a + vbase, b + vbase, c + vbase
+            starts = np.concatenate([[0], np.cumsum(FS)[:-1]]) if len(FS) else np.zeros(0, np.int64)
+            for fi in np.nonzero(MF == k)[0]:
+                cs = FC[starts[fi]:starts[fi] + FS[fi]]
                 if uv is not None:
-                    lines.append(f"f {pa}/{a}/{a} {pb}/{b}/{b} {pc}/{c}/{c}")
+                    lines.append("f " + " ".join(f"{pidx[c] + pbase}/{c + vbase}/{c + vbase}" for c in cs))
                 else:
-                    lines.append(f"f {pa}//{a} {pb}//{b} {pc}//{c}")
+                    lines.append("f " + " ".join(f"{pidx[c] + pbase}//{c + vbase}" for c in cs))
         vbase += len(P)
         pbase += len(Pw)
     with open(path, "w", encoding="utf-8") as f:
@@ -364,9 +390,11 @@ def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True, fbx_m
         P, N = conv(P), conv_n(N)
         g, mo = new_id(), new_id()
         P, pidx = weld(P)                                  # one control point per position (connected)
-        pvi = pidx[T].copy()
-        pvi[:, 2] = -pvi[:, 2] - 1
-        N = N[T].reshape(-1, 3)                            # normals per corner: hard edges stay hard
+        FC, FS, MF = faces_of(obj, T, M)                   # quads stay quads (Retopo), the rest triangles
+        pvi = pidx[FC].copy()
+        ends = np.cumsum(FS) - 1
+        pvi[ends] = -pvi[ends] - 1
+        N = N[FC].reshape(-1, 3)                           # normals per corner: hard edges stay hard
         nm = obj.name.replace('"', "'")
         s = [f'\tGeometry: {g}, "Geometry::{nm}", "Mesh" {{',
              f"\t\tVertices: *{P.size} {{\n\t\t\ta: {_fmt(P)}\n\t\t}}",
@@ -379,10 +407,10 @@ def write_fbx(path, model, objs, offsets, nodes, z_up, mpu, fbx_z_up=True, fbx_m
             s += [f"\t\tLayerElementUV: {k} {{", "\t\t\tVersion: 101", f'\t\t\tName: "UVMap{"" if k == 0 else k + 1}"',
                   '\t\t\tMappingInformationType: "ByPolygonVertex"', '\t\t\tReferenceInformationType: "IndexToDirect"',
                   f"\t\t\tUV: *{uv.size} {{\n\t\t\t\ta: {_fmt(uv)}\n\t\t\t}}",
-                  f"\t\t\tUVIndex: *{T.size} {{\n\t\t\t\ta: {_ifmt(T)}\n\t\t\t}}", "\t\t}"]
+                  f"\t\t\tUVIndex: *{FC.size} {{\n\t\t\t\ta: {_ifmt(FC)}\n\t\t\t}}", "\t\t}"]
         s += ["\t\tLayerElementMaterial: 0 {", "\t\t\tVersion: 101", '\t\t\tName: ""',
               '\t\t\tMappingInformationType: "ByPolygon"', '\t\t\tReferenceInformationType: "IndexToDirect"',
-              f"\t\t\tMaterials: *{M.size} {{\n\t\t\t\ta: {_ifmt(M)}\n\t\t\t}}", "\t\t}"]
+              f"\t\t\tMaterials: *{MF.size} {{\n\t\t\t\ta: {_ifmt(MF)}\n\t\t\t}}", "\t\t}"]
         for k in range(max(1, len(U))):
             s += [f"\t\tLayer: {k} {{", "\t\t\tVersion: 100"]
             if k == 0:

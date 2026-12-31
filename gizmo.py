@@ -84,6 +84,8 @@ class Gizmo:
         _p, _v, W, H = r._last
         eye_m = np.linalg.inv(r.model_matrix())[:3, :3] @ r._eye()     # the eye in model space
         d = float(np.linalg.norm(eye_m - o)) or 1.0
+        if getattr(r, "ortho", False):
+            d = float(r.dist)                              # orthographic: the same size at any depth
         wpp = 2 * d * math.tan(math.radians(r.FOV) / 2) / max(1.0, H)
         return SIZE_PX * self.main.viewer.devicePixelRatioF() * wpp
 
@@ -273,11 +275,24 @@ class Gizmo:
         elif self.mode == "rotate":
             n = A[:, "xyz".index(key)]
         start_hit = self._plane_hit(ro, rd, o, n) if n is not None else None
+        # animated characters: their top nodes (with the keys) are placed, not the vertices
+        import anim3d
+        sk = getattr(m, "skeleton", None)
+        place, psnap = [], None
+        if sk is not None:
+            roots_all = set()
+            for k_, (_n, ix, _pv, _f) in enumerate(tg):
+                rts = anim3d.roots_of(sk, [i for i in ix if i in sk.skins])
+                if rts:
+                    place.append((k_, rts))
+                    roots_all |= rts
+            psnap = anim3d.place_snapshot(sk, roots_all) if roots_all else None
         self.drag = {"key": key, "x": x, "y": y, "o": o, "A": A, "S": self.world_size(o), "targets": tg,
                      "snap": snap, "n": n, "hit0": start_hit, "text": "",
                      "pivots": (dict(self.main.obj_pivots), np.array(self.main.model_pivot)),
                      "frames": dict(self.main.obj_frames),
-                     "model_frame": np.array(getattr(self.main, "model_frame", np.identity(3)))}
+                     "model_frame": np.array(getattr(self.main, "model_frame", np.identity(3))),
+                     "place": place, "psnap": psnap, "xfsnap": self.main._xf_snapshot(idx)}
         self.r3d().set_check_highlights([])
         self.r3d().set_heat([])
         return True
@@ -292,6 +307,7 @@ class Gizmo:
         d = self.drag
         mw = self.main
         key, o, A = d["key"], d["o"], d["A"]
+        hold = self._held()             # Shift / Ctrl+Shift / Ctrl held: steps while dragging (as the guides)
         M = np.identity(3)
         t = np.zeros(3)
         if self.mode == "move":
@@ -303,8 +319,8 @@ class Gizmo:
                 sd = pe - po
                 L = float(np.hypot(*sd)) or 1.0
                 amount = float(np.dot(np.array([x - d["x"], y - d["y"]]), sd / L)) / L * d["S"]
-                if mw.snap_grid:
-                    st = self._grid_step()
+                st = self._move_step(hold)
+                if st:
                     amount = round(amount / st) * st
                 t = a * amount
                 d["text"] = f"{key.upper()} {self._len(amount)}"
@@ -315,8 +331,8 @@ class Gizmo:
                     return
                 t = h - d["hit0"]
                 c = A.T @ t
-                if mw.snap_grid:
-                    st = self._grid_step()
+                st = self._move_step(hold)
+                if st:
                     c = np.round(c / st) * st
                 t = A @ c
                 d["text"] = "  ".join(f"{k.upper()} {self._len(c['xyz'.index(k)])}" for k in
@@ -352,8 +368,9 @@ class Gizmo:
                 d["prev"] = ang
                 ang = d["acc"]
             deg = math.degrees(ang)
-            if mw.snap_angle:
-                deg = round(deg / mw.angle_step) * mw.angle_step
+            ast = {"shift": 15, "ctrlshift": 45, "ctrl": 1}.get(hold) or (mw.angle_step if mw.snap_angle else 0)
+            if ast:
+                deg = round(deg / ast) * ast
             M = rotation(a, math.radians(deg))
             d["text"] = f"{key.upper()} {deg:+.1f}°"
             d["R"] = M
@@ -371,8 +388,9 @@ class Gizmo:
                 f = max(0.01, 1.0 + float(np.dot(np.array([x - d["x"], y - d["y"]]), sd / L)) / L)
                 s = np.ones(3)
                 s[i] = f
-            if mw.snap_scale:
-                st = mw.scale_step / 100.0
+            sst = {"shift": 10, "ctrlshift": 50, "ctrl": 1}.get(hold) or (mw.scale_step if mw.snap_scale else 0)
+            if sst:
+                st = sst / 100.0
                 f = max(st, round(f / st) * st)
                 s = np.where(s != 1.0, f, 1.0) if key != "xyz" else np.array([f, f, f])
             M = A @ np.diag(s) @ A.T
@@ -424,8 +442,36 @@ class Gizmo:
         except np.linalg.LinAlgError:
             Ninv = np.identity(3)
         flip = np.linalg.det(M) < 0
+        placed = {}
+        Xs = {}
+        for k_, (_n, _ix, pv, _f) in enumerate(d["targets"]):     # what each target gets (Restore transforms)
+            X = np.identity(4)
+            X[:3, :3] = M
+            X[:3, 3] = pv + t - M @ pv
+            Xs[k_] = X
+        if d.get("psnap"):
+            import anim3d
+            sk = m.skeleton
+            Mu = M
+            if self.mode == "scale":                          # a skeleton scales the same on all axes
+                ev = np.linalg.eigvalsh((M + M.T) / 2)
+                f_ = float(ev[np.argmax(np.abs(ev - 1.0))])
+                Mu = np.identity(3) * f_
+            for k_, rts in d["place"]:
+                pv = d["targets"][k_][2]
+                P = np.identity(4)
+                P[:3, :3] = Mu
+                P[:3, 3] = pv + t - Mu @ pv
+                anim3d.place_apply(sk, {i: d["psnap"][i] for i in rts}, P)
+                Xs[k_] = P
+                for i in d["targets"][k_][1]:
+                    if i in sk.skins:
+                        placed[i] = True
+            mw.anim_bar.apply()
         for name, ix, pv, _fr in d["targets"]:
             for i in ix:
+                if i in placed:
+                    continue
                 p0, n0, e0, np0 = d["snap"][i]
                 me = m.meshes[i]
                 me.positions = np.ascontiguousarray((p0 - pv) @ M.T + pv + t, np.float32)
@@ -448,6 +494,7 @@ class Gizmo:
         r = self.r3d()
         r.dirty_meshes |= {i for _n, ix, _p, _f in d["targets"] for i in ix}
         d["M"], d["t"] = M, t
+        d["X"] = Xs
         mw._update_pivot_marks()
 
     def release(self):
@@ -476,8 +523,24 @@ class Gizmo:
             for name, ix, _pv, fr in d["targets"]:
                 if name is not None:
                     mw.obj_frames[name] = orthonormal(d["R"] @ fr)
-        mw.edit_undo.append(("xform", d["snap"], d["pivots"], d["frames"]))
+        mw.edit_undo.append(("xform", d["snap"], d["pivots"], d["frames"], d.get("psnap"), d.get("xfsnap")))
+        for k_, X in d.get("X", {}).items():
+            mw._xf_add(d["targets"][k_][1], X)
         mw._geometry_edited()
+
+    @staticmethod
+    def _held():
+        from PySide6 import QtWidgets, QtCore
+        k = QtWidgets.QApplication.keyboardModifiers()
+        sh, ct = bool(k & QtCore.Qt.ShiftModifier), bool(k & QtCore.Qt.ControlModifier)
+        return "ctrlshift" if sh and ct else "shift" if sh else "ctrl" if ct else None
+
+    def _move_step(self, hold):
+        """Move step: Shift the grid step, Ctrl+Shift 10 of them, Ctrl a tenth; else Snap grid (or none)."""
+        g = self._grid_step()
+        if hold:
+            return g * {"shift": 1.0, "ctrlshift": 10.0, "ctrl": 0.1}[hold]
+        return g if self.main.snap_grid else 0.0
 
     def _grid_step(self):
         return float(getattr(self.r3d(), "grid_step", 0) or 1.0)

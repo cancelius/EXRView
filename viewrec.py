@@ -74,6 +74,11 @@ class RecordDialog(QtWidgets.QDialog):
         self.ck_axes.setChecked(r3.show_axes)
         self.ck_bones = QtWidgets.QCheckBox("Bones")
         self.ck_bones.setChecked(ab.ck_bones.isChecked())
+        cwh = v.crop_pixels() if getattr(v, "crop", None) else None
+        self.ck_crop = QtWidgets.QCheckBox(f"Only the view crop ({cwh[0]} × {cwh[1]} at 1×) – the size above "
+                                           "sets its height" if cwh else "")
+        self.ck_crop.setChecked(bool(cwh) and not getattr(main.viewer, "crop_hidden", False))
+        self.ck_crop.setVisible(bool(cwh))
         self.ck_burn = QtWidgets.QCheckBox("Burn-in: time, frame, speed, fps, stepped")
         self.ck_burn.setToolTip("The big read-out (as Info on the animation bar) written into every frame")
         self.ck_burn.setChecked(s.value("rec_burn", "true") in (True, "true"))
@@ -82,10 +87,17 @@ class RecordDialog(QtWidgets.QDialog):
         self.ck_snd = QtWidgets.QCheckBox("Sound (♪ on the animation bar)")
         self.ck_snd.setChecked(s.value("rec_snd", "true") in (True, "true"))
         self.ck_snd.toggled.connect(self._update)
-        for i, w in enumerate((self.ck_grid, self.ck_axes, self.ck_bones, self.ck_burn, self.ck_alpha,
-                               self.ck_snd)):
+        self.ck_pic = QtWidgets.QCheckBox("Background picture")
+        self.ck_pic.setToolTip("Your own picture behind the model (View ▸ Background picture)")
+        self.ck_pic.setChecked(s.value("rec_bgpic", "true") in (True, "true"))
+        boxes = [self.ck_grid, self.ck_axes, self.ck_bones, self.ck_burn, self.ck_alpha, self.ck_snd]
+        if v.r3d.bg_pic is not None:
+            boxes.append(self.ck_pic)
+        for i, w in enumerate(boxes):
             inc.addWidget(w, i // 2, i % 2)
         form.addRow("Include", inc)
+        if cwh:
+            form.addRow("Crop", self.ck_crop)
         row = QtWidgets.QHBoxLayout()
         self.ed_path = QtWidgets.QLineEdit()
         b = QtWidgets.QPushButton("Browse…")
@@ -118,7 +130,13 @@ class RecordDialog(QtWidgets.QDialog):
     def _frames(self):
         ab = self.main.anim_bar
         a = ab.anim() if ab.sk is not None and not ab.bt_rest.isChecked() else None
+        self._still = False
         if a is None:
+            cb = getattr(self.main, "cam_bar", None)
+            if cb is not None and cb.cam.keys and not cb.animated():     # a still model: the camera animation
+                self._still = True
+                secs = (max(2, int(cb.cam.length)) - 1) / max(1e-6, cb.cam.fps)
+                return int(secs * float(self.cb_fps.currentData()) + 1e-6) + 1, 0.0, 1.0
             return 0, 0.0, 0.0
         lo, hi = ab.play_bounds()
         mode = self.cb_range.currentData()
@@ -163,8 +181,8 @@ class RecordDialog(QtWidgets.QDialog):
         w, h = self._size()
         notes = []
         if n == 0:
-            notes.append("<b>Only animated models can be recorded</b> (and not in the Rest pose). "
-                         "For a still model use Turntable.")
+            notes.append("<b>Nothing moves yet:</b> record an animated model (not in the Rest pose), or give a "
+                         "still model a camera animation (View ▸ Camera animation, Ctrl+K). Turntable also works.")
         else:
             notes.append(f"{n} frames at {w} × {h}, {self.cb_fps.currentData():g} fps "
                          f"= {(n - 1) / self.cb_fps.currentData():.2f} s")
@@ -201,6 +219,14 @@ class RecordDialog(QtWidgets.QDialog):
             return
         f = self._fmt()
         W, H = self._size()
+        Wr, Hr = W, H                                     # the size rendered (bigger when only the crop is kept)
+        crop = v.crop if (getattr(v, "crop", None) and self.ck_crop.isChecked()) else None
+        if crop:
+            cw, ch = v.crop_pixels()
+            if self.cb_size.currentData() is None:        # viewport size: the crop as it is on screen
+                H = max(2, ch // 2 * 2)
+            W = max(2, int(round(H * cw / max(1, ch))) // 2 * 2)
+            Wr, Hr = int(round(W / (crop[2] - crop[0]))), int(round(H / (crop[3] - crop[1])))
         out = self.ed_path.text().strip()
         if not out:
             return
@@ -219,6 +245,7 @@ class RecordDialog(QtWidgets.QDialog):
         for k, val in (("rec_size", self.cb_size.currentIndex()), ("rec_range", self.cb_range.currentData()),
                        ("rec_fmt", f), ("rec_burn", self.ck_burn.isChecked()),
                        ("rec_alpha", self.ck_alpha.isChecked()), ("rec_snd", self.ck_snd.isChecked()),
+                       ("rec_bgpic", self.ck_pic.isChecked()),
                        ("rec_dir", os.path.dirname(out) if not seq else os.path.dirname(out.rstrip("/\\")))):
             s.setValue(k, val)
         proc = None
@@ -251,20 +278,36 @@ class RecordDialog(QtWidgets.QDialog):
                     break
                 prog.setValue(i)
                 QtWidgets.QApplication.processEvents()
-                ab.t = min(self._t1, t0 + i / fps * rate)
-                ab.apply()
-                img = v.render_model_image(W, H, transparent=transparent, grid=self.ck_grid.isChecked(),
-                                           axes=self.ck_axes.isChecked())
+                if self._still:                            # the camera animation of a still model
+                    cb = main.cam_bar
+                    cf = 1 + i * cb.cam.fps / float(self.cb_fps.currentData())
+                    cb.cam.apply(r, min(cf, float(cb.cam.length)))
+                else:
+                    ab.t = min(self._t1, t0 + i / fps * rate)
+                    ab.apply()
+                img = v.render_model_image(Wr, Hr, transparent=transparent, grid=self.ck_grid.isChecked(),
+                                           axes=self.ck_axes.isChecked(), bg_picture=self.ck_pic.isChecked())
                 if img is None:
                     raise RuntimeError("the view could not be rendered")
+                if crop:
+                    import exporter
+                    img = exporter.crop_qimage(img, crop).scaled(W, H, QtCore.Qt.IgnoreAspectRatio,
+                                                                 QtCore.Qt.SmoothTransformation)
                 img = img.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
-                if self.ck_bones.isChecked() or self.ck_burn.isChecked():
+                if (self.ck_bones.isChecked() and not self._still) or self.ck_burn.isChecked():
                     p = QtGui.QPainter(img)
                     sc = max(1.0, H / 720.0)
-                    if self.ck_bones.isChecked():
+                    if self.ck_bones.isChecked() and not self._still:
                         ab.paint_bones(p, v, dpr=1.0, scale=sc, force=True)
                     if self.ck_burn.isChecked():
-                        ab.paint_info(p, W, H, scale=sc, force=True)
+                        if self._still:
+                            cb = main.cam_bar
+                            ab.paint_info(p, W, H, scale=sc, force=True, lines=[
+                                f"{i / float(self.cb_fps.currentData()):.2f} s",
+                                f"Frame {int(round(1 + i * cb.cam.fps / float(self.cb_fps.currentData())))} / "
+                                f"{cb.cam.length}", f"{float(self.cb_fps.currentData()):g} fps"])
+                        else:
+                            ab.paint_info(p, W, H, scale=sc, force=True)
                     p.end()
                 if seq:
                     path = os.path.join(out, f"{stem}_{i + 1:04d}.{f}")

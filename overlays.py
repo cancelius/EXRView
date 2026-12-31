@@ -46,6 +46,32 @@ ASPECTS = [("2.39 : 1  (scope)", 2.39), ("2.35 : 1", 2.35), ("2 : 1", 2.0), ("1.
            ("16 : 9", 16 / 9), ("4 : 3", 4 / 3), ("1 : 1", 1.0), ("4 : 5  (portrait)", 0.8),
            ("9 : 16  (vertical)", 9 / 16)]
 
+def _num(v):
+    return f"{v:g}"
+
+
+def custom_label(s):
+    """The custom ratio as it was typed: 5760 × 1080 (5.333 : 1) – or 2.4 : 1 for a bare number."""
+    w, h = float(s.get("custom_w", s.get("custom_ratio", 2.0))), float(s.get("custom_h", 1.0))
+    if abs(h - 1.0) < 1e-9:
+        return f"{_num(w)} : 1"
+    return f"{_num(w)} × {_num(h)}  ({w / h:.3g} : 1)"
+
+
+def parse_ratio(text):
+    """'5760 x 1080', '5760×1080', '32:9', '32/9' or '2.4' -> (w, h), or None."""
+    import re
+    s = (text or "").strip().lower().replace(",", ".")
+    m = re.fullmatch(r"\s*([0-9]*\.?[0-9]+)\s*(?:[x×*:/]\s*([0-9]*\.?[0-9]+))?\s*(?::\s*1)?\s*", s)
+    if not m:
+        return None
+    w = float(m.group(1))
+    h = float(m.group(2)) if m.group(2) else 1.0
+    if w <= 0 or h <= 0 or not (0.01 <= w / h <= 100):
+        return None
+    return w, h
+
+
 DEFAULTS = {
     "on": False,               # master switch for the overlays (rulers and guides have their own)
     "center": True,
@@ -54,7 +80,7 @@ DEFAULTS = {
     "golden": False,
     "diagonals": False,
     "safe": False, "action": 93.0, "title": 90.0,
-    "aspect": False, "ratio": 2.39, "custom_ratio": 2.0, "mask": 0.6,
+    "aspect": False, "ratio": 2.39, "custom_ratio": 2.0, "custom_w": 2.0, "custom_h": 1.0, "mask": 0.6,
     "colour": "#ffd66b", "opacity": 0.8,
     "rulers": False,
     "guides_on": True, "guides_locked": False, "guide_colour": "#5fd7ff",
@@ -434,10 +460,16 @@ class OverlayPanel(QtWidgets.QDialog):
         for n, v in ASPECTS:
             self.cb_ratio.addItem(n, v)
         self.cb_ratio.addItem("Custom", 0.0)
-        self.sp_custom = QtWidgets.QDoubleSpinBox()
-        self.sp_custom.setRange(0.1, 10.0)
-        self.sp_custom.setDecimals(3)
-        self.sp_custom.setSuffix(" : 1")
+        self.sp_custom = QtWidgets.QDoubleSpinBox()          # custom: width × height (or a ratio : 1)
+        self.sp_custom.setRange(0.01, 100000)
+        self.sp_custom.setDecimals(2)
+        self.sp_custom.setToolTip("Custom: width (pixels, or a ratio like 32 – with 9 as height)")
+        self.sp_custom_h = QtWidgets.QDoubleSpinBox()
+        self.sp_custom_h.setRange(0.01, 100000)
+        self.sp_custom_h.setDecimals(2)
+        self.sp_custom_h.setToolTip("Custom: height – e.g. 5760 × 1080 for a projection, or 32 × 9; 1 for a plain ratio")
+        self.lb_custom = QtWidgets.QLabel()
+        self.lb_custom.setStyleSheet("color:#999;")
         self.sl_mask = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         self.sl_mask.setRange(0, 100)
         self.sl_mask.setFixedWidth(90)
@@ -446,6 +478,9 @@ class OverlayPanel(QtWidgets.QDialog):
         ar = QtWidgets.QHBoxLayout()
         ar.addWidget(self.cb_ratio)
         ar.addWidget(self.sp_custom)
+        ar.addWidget(QtWidgets.QLabel("×"))
+        ar.addWidget(self.sp_custom_h)
+        ar.addWidget(self.lb_custom)
         ar.addWidget(QtWidgets.QLabel("  Mask"))
         ar.addWidget(self.sl_mask)
         ar.addStretch(1)
@@ -467,6 +502,11 @@ class OverlayPanel(QtWidgets.QDialog):
         g.addWidget(QtWidgets.QLabel("Colour"), r, 0)
         g.addLayout(cr, r, 1)
 
+        outer = lay
+        self.w_rulers = QtWidgets.QWidget()               # rulers and guides: pictures only (hidden in 3D)
+        lay = QtWidgets.QVBoxLayout(self.w_rulers)
+        lay.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.w_rulers)
         line = QtWidgets.QFrame()
         line.setFrameShape(QtWidgets.QFrame.HLine)
         line.setStyleSheet("color:#444;")
@@ -529,6 +569,7 @@ class OverlayPanel(QtWidgets.QDialog):
         tip.setWordWrap(True)
         tip.setStyleSheet("color:#999;")
         lay.addWidget(tip)
+        lay = outer
         bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
         bb.rejected.connect(self.close)
         lay.addWidget(bb)
@@ -537,8 +578,8 @@ class OverlayPanel(QtWidgets.QDialog):
         for w in (self.ck_on, self.ck_center, self.ck_grid, self.ck_thirds, self.ck_golden, self.ck_diag,
                   self.ck_safe, self.ck_aspect, self.ck_rulers, self.ck_guides, self.ck_lock):
             w.toggled.connect(self.apply)
-        for w in (self.sp_rows, self.sp_cols, self.sp_action, self.sp_title, self.sp_custom, self.sl_mask,
-                  self.sl_op):
+        for w in (self.sp_rows, self.sp_cols, self.sp_action, self.sp_title, self.sp_custom, self.sp_custom_h,
+                  self.sl_mask, self.sl_op):
             w.valueChanged.connect(self.apply)
         for w in (self.cb_ratio, self.cb_colour, self.cb_unit):
             w.currentIndexChanged.connect(self.apply)
@@ -547,9 +588,12 @@ class OverlayPanel(QtWidgets.QDialog):
 
     def load(self):
         s = self.ov.s
+        self.w_rulers.setVisible(self.main.viewer.model is None)
+        self.adjustSize()
         ws = [self.ck_on, self.ck_center, self.ck_grid, self.ck_thirds, self.ck_golden, self.ck_diag, self.ck_safe,
               self.ck_aspect, self.ck_rulers, self.ck_guides, self.ck_lock, self.sp_rows, self.sp_cols,
-              self.sp_action, self.sp_title, self.sp_custom, self.sl_mask, self.sl_op, self.cb_ratio, self.cb_colour,
+              self.sp_action, self.sp_title, self.sp_custom, self.sp_custom_h, self.sl_mask, self.sl_op, self.cb_ratio,
+              self.cb_colour,
               self.cb_unit, self.sp_dpi, self.ck_dpi_auto]
         for w in ws:
             w.blockSignals(True)
@@ -568,8 +612,9 @@ class OverlayPanel(QtWidgets.QDialog):
         k = next((i for i in range(self.cb_ratio.count())
                   if abs(self.cb_ratio.itemData(i) - float(s["ratio"])) < 1e-3), self.cb_ratio.count() - 1)
         self.cb_ratio.setCurrentIndex(k)
-        self.sp_custom.setValue(float(s["custom_ratio"]))
-        self.sp_custom.setEnabled(self.cb_ratio.currentData() == 0.0)
+        self.sp_custom.setValue(float(s.get("custom_w", s["custom_ratio"])))
+        self.sp_custom_h.setValue(float(s.get("custom_h", 1.0)))
+        self._custom_ui()
         self.sl_mask.setValue(int(round(float(s["mask"]) * 100)))
         self.cb_colour.setCurrentIndex(max(0, self.cb_colour.findData(s["colour"])))
         self.sl_op.setValue(int(round(float(s["opacity"]) * 100)))
@@ -583,6 +628,12 @@ class OverlayPanel(QtWidgets.QDialog):
         for w in ws:
             w.blockSignals(False)
         self._dpi_note()
+
+    def _custom_ui(self):
+        on = self.cb_ratio.currentData() == 0.0
+        for w in (self.sp_custom, self.sp_custom_h, self.lb_custom):
+            w.setVisible(on)
+        self.lb_custom.setText(f"= {self.sp_custom.value() / max(1e-6, self.sp_custom_h.value()):.3g} : 1")
 
     def _dpi_note(self):
         fd = self.main.viewer.file_dpi() if hasattr(self.main.viewer, "file_dpi") else None
@@ -600,13 +651,15 @@ class OverlayPanel(QtWidgets.QDialog):
             self.ck_on.blockSignals(True)
             self.ck_on.setChecked(True)            # ticking an overlay switches the overlays on
             self.ck_on.blockSignals(False)
-        self.sp_custom.setEnabled(self.cb_ratio.currentData() == 0.0)
+        self._custom_ui()
         self.ov.set(on=self.ck_on.isChecked(), center=self.ck_center.isChecked(), grid=self.ck_grid.isChecked(),
                     rows=self.sp_rows.value(), cols=self.sp_cols.value(), thirds=self.ck_thirds.isChecked(),
                     golden=self.ck_golden.isChecked(), diagonals=self.ck_diag.isChecked(),
                     safe=self.ck_safe.isChecked(), action=self.sp_action.value(), title=self.sp_title.value(),
                     aspect=self.ck_aspect.isChecked(), ratio=self.cb_ratio.currentData(),
-                    custom_ratio=self.sp_custom.value(), mask=self.sl_mask.value() / 100.0,
+                    custom_ratio=self.sp_custom.value() / max(1e-6, self.sp_custom_h.value()),
+                    custom_w=self.sp_custom.value(), custom_h=self.sp_custom_h.value(),
+                    mask=self.sl_mask.value() / 100.0,
                     colour=self.cb_colour.currentData(), opacity=self.sl_op.value() / 100.0,
                     rulers=self.ck_rulers.isChecked(), guides_on=self.ck_guides.isChecked(),
                     guides_locked=self.ck_lock.isChecked(), ruler_unit=self.cb_unit.currentData(),

@@ -247,6 +247,87 @@ def globals_at(sk, anim, t):
     return G
 
 
+# ---------- placing a whole animated character (move / turn / uniform scale, the animation kept)
+def top_of(sk, i):
+    while i >= 0 and sk.parent[i] >= 0:
+        i = sk.parent[i]
+    return i
+
+
+def roots_of(sk, meshes):
+    """The top nodes (parent -1) the skins of these meshes hang under."""
+    out = set()
+    for mi in meshes:
+        s = sk.skins.get(mi)
+        if s is None:
+            continue
+        out |= {top_of(sk, int(j)) for j in s.joints}
+        if s.node >= 0:
+            out.add(top_of(sk, s.node))
+    return out
+
+
+def characters(sk):
+    """[(roots, meshes)]: skinned meshes that move together (they share top nodes) – one per character."""
+    groups = []
+    for mi in sorted(sk.skins):
+        r = roots_of(sk, [mi])
+        hit = [g for g in groups if g[0] & r]
+        for g in hit:
+            groups.remove(g)
+            r |= g[0]
+        groups.append((r, {mi}.union(*[g[1] for g in hit]) if hit else {mi}))
+    return groups
+
+
+def place_snapshot(sk, roots):
+    return {i: (np.array(sk.rest[i], np.float64),
+                {k: an.channels[i] for k, an in enumerate(sk.anims) if i in an.channels}) for i in roots}
+
+
+def place_restore(sk, snap):
+    for i, (L, chans) in snap.items():
+        sk.rest[i] = L
+        for k, ch in chans.items():
+            sk.anims[k].channels[i] = ch
+    _forget(sk)
+
+
+def _forget(sk):
+    for an in sk.anims:
+        an.__dict__.pop("_root", None)
+
+
+def place_apply(sk, snap, P):
+    """Put P (4×4: a turn, a uniform scale, a move – model space) in front of the top nodes in snap, keys
+    included: P·T(p)·R(q)·S(s) = T(P·p)·R(Rp·q)·S(k·s) when P's scale k is the same on all axes."""
+    P = np.asarray(P, np.float64)
+    k = float(np.cbrt(abs(np.linalg.det(P[:3, :3])))) or 1.0
+    Rp = P[:3, :3] / k
+    qp = _decompose(np.block([[Rp, np.zeros((3, 1))], [np.zeros((1, 3)), np.ones((1, 1))]]))[1]
+
+    def qmul(a, b):                                     # xyzw quaternions, a·b
+        ax, ay, az, aw = a[..., 0], a[..., 1], a[..., 2], a[..., 3]
+        bx, by, bz, bw = b[..., 0], b[..., 1], b[..., 2], b[..., 3]
+        return np.stack([aw * bx + ax * bw + ay * bz - az * by, aw * by - ax * bz + ay * bw + az * bx,
+                         aw * bz + ax * by - ay * bx + az * bw, aw * bw - ax * bx - ay * by - az * bz], -1)
+    for i, (L, chans) in snap.items():
+        sk.rest[i] = P @ L
+        for ak, (pt, pv, rt, rv, st, sv) in chans.items():
+            npv = None if pv is None else np.asarray(pv, np.float64) @ (k * Rp).T + P[:3, 3]
+            nrv = None if rv is None else qmul(np.broadcast_to(qp, np.shape(rv)), np.asarray(rv, np.float64))
+            nsv = None if sv is None else np.asarray(sv, np.float64) * k
+            sk.anims[ak].channels[i] = (pt, npv, rt, nrv, st, nsv)
+    _forget(sk)
+
+
+def first_frame_points(sk, model, meshes, anim):
+    """The posed vertices of some skinned meshes at the start of a take (the rest pose without one)."""
+    G = globals_at(sk, anim, 0.0)
+    pts = [skin_mesh(sk.skins[mi], G)[0] for mi in meshes if mi in sk.skins]
+    return np.concatenate(pts).astype(np.float64) if pts else np.zeros((0, 3))
+
+
 def skin_mesh(skin, G):
     """Posed (positions, normals) float32 of one mesh."""
     mats = G[skin.joints] @ skin.offsets                    # (B,4,4)
@@ -391,7 +472,7 @@ def make_bar(main):
             self.bt_in.setText("In")
             self.bt_in.setCheckable(True)
             self.bt_in.setAutoRaise(True)
-            self.bt_in.setToolTip("In: the animation starts here (I) – exports and playback use In – Out.\n"
+            self.bt_in.setToolTip("In: the animation starts here (Alt+I, or I) – exports and playback use In – Out.\n"
                                   "Click again to clear it; Alt+X clears In and Out")
             self.bt_in.clicked.connect(lambda: self.set_in() if self.bt_in.isChecked() else self.clear_in_out(out=False))
             self.bt_out = QtWidgets.QToolButton()
@@ -512,6 +593,11 @@ def make_bar(main):
             self.bt_snd.installEventFilter(main)            # the mouse wheel over ♪ sets the volume
             self.snd = None                                 # audio.Track of this model
             self.snd_offset = 0.0                           # the sound starts at this animation time (s)
+            self.bt_freeze = QtWidgets.QToolButton()
+            self.bt_freeze.setText("Freeze pose")
+            self.bt_freeze.setToolTip("Make the model a still mesh in the pose shown now – no bones, no animation\n"
+                                      "(like Unreal's Make Static Mesh). Export then saves that pose; Ctrl+Z undoes.")
+            self.bt_freeze.clicked.connect(lambda: main.freeze_pose())
             self.bt_rest = QtWidgets.QToolButton()
             self.bt_rest.setText("Rest pose")
             self.bt_rest.setCheckable(True)
@@ -520,13 +606,13 @@ def make_bar(main):
             self.slider.hide()                              # (kept for older code; the timeline is below)
             self.bt_snd.setStyleSheet("")
             for w in (self.bt_first, self.bt_prev, self.bt_rev, self.bt_play, self.bt_next, self.bt_last,
-                      self.sp_frame, self.cb_fps, self.cb_step, self.bt_snd, self.bt_in, self.bt_out, self.cb_loop):
+                      self.sp_frame, self.cb_fps, self.cb_step, self.cb_speed, self.bt_snd, self.bt_in, self.bt_out, self.cb_loop):
                 h.addWidget(w)
             h.addWidget(self.tl, 1)
             self.ck_loop.hide()                             # (kept: the Loop / Ping-Pong list sets them)
             self.ck_pp.hide()
-            for w in (self.cb_take, self.lbl, self.cb_speed, self.lb_fps, self.cb_place,
-                      self.ck_follow, self.ck_bones, self.ck_info, self.bt_rest, self.bt_rec):
+            for w in (self.cb_take, self.lbl, self.lb_fps, self.cb_place,
+                      self.ck_follow, self.ck_bones, self.ck_info, self.bt_rest, self.bt_freeze, self.bt_rec):
                 h2.addWidget(w, 1 if w is self.lbl else 0)
             self.timer = QtCore.QTimer(self)
             self.timer.setInterval(15)
@@ -577,7 +663,8 @@ def make_bar(main):
             pb = getattr(r, "pose_bounds", None)
             if pb is not None:                          # the animation places the character away from the
                 c = (pb[0] + pb[1]) / 2                 # rest pose (e.g. mocap far from 0, 0, 0): look at it
-                if np.any(c < np.asarray(model.bmin)) or np.any(c > np.asarray(model.bmax)):
+                if (np.any(c < np.asarray(model.bmin)) or np.any(c > np.asarray(model.bmax))) and \
+                        not getattr(r, "cam_locked", False):
                     r.fit()
 
         def go_rest(self, why=""):
@@ -884,7 +971,7 @@ def make_bar(main):
             import sys as _sys
             MD = getattr(_sys.modules[type(main).__module__], "MarkerDialog")
             dlg = MD(main, frame, cur.get("name", ""), cur.get("colour", last), list(range(1, self.nframes() + 1)),
-                     existing=k is not None)
+                     existing=k is not None, length=cur.get("length", 1))
             if dlg.exec() != QtWidgets.QDialog.Accepted:
                 return
             if dlg.deleted and k is not None:
@@ -939,6 +1026,14 @@ def make_bar(main):
                 m.addAction(f"Edit marker  {i + 1}" + (f" – {mk['name']}" if mk.get("name") else "") + "…"
                             ).triggered.connect(lambda: self.edit_marker(i))
                 m.addAction("Delete marker").triggered.connect(lambda: self.delete_marker(i))
+                ln = int(mk.get("length", 1) or 1)
+                if ln > 1:
+                    def inout(i=i, ln=ln):
+                        st_ = self._st()
+                        st_["in"], st_["out"] = i, min(self.nframes() - 1, i + ln - 1)
+                        self._marks_changed()
+                        self._scrubbed(i)
+                    m.addAction(f"In / Out to this range  ({i + 1} – {i + ln})").triggered.connect(inout)
             n_mk = len(self._st()["markers"])
             a = m.addAction("Previous marker\tAlt+←")
             a.setEnabled(bool(n_mk))
@@ -949,8 +1044,20 @@ def make_bar(main):
             a = m.addAction(f"Delete all markers  ({n_mk})")
             a.setEnabled(bool(n_mk))
             a.triggered.connect(lambda: (self._st().__setitem__("markers", []), self._marks_changed()))
+            cb = getattr(main, "cam_bar", None)
+            if cb is not None and cb.cam.key_at(i + 1) is not None:
+                m.addSection("Camera key")
+                m.addAction("Delete this camera key").triggered.connect(
+                    lambda: (cb.cam.delete_key(i + 1), setattr(cb, "_last_applied", None), cb.sync_ui()))
+
+                def mv(i=i):
+                    to, ok = QtWidgets.QInputDialog.getInt(main, "Move camera key", "To frame:", i + 1, 1,
+                                                           self.nframes())
+                    if ok:
+                        cb._key_dragged(i, to - 1)
+                m.addAction("Move this camera key to frame…  (or drag it)").triggered.connect(mv)
             m.addSection("In / Out")
-            m.addAction(f"In at frame {i + 1}\tI").triggered.connect(lambda: (self._scrubbed(i), self.set_in()))
+            m.addAction(f"In at frame {i + 1}\tAlt+I").triggered.connect(lambda: (self._scrubbed(i), self.set_in()))
             m.addAction(f"Out at frame {i + 1}\tAlt+O").triggered.connect(lambda: (self._scrubbed(i), self.set_out()))
             a = m.addAction("Clear In / Out\tAlt+X")
             a.setEnabled(self.range_idx() is not None)
@@ -1005,7 +1112,9 @@ def make_bar(main):
                 return
             st = self._st()
             self.tl.rng = self.range_idx()
-            self.tl.markers = [(mk["frame"] - 1, mk["frame"], mk.get("name", ""), mk.get("colour", "#ff9f40"))
+            self.tl.markers = [(mk["frame"] - 1, mk["frame"], mk.get("name", ""), mk.get("colour", "#ff9f40"),
+                                min(n - 1, mk["frame"] - 2 + max(1, int(mk.get("length", 1) or 1))),
+                                max(1, int(mk.get("length", 1) or 1)))
                                for mk in st["markers"] if 0 < mk["frame"] <= n]
             self.tl.set_state(n, self.idx_of(self.t), list(range(1, n + 1)), set(range(n)), set())
             for b, on in ((self.bt_in, st["in"] is not None), (self.bt_out, st["out"] is not None)):
@@ -1243,6 +1352,9 @@ def make_bar(main):
                     G[:, :3, 3] += off
             self._follow(G, a)
             self.G = G
+            cb = getattr(main, "cam_bar", None)
+            if cb is not None and cb.cam.keys and a is not None:
+                cb.anim_frame(self.idx_of(tp) + 1)          # camera keys: the animation is their clock
             for mi, skin in self.sk.skins.items():
                 if mi < len(m.meshes):
                     p, n = skin_mesh(skin, G)
@@ -1292,7 +1404,7 @@ def make_bar(main):
             if not getattr(self, "_recentre", False):
                 return
             self._recentre = False
-            if c is None or prev is None:
+            if c is None or prev is None or getattr(r, "cam_locked", False):
                 return
             size = float(np.linalg.norm(np.asarray(pb[1]) - np.asarray(pb[0]))) or 1.0
             d = c - prev
@@ -1333,6 +1445,8 @@ def make_bar(main):
             if pos is None or last is None or not self.ck_follow.isChecked() or not self.ck_follow.isEnabled():
                 return
             r = main.viewer.r3d
+            if getattr(r, "cam_locked", False):         # Lock camera: Follow waits
+                return
             d = np.append(pos - last, 0.0)
             w = (np.asarray(r.model_matrix(), np.float64) @ d)[:3]
             r.target = np.asarray(r.target, np.float64) + w
@@ -1365,10 +1479,14 @@ def make_bar(main):
             bw = max(fm.horizontalAdvance(s) for s in lines) + 2 * pad
             bh = lh * len(lines) + 2 * pad
             x0, y0 = int(14 * scale), int(14 * scale)
+            if not force:                                  # below the notes at the top (picture, LOD …)
+                y0 = max(y0, int(getattr(main.viewer.r3d, "notes_bottom", 0) or 0) + 4)
             p.setRenderHint(QtGui.QPainter.Antialiasing)
             p.setPen(QtCore.Qt.NoPen)
             p.setBrush(QtGui.QColor(0, 0, 0, 150))
             p.drawRoundedRect(QtCore.QRectF(x0, y0, bw, bh), 6 * scale, 6 * scale)
+            if not force:
+                self.info_bottom = y0 + bh
             for i, s in enumerate(lines):
                 p.setPen(QtGui.QColor(240, 160, 64) if "⚠" in s else QtGui.QColor(235, 235, 235))
                 p.drawText(QtCore.QPointF(x0 + pad, y0 + pad + fm.ascent() + i * lh), s)
