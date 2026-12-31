@@ -1034,7 +1034,7 @@ A|B wipe compare – the characters and the camera match frame for frame.
    open it in EXR View and Export ▸ MP4.
 
 **Checking:** EXR View frame = In + Blender frame − 1 = In + Unreal / 3ds Max frame (without Keep the frame
-numbers). Put the renders over each other in After Effects with the *Difference* mode – the same frame shows
+numbers). Put the renders over each other in EXRView with the *Difference* mode – the same frame shows
 almost black.
 
 ### Background picture
