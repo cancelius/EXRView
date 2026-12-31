@@ -1017,6 +1017,7 @@ def make_bar(main):
 
         def _tl_menu(self, i, gpos):
             m = QtWidgets.QMenu(self)
+            main._timeline_units_action(m)
             m.addSection("Markers")
             k = self._marker_k(i + 1)
             if k is None:
@@ -1116,6 +1117,10 @@ def make_bar(main):
                                 min(n - 1, mk["frame"] - 2 + max(1, int(mk.get("length", 1) or 1))),
                                 max(1, int(mk.get("length", 1) or 1)))
                                for mk in st["markers"] if 0 < mk["frame"] <= n]
+            try:
+                self.tl.fps = float(self.kf())                # the animation's own frame rate for the seconds
+            except Exception:                                 # noqa: BLE001
+                pass
             self.tl.set_state(n, self.idx_of(self.t), list(range(1, n + 1)), set(range(n)), set())
             for b, on in ((self.bt_in, st["in"] is not None), (self.bt_out, st["out"] is not None)):
                 b.blockSignals(True)

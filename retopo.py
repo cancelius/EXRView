@@ -162,6 +162,66 @@ def _orient_outward(P, F):
     return out
 
 
+def clean(P, T):
+    """Faces Instant Meshes trips over: repeated corners, no area, the same face twice, edges with more than two
+    faces (the extra ones go), and vertices no face uses."""
+    T = np.asarray(T, np.int64)
+    T = T[(T[:, 0] != T[:, 1]) & (T[:, 1] != T[:, 2]) & (T[:, 0] != T[:, 2])]
+    a = np.cross(P[T[:, 1]] - P[T[:, 0]], P[T[:, 2]] - P[T[:, 0]])
+    area = np.linalg.norm(a, axis=1)
+    T = T[area > max(area.max(), 1e-30) * 1e-9] if len(T) else T
+    _u, first = np.unique(np.sort(T, axis=1), axis=0, return_index=True)
+    T = T[np.sort(first)]
+    for _ in range(3):                                       # non-manifold edges: keep the first two faces
+        e = np.sort(np.stack([T[:, [0, 1]], T[:, [1, 2]], T[:, [2, 0]]], 1).reshape(-1, 2), axis=1)
+        key = e[:, 0] * (len(P) + 1) + e[:, 1]
+        order = np.argsort(key, kind="stable")
+        ks = key[order]
+        start = np.r_[True, ks[1:] != ks[:-1]]
+        grp = np.cumsum(start) - 1
+        rank = np.arange(len(ks)) - np.flatnonzero(start)[grp]
+        bad = np.zeros(len(key), bool)
+        bad[order[rank >= 2]] = True
+        bad_f = bad.reshape(-1, 3).any(axis=1)
+        if not bad_f.any():
+            break
+        T = T[~bad_f]
+    used = np.unique(T)
+    remap = np.full(len(P), -1, np.int64)
+    remap[used] = np.arange(len(used))
+    return np.asarray(P)[used], remap[T]
+
+
+def _quads(Pw, Tw, vc, crease_deg, smooth, info):
+    """Instant Meshes, with retries when it fails ("Internal error in extraction" and the like): the mesh cleaned,
+    then other settings. Returns (quad vertices, quads, the mesh used)."""
+    tries = [("", Pw, Tw, vc, crease_deg, smooth, True)]
+    err = None
+    k = 0
+    while k < len(tries):
+        note, P_, T_, vc_, cr_, sm_, det_ = tries[k]
+        k += 1
+        try:
+            with _quiet():
+                qv, qf = _pim.remesh(P_.astype(np.float32), T_.astype(np.uint32), int(vc_), creaseAngle=float(cr_),
+                                     smooth_iter=int(sm_), deterministic=det_)
+            qv, qf = np.asarray(qv, np.float64), np.asarray(qf, np.int64)
+            if len(qf):
+                if note and info is not None:
+                    info["retry"] = "Instant Meshes needed a second try: " + note
+                return qv, qf, P_, T_
+            err = RuntimeError("no faces")
+        except Exception as e:                               # noqa: BLE001
+            err = e
+        if k == 1:                                           # the first failure: queue the retries
+            Pc, Tc = clean(Pw, Tw)
+            tries += [("the mesh cleaned (bad faces taken out)", Pc, Tc, vc, crease_deg, smooth, True),
+                      ("cleaned, no crease angle", Pc, Tc, vc, 0.0, smooth, True),
+                      ("cleaned, a few more faces", Pc, Tc, vc * 1.13, 0.0, max(1, smooth), False),
+                      ("cleaned, a few fewer faces", Pc, Tc, vc * 0.87, 0.0, max(1, smooth) + 1, False)]
+    raise RuntimeError(f"{err} (tried 5 ways; the Triangles method usually works on such meshes)")
+
+
 def remesh(P, T, method="quads", target=5000, crease_deg=0.0, smooth=2, outer_only=True, info=None):
     """New surface over P, T. method "quads": about target quads (Instant Meshes); "tris": target triangles.
     Returns (positions (V,3), triangles (F,3), polygon sizes or None) – sizes: 4 for a quad (two triangles,
@@ -178,20 +238,21 @@ def remesh(P, T, method="quads", target=5000, crease_deg=0.0, smooth=2, outer_on
         if not HAVE_QUADS:
             raise RuntimeError("Instant Meshes (pynanoinstantmeshes) is not installed – run install.bat")
         vc = max(8, int(round(target / QUADS_PER_VERTEX)))
-        with _quiet():
-            qv, qf = _pim.remesh(Pw.astype(np.float32), Tw.astype(np.uint32), vc,
-                                 creaseAngle=float(crease_deg), smooth_iter=int(smooth), deterministic=True)
-        qv = np.asarray(qv, np.float64)
-        qf = np.asarray(qf, np.int64)
+        qv, qf, Pw, Tw = _quads(Pw, Tw, vc, crease_deg, smooth, info)
         if len(qf) and abs(len(qf) - target) > 0.15 * target:   # one correction: the ratio varies by shape
             vc = max(8, int(round(vc * target / len(qf))))
-            with _quiet():
-                qv, qf = _pim.remesh(Pw.astype(np.float32), Tw.astype(np.uint32), vc,
-                                     creaseAngle=float(crease_deg), smooth_iter=int(smooth), deterministic=True)
-            qv = np.asarray(qv, np.float64)
-            qf = np.asarray(qf, np.int64)
+            try:
+                qv2, qf2, Pw, Tw = _quads(Pw, Tw, vc, crease_deg, smooth, info)
+                if len(qf2):
+                    qv, qf = qv2, qf2
+            except RuntimeError:
+                pass                                         # keep the first result
         if not len(qf):
             raise RuntimeError("Instant Meshes made no faces – try more faces or the Triangles method")
+        if info is not None:                                 # open edges: holes in the new surface
+            E = np.sort(np.concatenate([qf[:, [j, (j + 1) % 4]] for j in range(4)]), 1)
+            _u, c = np.unique(E, axis=0, return_counts=True)
+            info["open_edges"], info["edges"] = int((c == 1).sum()), int(len(c))
         qf = _orient_outward(qv, qf)
         fq, ft = fill_holes(qf)
         qf = np.concatenate([qf, fq]) if len(fq) else qf

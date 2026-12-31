@@ -35,7 +35,7 @@ import gizmo
 import anim3d
 
 APP_NAME = "EXR View"
-VERSION = "2.61.3"
+VERSION = "2.71.0"
 
 IMG_PATTERNS = " ".join("*" + x for x in sorted(core.IMAGE_EXTS)) + " *.EXR"
 VIDEO_PATTERNS = " ".join("*" + x for x in sorted(core.VIDEO_EXTS))
@@ -138,6 +138,161 @@ void main() {
 
 # 360 view: every screen pixel is a view ray; the equirectangular frame is
 # sampled by longitude/latitude (we stand in the centre of the sphere).
+# Compose layers on the GPU: the base and each layer into a float buffer, in linear light, premultiplied
+VERT_COMP = """
+#version 120
+varying vec2 uv;
+void main() { uv = gl_MultiTexCoord0.xy; gl_Position = gl_Vertex; }
+"""
+FRAG_COMP = """
+#version 120
+uniform sampler2D acc;
+uniform sampler2D lay;
+uniform int stage;        // 0 = the base, 1 = a layer over it, 2 = back to display colour
+uniform int nch;
+uniform int lin;          // 1 = the picture is linear already (EXR), 0 = display colour (PNG, video …)
+uniform int alphaMode;    // 0 as stored, 1 straight (premultiply), 2 ignore
+uniform int blend;        // index in compose.BLENDS
+uniform float opacity;
+uniform int showBase;
+uniform vec4 rect;        // the layer on the canvas (x0, y0, x1, y1 in texture coordinates)
+uniform vec3 aGain;       // adjustment layer: exposure × temperature × tint
+uniform mat3 aMat;        //   saturation and hue
+uniform float aGamma;
+uniform float aCon;
+uniform float aOff;
+uniform int lAdj;         // 1: the layer's own colour adjustment (the a* uniforms) before blending
+varying vec2 uv;
+vec3 s2l(vec3 c) { return mix(c / 12.92, pow((max(c, 0.0) + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+vec3 l2s(vec3 c) { c = max(c, 0.0); return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
+float lum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
+vec3 clipColor(vec3 c) {
+    float l = lum(c); float n = min(c.r, min(c.g, c.b)); float x = max(c.r, max(c.g, c.b));
+    if (n < 0.0) c = l + (c - l) * l / max(l - n, 0.000001);
+    if (x > 1.0) c = l + (c - l) * (1.0 - l) / max(x - l, 0.000001);
+    return c;
+}
+vec3 setLum(vec3 c, float l) { return clipColor(c + (l - lum(c))); }
+float sat(vec3 c) { return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)); }
+vec3 setSat(vec3 c, float s) {
+    float mx = max(c.r, max(c.g, c.b)); float mn = min(c.r, min(c.g, c.b)); float r = mx - mn;
+    return r > 0.000001 ? (c - mn) * s / r : vec3(0.0);
+}
+float dodge(float b, float s) { return b <= 0.0 ? 0.0 : (s >= 1.0 ? 1.0 : min(1.0, b / (1.0 - s))); }
+float burn(float b, float s) { return b >= 1.0 ? 1.0 : (s <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0 - b) / s)); }
+float softL(float b, float s) {
+    float d = b <= 0.25 ? ((16.0 * b - 12.0) * b + 4.0) * b : sqrt(max(b, 0.0));
+    return s <= 0.5 ? b - (1.0 - 2.0 * s) * b * (1.0 - b) : b + (2.0 * s - 1.0) * (d - b);
+}
+float hardL(float b, float s) { return s <= 0.5 ? b * 2.0 * s : b + (2.0 * s - 1.0) - b * (2.0 * s - 1.0); }
+float vivid(float b, float s) { return s <= 0.5 ? burn(b, 2.0 * s) : dodge(b, 2.0 * (s - 0.5)); }
+float pinL(float b, float s) { return s <= 0.5 ? min(b, 2.0 * s) : max(b, 2.0 * s - 1.0); }
+// the mode numbers follow compose.BLENDS
+vec3 blendFn(int m, vec3 b, vec3 s) {
+    if (m == 1) return min(b, s);
+    if (m == 2) return b * s;
+    if (m == 3) return vec3(burn(b.r, s.r), burn(b.g, s.g), burn(b.b, s.b));
+    if (m == 4) return max(b + s - 1.0, 0.0);
+    if (m == 5) return lum(s) < lum(b) ? s : b;
+    if (m == 7) return max(b, s);
+    if (m == 8) return b + s - b * s;
+    if (m == 9) return vec3(dodge(b.r, s.r), dodge(b.g, s.g), dodge(b.b, s.b));
+    if (m == 10) return lum(s) > lum(b) ? s : b;
+    if (m == 11) return vec3(hardL(s.r, b.r), hardL(s.g, b.g), hardL(s.b, b.b));
+    if (m == 12) return vec3(softL(b.r, s.r), softL(b.g, s.g), softL(b.b, s.b));
+    if (m == 13) return vec3(hardL(b.r, s.r), hardL(b.g, s.g), hardL(b.b, s.b));
+    if (m == 14) return max(b + 2.0 * s - 1.0, 0.0);
+    if (m == 15) return vec3(vivid(b.r, s.r), vivid(b.g, s.g), vivid(b.b, s.b));
+    if (m == 16) return vec3(pinL(b.r, s.r), pinL(b.g, s.g), pinL(b.b, s.b));
+    if (m == 17) return step(1.0, b + s);
+    if (m == 18) return abs(b - s);
+    if (m == 19) return b + s - 2.0 * b * s;
+    if (m == 20) return max(b - s, 0.0);
+    if (m == 21) return b / max(s, 0.0001);
+    if (m == 22) return setLum(setSat(s, sat(b)), lum(b));
+    if (m == 23) return setLum(setSat(b, sat(s)), lum(b));
+    if (m == 24) return setLum(s, lum(b));
+    if (m == 25) return setLum(b, lum(s));
+    return s;
+}
+vec3 adjustColor(vec3 c) {
+    c = aMat * (c * aGain);
+    if (aGamma != 1.0) c = sign(c) * pow(abs(c), vec3(1.0 / max(aGamma, 0.01)));
+    if (aCon != 0.0) {
+        float f = aCon < 0.0 ? 1.0 + aCon : 1.0 / max(1.0 - aCon * 0.98, 0.02);
+        vec3 pc = 0.18 * pow(max(c, 0.0) / 0.18, vec3(f));
+        c = mix(c, pc, step(0.0, c));
+    }
+    return c + aOff;
+}
+vec4 fetch(vec2 p) {
+    vec4 v = texture2D(lay, p);
+    if (nch == 1) return vec4(v.rrr, 1.0);
+    if (nch == 2) return vec4(v.rrr, v.g);
+    if (nch == 3) return vec4(v.rgb, 1.0);
+    return v;
+}
+vec4 toLin(vec4 c) {
+    if (lin == 1) return c;
+    if (c.a >= 0.9999) return vec4(s2l(c.rgb), c.a);
+    if (c.a <= 0.000001) return vec4(0.0, 0.0, 0.0, c.a);
+    return vec4(s2l(c.rgb / c.a) * c.a, c.a);
+}
+void main() {
+    if (stage == 0) {
+        vec4 c = toLin(fetch(uv));
+        gl_FragColor = showBase == 1 ? c : vec4(0.0);
+        return;
+    }
+    vec4 o = texture2D(acc, uv);
+    if (stage == 3) {                                   // an adjustment layer over everything below
+        vec3 c = adjustColor(o.a > 0.000001 ? o.rgb / o.a : vec3(0.0));
+        gl_FragColor = vec4(o.rgb * (1.0 - opacity) + c * o.a * opacity, o.a);
+        return;
+    }
+    if (stage == 2) {
+        if (o.a >= 0.9999) gl_FragColor = vec4(l2s(o.rgb), o.a);
+        else if (o.a <= 0.000001) gl_FragColor = vec4(0.0, 0.0, 0.0, o.a);
+        else gl_FragColor = vec4(l2s(o.rgb / o.a) * o.a, o.a);
+        return;
+    }
+    vec2 q = (uv - rect.xy) / (rect.zw - rect.xy);
+    vec4 L = vec4(0.0);
+    if (q.x >= 0.0 && q.x <= 1.0 && q.y >= 0.0 && q.y <= 1.0) {
+        L = fetch(q);
+        if (alphaMode == 1) L.rgb *= L.a;
+        if (alphaMode == 2) L.a = 1.0;
+        L = toLin(L);
+        if (lAdj == 1 && L.a > 0.000001) L.rgb = adjustColor(L.rgb / L.a) * L.a;
+    }
+    float a = L.a * opacity;
+    if (blend == 6) { o.rgb += L.rgb * opacity; o.a += a * (1.0 - o.a); }          // Add
+    else if (blend == 26) { o *= 1.0 - opacity + opacity * L.a; }                   // Stencil Alpha
+    else if (blend == 27) { o *= 1.0 - a; }                                         // Silhouette Alpha
+    else if (blend == 0) { o.rgb = L.rgb * opacity + o.rgb * (1.0 - a); o.a = a + o.a * (1.0 - a); }
+    else {
+        float ab = o.a;
+        vec3 cb = ab > 0.000001 ? o.rgb / ab : vec3(0.0);
+        vec3 cs = L.a > 0.000001 ? L.rgb / L.a : vec3(0.0);
+        o.rgb = cs * a * (1.0 - ab) + cb * ab * (1.0 - a) + a * ab * blendFn(blend, cb, cs);
+        o.a = a + ab * (1.0 - a);
+    }
+    o.a = clamp(o.a, 0.0, 1.0);
+    gl_FragColor = o;
+}
+"""
+
+
+class _CompFD:
+    """What the display pass needs to know about the composed picture (it lives on the GPU only)."""
+    def __init__(self, base, w, h):
+        self.pixels = base.pixels                      # for the checks and the pixel readout (the base)
+        self.width, self.height, self.nch = w, h, 4
+        self.full_width, self.full_height = base.full_width, base.full_height
+        self.channel_names = ["R", "G", "B", "A"]
+        self.error = None
+
+
 VERT_PANO = VERT.replace("#version 120", "#version 130")
 
 FRAG_PANO = "#version 130\n" + FRAG_HEAD + """
@@ -246,6 +401,9 @@ class Viewer(QOpenGLWidget):
     bg3d = (0.20, 0.205, 0.22)                           # 3D background (Settings in 3D)
     modelClicked = QtCore.Signal(float, float, bool)      # physical pixels, Ctrl held
     wipeMoved = QtCore.Signal(float)
+    compFailed = QtCore.Signal(str)      # Compose on the GPU gave up (out of graphics memory …): CPU instead
+    compNote = QtCore.Signal(str)        # Compose: e.g. the layers shown at ½ (not enough graphics memory)
+    glReady = QtCore.Signal()            # the graphics context is set up (Compose can move to the GPU)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -259,6 +417,17 @@ class Viewer(QOpenGLWidget):
         self.frame = None          # FrameData currently on GPU (or to upload)
         self.dirty = False
         # A|B compare: the second image and how the two are shown
+        self.comp = None           # Compose on the GPU: {"layers": [...], "base_linear", "show_base"} or None
+        self.comp_dirty = True
+        self.prog_comp = None
+        self.comp_fbo = None
+        self.comp_tex = [None, None]
+        self.comp_size = None
+        self.comp_result = None    # (texture, _CompFD) of the last composition
+        self.layer_tex = {}        # layer key -> [texture, shape, FrameData uploaded]
+        self.layer_step = 1        # layers shown at 1/step when the graphics memory is short
+        self.layer_mover = None    # Compose ▸ Move on the view: drags the selected layer (press / move / release / paint)
+        self.comp_note = ""
         self.frame_b = None
         self.tex_b = None
         self.tex_b_shape = None
@@ -340,10 +509,19 @@ class Viewer(QOpenGLWidget):
         first = self.frame is None
         self.frame = fd
         self.dirty = True
+        self.comp_dirty = True
         self.hint.hide()
         if (first or self.fit_mode) and not self.pano:
             self.fit()
         self.update()
+
+    def set_compose(self, spec):
+        self.comp = spec
+        self.comp_dirty = True
+        self.update()
+
+    def gpu_compose_ok(self):
+        return self.prog_comp is not None
 
     def set_frame_b(self, fd):
         first = self.frame_b is None
@@ -567,6 +745,19 @@ class Viewer(QOpenGLWidget):
         except Exception as e:   # very old GPU/driver: 360 view not available
             self.prog_pano = None
             self.pano_error = str(e)
+        try:                                       # Compose on the GPU (old drivers: on the CPU instead)
+            pc = GL.glCreateProgram()
+            GL.glAttachShader(pc, _compile(VERT_COMP, GL.GL_VERTEX_SHADER))
+            GL.glAttachShader(pc, _compile(FRAG_COMP, GL.GL_FRAGMENT_SHADER))
+            GL.glLinkProgram(pc)
+            if not GL.glGetProgramiv(pc, GL.GL_LINK_STATUS):
+                raise RuntimeError(GL.glGetProgramInfoLog(pc).decode(errors="replace"))
+            self.comp_fbo = GL.glGenFramebuffers(1)
+            self.prog_comp = pc
+            QtCore.QTimer.singleShot(0, self.glReady.emit)     # after this setup, not inside it
+        except Exception as e:                     # noqa: BLE001
+            self.prog_comp = None
+            self.comp_error = str(e)
         try:
             self.r3d.init_gl()
         except Exception as ex:
@@ -714,6 +905,14 @@ class Viewer(QOpenGLWidget):
         if self.b_missing and mode == "diff":
             mode = "off"                   # nothing to subtract: show A with the warning
         A = (self.tex, self.frame)
+        if self.comp is not None and self.prog_comp is not None:
+            try:
+                res = self._composite()
+            except Exception as e:                       # noqa: BLE001 - a GL error: compose on the CPU
+                self._comp_give_up(str(e))
+                res = None
+            if res is not None:
+                A = res
         B = (self.tex_b, fb)
         if mode == "off":
             passes = [(B if (self.show_b and fb is not None) else A, None, None, False)]
@@ -752,6 +951,12 @@ class Viewer(QOpenGLWidget):
         self._paint_meta_fields()
         self._paint_burn_preview()
         self._paint_notes()
+        if self.layer_mover is not None and self.model is None and not pano:
+            pm = QtGui.QPainter(self)
+            try:
+                self.layer_mover.paint(pm)
+            finally:
+                pm.end()
         ann = self._ann()
         if ann is not None and not pano and self.model is None:
             pa = QtGui.QPainter(self)
@@ -1496,6 +1701,290 @@ class Viewer(QOpenGLWidget):
         ov.save()
         self.update()
 
+    # ---- Compose on the GPU ----
+    def _upload_layer(self, key, fd):
+        ent = self.layer_tex.get(key)
+        if ent is None:
+            ent = self.layer_tex[key] = [GL.glGenTextures(1), None, None]
+        if ent[2] is fd:
+            return ent[0]
+        px = fd.pixels
+        h, w, n = px.shape
+        fmt = {1: GL.GL_RED, 2: GL.GL_RG, 3: GL.GL_RGB, 4: GL.GL_RGBA}[n]
+        ifmt = {1: GL.GL_R16F, 2: GL.GL_RG16F, 3: GL.GL_RGB16F, 4: GL.GL_RGBA16F}[n]
+        GL.glActiveTexture(GL.GL_TEXTURE1)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, ent[0])
+        GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+        ptr = ctypes.c_void_p(np.ascontiguousarray(px).ctypes.data)
+        if ent[1] != (w, h, n):
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, ifmt, w, h, 0, fmt, GL.GL_HALF_FLOAT, ptr)
+            ent[1] = (w, h, n)
+        else:
+            GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, w, h, fmt, GL.GL_HALF_FLOAT, ptr)
+        for p_, v_ in ((GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR), (GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR),
+                       (GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE), (GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)):
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, p_, v_)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        ent[2] = fd
+        return ent[0]
+
+    def _vram_free(self):
+        """Free graphics memory in bytes (NVIDIA / AMD tell it), or None when the driver does not say."""
+        for enum, kind in ((0x9049, "nv"), (0x87FC, "ati")):   # GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX,
+            try:                                                  # TEXTURE_FREE_MEMORY_ATI
+                v = GL.glGetIntegerv(enum)
+                while GL.glGetError() != GL.GL_NO_ERROR:
+                    pass
+                v = int(np.ravel(v)[0])
+                if v > 0:
+                    return v * 1024                              # both report kilobytes
+            except Exception:                                    # noqa: BLE001
+                while GL.glGetError() != GL.GL_NO_ERROR:
+                    pass
+        return None
+
+    def _layer_bytes(self, items, step):
+        n = 0
+        for it, fd in items:
+            h, w, c = fd.pixels.shape
+            n += (h // step) * (w // step) * c * 2
+        return n
+
+    def _shrink(self, fd, step):
+        """The layer at 1/step (for the view only) – kept per frame so it is made once."""
+        if step == 1:
+            return fd
+        cache = getattr(fd, "_small", None)
+        if cache is not None and cache[0] == step:
+            return cache[1]
+        px = fd.pixels
+        try:
+            import cv2
+            sm = cv2.resize(px.astype(np.float32), (max(1, px.shape[1] // step), max(1, px.shape[0] // step)),
+                            interpolation=cv2.INTER_AREA).astype(np.float16)
+            if sm.ndim == 2:
+                sm = sm[..., None]
+        except Exception:                                        # noqa: BLE001
+            sm = np.ascontiguousarray(px[::step, ::step])
+        import core
+        out = core.FrameData()
+        out.pixels = np.ascontiguousarray(sm)
+        out.height, out.width, out.nch = out.pixels.shape
+        out.full_width, out.full_height = fd.full_width, fd.full_height
+        out.channel_names = fd.channel_names
+        try:
+            fd._small = (step, out)
+        except Exception:                                        # noqa: BLE001
+            pass
+        return out
+
+    def _comp_targets(self, w, h):
+        if self.comp_size == (w, h) and self.comp_tex[0] is not None:
+            return
+        for k in range(2):
+            if self.comp_tex[k] is None:
+                self.comp_tex[k] = GL.glGenTextures(1)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self.comp_tex[k])
+            GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA16F, w, h, 0, GL.GL_RGBA, GL.GL_HALF_FLOAT, None)
+            for p_, v_ in ((GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR), (GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR),
+                           (GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE), (GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)):
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, p_, v_)
+        self.comp_size = (w, h)
+
+    def _comp_give_up(self, why):
+        """Free what Compose holds on the GPU and let the main window compose on the CPU instead."""
+        try:
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.defaultFramebufferObject())
+            GL.glUseProgram(0)
+            for e in self.layer_tex.values():
+                GL.glDeleteTextures([e[0]])
+            self.layer_tex = {}
+            for k in range(2):
+                if self.comp_tex[k] is not None:
+                    GL.glDeleteTextures([self.comp_tex[k]])
+                    self.comp_tex[k] = None
+            self.comp_size = None
+            dpr = self._dpr()
+            GL.glViewport(0, 0, int(self.width() * dpr), int(self.height() * dpr))
+            GL.glActiveTexture(GL.GL_TEXTURE0)
+            while GL.glGetError() != GL.GL_NO_ERROR:
+                pass
+        except Exception:                                        # noqa: BLE001
+            pass
+        self.comp = None
+        self.comp_result = None
+        QtCore.QTimer.singleShot(0, lambda: self.compFailed.emit(why))
+
+    def _composite(self):
+        """The base (already uploaded) and the layers into a float texture; (texture, fd) for the display pass."""
+        base = self.frame
+        spec = self.comp
+        if base is None or base.pixels is None or not spec:
+            return None
+        if not self.comp_dirty and self.comp_result is not None:
+            return self.comp_result
+        w, h = base.width, base.height
+        self._comp_targets(w, h)
+        # the layers that have a picture now (the others are skipped until their frame is loaded)
+        ready = [(it, it["fd"]) for it in spec.get("layers", [])
+                 if it.get("adjust") is None and it.get("fd") is not None and it["fd"].pixels is not None]
+        # graphics memory: will the layers fit? (what we hold now is given back first, so it counts as free)
+        step = 1
+        free = self._vram_free()
+        if free is not None:
+            held = sum((e[1][0] * e[1][1] * e[1][2] * 2) for e in self.layer_tex.values() if e[1])
+            room = (free + held) * 0.8 - w * h * 8 * 3          # the two buffers and their mip chain
+            while step < 8 and self._layer_bytes(ready, step) > room:
+                step *= 2
+        note = f"Layers shown at 1/{step} – not enough graphics memory (Export is full size)" if step > 1 else ""
+        if step != self.layer_step or note != self.comp_note:
+            self.layer_step, self.comp_note = step, note
+            for e in self.layer_tex.values():
+                e[2] = None                                      # upload again at the new size
+            self.compNote.emit(note)
+        live = []
+        try:
+            for it in spec.get("layers", []):                   # in order; adjustments have no picture
+                if it.get("adjust") is not None:
+                    live.append((it, None, None))
+                    continue
+                fd = it.get("fd")
+                if fd is None or fd.pixels is None:
+                    continue
+                fd2 = self._shrink(fd, step)
+                live.append((it, self._upload_layer(it["key"], fd2), fd2))
+            if GL.glGetError() == GL.GL_OUT_OF_MEMORY:
+                raise MemoryError("out of graphics memory")
+        except Exception as e:                                   # noqa: BLE001
+            self._comp_give_up(f"{e}")
+            return None
+        for k in list(self.layer_tex):                     # textures of layers no longer there
+            if k not in {it["key"] for it in spec.get("layers", [])}:
+                GL.glDeleteTextures([self.layer_tex.pop(k)[0]])
+        p = self.prog_comp
+        GL.glUseProgram(p)
+        loc = lambda n: GL.glGetUniformLocation(p, n)
+        GL.glUniform1i(loc("acc"), 0)
+        GL.glUniform1i(loc("lay"), 1)
+        GL.glDisable(GL.GL_BLEND)
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.comp_fbo)
+        GL.glViewport(0, 0, w, h)
+        src, dst = 0, 1
+
+        def draw_into(k):
+            GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D,
+                                      self.comp_tex[k], 0)
+            if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
+                raise RuntimeError("the graphics card cannot draw into a float buffer")
+            GL.glBegin(GL.GL_QUADS)
+            GL.glTexCoord2f(0, 0); GL.glVertex2f(-1, -1)
+            GL.glTexCoord2f(1, 0); GL.glVertex2f(1, -1)
+            GL.glTexCoord2f(1, 1); GL.glVertex2f(1, 1)
+            GL.glTexCoord2f(0, 1); GL.glVertex2f(-1, 1)
+            GL.glEnd()
+
+        # 0: the base, made linear
+        GL.glActiveTexture(GL.GL_TEXTURE1)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self.tex)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+        GL.glUniform1i(loc("stage"), 0)
+        GL.glUniform1i(loc("nch"), base.nch)
+        GL.glUniform1i(loc("lin"), 1 if spec.get("base_linear", True) else 0)
+        GL.glUniform1i(loc("showBase"), 1 if spec.get("show_base", True) else 0)
+        draw_into(src)
+        ba = spec.get("base_adjust")
+        if ba and spec.get("show_base", True):                 # the base's own colour (an adjustment on it alone)
+            import compose as _cmp
+            gain, M, g_, con, off = _cmp.adjust_params(ba)
+            GL.glActiveTexture(GL.GL_TEXTURE0)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self.comp_tex[src])
+            GL.glUniform1i(loc("stage"), 3)
+            GL.glUniform1f(loc("opacity"), 1.0)
+            GL.glUniform3f(loc("aGain"), *[float(v) for v in gain])
+            GL.glUniformMatrix3fv(loc("aMat"), 1, GL.GL_TRUE, np.ascontiguousarray(M, np.float32))
+            GL.glUniform1f(loc("aGamma"), g_)
+            GL.glUniform1f(loc("aCon"), con)
+            GL.glUniform1f(loc("aOff"), off)
+            draw_into(dst)
+            src, dst = dst, src
+        # 1: each layer over what is there
+        bw, bh = max(1, base.full_width), max(1, base.full_height)
+        for it, tex, fd in live:
+            GL.glActiveTexture(GL.GL_TEXTURE0)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self.comp_tex[src])
+            if tex is None:                                    # an adjustment layer
+                import compose as _cmp
+                gain, M, g_, con, off = _cmp.adjust_params(it["adjust"])
+                GL.glUniform1i(loc("stage"), 3)
+                GL.glUniform1f(loc("opacity"), float(it.get("opacity", 1.0)))
+                GL.glUniform3f(loc("aGain"), *[float(v) for v in gain])
+                GL.glUniformMatrix3fv(loc("aMat"), 1, GL.GL_TRUE, np.ascontiguousarray(M, np.float32))
+                GL.glUniform1f(loc("aGamma"), g_)
+                GL.glUniform1f(loc("aCon"), con)
+                GL.glUniform1f(loc("aOff"), off)
+                draw_into(dst)
+                src, dst = dst, src
+                continue
+            GL.glActiveTexture(GL.GL_TEXTURE1)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
+            import compose as _cmp
+            x0, y0, x1, y1 = _cmp.layer_rect(it.get("size", "fit"), it.get("scale", 1.0), it.get("pos", (0, 0)),
+                                             bw, bh, fd.full_width, fd.full_height)
+            fw, fh = x1 - x0, y1 - y0
+            if abs(fw * w - round(fw * w)) < 0.01 and abs(fh * h - round(fh * h)) < 0.01:
+                x0, y0 = round(x0 * w) / w, round(y0 * h) / h          # on whole pixels, like Export
+            # one layer pixel on one canvas pixel: take it as it is (no blur of hard edges), else smooth
+            one = abs(fw * w - fd.width) < 0.5 and abs(fh * h - fd.height) < 0.5
+            flt = GL.GL_NEAREST if one else GL.GL_LINEAR
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, flt)
+            GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, flt)
+            la = it.get("ladj")
+            GL.glUniform1i(loc("lAdj"), 1 if la else 0)
+            if la:
+                import compose as _cmp
+                gain, M, g_, con, off = _cmp.adjust_params(la)
+                GL.glUniform3f(loc("aGain"), *[float(v) for v in gain])
+                GL.glUniformMatrix3fv(loc("aMat"), 1, GL.GL_TRUE, np.ascontiguousarray(M, np.float32))
+                GL.glUniform1f(loc("aGamma"), g_)
+                GL.glUniform1f(loc("aCon"), con)
+                GL.glUniform1f(loc("aOff"), off)
+            GL.glUniform1i(loc("stage"), 1)
+            GL.glUniform1i(loc("nch"), fd.nch)
+            GL.glUniform1i(loc("lin"), 1 if it.get("linear") else 0)
+            GL.glUniform1i(loc("alphaMode"), {"straight": 1, "ignore": 2}.get(it.get("alpha"), 0))
+            import compose as _cmp
+            bn = it.get("blend")
+            GL.glUniform1i(loc("blend"), _cmp.BLENDS.index(bn) if bn in _cmp.BLENDS else 0)
+            GL.glUniform1f(loc("opacity"), float(it.get("opacity", 1.0)))
+            GL.glUniform4f(loc("rect"), x0, y0, x0 + fw, y0 + fh)
+            draw_into(dst)
+            src, dst = dst, src
+        # 2: back to the base's display colour (the view settings expect what the base is)
+        if not spec.get("base_linear", True):
+            GL.glActiveTexture(GL.GL_TEXTURE0)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self.comp_tex[src])
+            GL.glUniform1i(loc("stage"), 2)
+            draw_into(dst)
+            src, dst = dst, src
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self.defaultFramebufferObject())
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self.comp_tex[src])
+        GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+        err = GL.glGetError()
+        if err == GL.GL_OUT_OF_MEMORY:
+            GL.glUseProgram(0)
+            dpr = self._dpr()
+            GL.glViewport(0, 0, int(self.width() * dpr), int(self.height() * dpr))
+            self._comp_give_up("out of graphics memory")
+            return None
+        dpr = self._dpr()
+        GL.glViewport(0, 0, int(self.width() * dpr), int(self.height() * dpr))
+        GL.glUseProgram(0)
+        self.comp_result = (self.comp_tex[src], _CompFD(base, w, h))
+        self.comp_dirty = False
+        return self.comp_result
+
     def _draw_pass(self, tex, fd, pano, diff, vp, x, y, w, h, W, H, side=0):
         GL.glActiveTexture(GL.GL_TEXTURE0)
         GL.glBindTexture(GL.GL_TEXTURE_2D, tex)
@@ -1812,6 +2301,8 @@ class Viewer(QOpenGLWidget):
     def mousePressEvent(self, e):
         if self.crop_press(e):                             # drawing / editing the view crop
             return
+        if self.layer_mover is not None and self.model is None and self.layer_mover.press(e):
+            return
         alt = bool(e.modifiers() & QtCore.Qt.AltModifier)
         mx, my = e.position().x(), e.position().y()
         ov = self.overlays
@@ -1932,6 +2423,8 @@ class Viewer(QOpenGLWidget):
 
     def mouseMoveEvent(self, e):
         if self.crop_move(e):
+            return
+        if self.layer_mover is not None and self.model is None and self.layer_mover.move(e):
             return
         if getattr(self, "anim_scrub", None) is not None:
             ab = self.window().anim_bar
@@ -2200,6 +2693,8 @@ class Viewer(QOpenGLWidget):
     def mouseReleaseEvent(self, e):
         if self.crop_release(e):
             return
+        if self.layer_mover is not None and self.model is None and self.layer_mover.release(e):
+            return
         if getattr(self, "anim_scrub", None) is not None:
             self.anim_scrub = None
             return
@@ -2431,9 +2926,80 @@ class Timeline(QtWidgets.QWidget):
         self.setCursor(QtCore.Qt.PointingHandCursor)
 
     WAVE_H = 26
+    seconds = False               # all timelines: ticks and labels in seconds (else frames); right-click to switch
+    fps = 30.0
 
     def sizeHint(self):
         return QtCore.QSize(400, 36 + (self.WAVE_H if self.wave is not None else 0))
+
+    def time_text(self, idx):
+        """Seconds of frame index idx from the start: 4.5 s, 1:02.5 (with the frame number when asked)."""
+        t = idx / max(1e-6, self.fps)
+        if t < 60:
+            return f"{t:.1f} s"
+        mnt = int(t // 60)
+        return f"{mnt}:{t - mnt * 60:04.1f}"
+
+    def _paint_ticks(self, p, track):
+        """Small marks every 10 frames, brighter every 100 – or every 10 s, brighter every minute (seconds)."""
+        n = self.n
+        if n < 2:
+            return
+        px_per = track.width() / n
+        if self.seconds:
+            f = max(1e-6, self.fps)
+            choices = [(f, f * 10), (f * 10, f * 60), (f * 60, f * 600), (f * 600, f * 3600)]
+        else:
+            choices = [(1, 10), (10, 100), (100, 1000), (1000, 10000), (10000, 100000)]
+        minor, major = choices[-1]
+        for mi, ma in choices:
+            if mi * px_per >= 5:
+                minor, major = mi, ma
+                break
+        small = QtGui.QPen(QtGui.QColor(230, 230, 235, 90), 1)
+        big = QtGui.QPen(QtGui.QColor(255, 255, 255, 170), 1)
+        labels, minors = [], []
+        # frames: on round frame numbers (100, 200 … even when the shot starts at 1001); seconds: from the start
+        f0 = int(self.frames[0]) if (self.frames and not self.seconds) else 0
+        pos = (-f0) % minor if not self.seconds else minor
+        if pos == 0:
+            pos = minor
+        while pos < n:
+            x = track.left() + track.width() * (pos + (0.5 if not self.seconds else 0)) / n
+            v = f0 + pos
+            is_big = abs(v / major - round(v / major)) < 1e-6
+            if is_big:
+                p.setPen(big)
+                p.drawLine(QtCore.QPointF(x, track.top()), QtCore.QPointF(x, track.bottom()))
+                labels.append((x, pos))
+            else:
+                p.setPen(small)
+                p.drawLine(QtCore.QPointF(x, track.bottom() - 4), QtCore.QPointF(x, track.bottom()))
+                minors.append((x, pos))
+            pos += minor
+        return labels or minors                         # a short shot: its small marks get the numbers
+
+    def _paint_tick_labels(self, p, labels, x_cur, m):
+        if not labels:
+            return
+        f = p.font()
+        f.setPointSizeF(7.5)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        p.setPen(QtGui.QColor(115, 115, 120))
+        last = -1e9
+        for x, pos in labels:
+            if self.seconds:
+                t = pos / max(1e-6, self.fps)
+                txt = f"{int(t // 60)}:{int(round(t % 60)):02d}" if t >= 60 else f"{int(round(t))} s"
+            else:
+                txt = str(self.frames[int(round(pos))] if int(round(pos)) < len(self.frames) else int(pos))
+            tw = fm.horizontalAdvance(txt)
+            if x - tw / 2 < last + 8 or abs(x - x_cur) < 55 or x - tw / 2 < m + 45 or \
+                    x + tw / 2 > self.width() - m - 45:
+                continue
+            p.drawText(QtCore.QRectF(x - tw / 2 - 2, 19, tw + 4, 14), QtCore.Qt.AlignHCenter, txt)
+            last = x + tw / 2
 
     def set_wave(self, wave):
         had = self.wave is not None
@@ -2554,6 +3120,7 @@ class Timeline(QtWidgets.QWidget):
                     p.drawLine(QtCore.QPointF(xx, track.top() - 4), QtCore.QPointF(xx, track.bottom() + 4))
                     p.drawLine(QtCore.QPointF(xx, track.top() - 4), QtCore.QPointF(xx + 5 * s, track.top() - 4))
                     p.drawLine(QtCore.QPointF(xx, track.bottom() + 4), QtCore.QPointF(xx + 5 * s, track.bottom() + 4))
+        tick_labels = self._paint_ticks(p, track)
         if self.wave is not None:
             self._paint_wave(p, track)
         # notes: a small yellow note under the track (grey when all its notes are done)
@@ -2622,11 +3189,17 @@ class Timeline(QtWidgets.QWidget):
         p.setFont(f)
         x = track.left() + track.width() * (self.cur + 0.5) / self.n
         if self.frames:
+            if not self.markers:
+                self._paint_tick_labels(p, tick_labels, x, m)
+                f.setPointSizeF(8.5)
+                p.setFont(f)
+                p.setPen(QtGui.QColor(150, 150, 150))
+            first = "0 s" if self.seconds else str(self.frames[0])
+            last = self.time_text(self.n) if self.seconds else str(self.frames[-1])
             if x - m > 70:
-                p.drawText(QtCore.QRectF(m, 18, 100, 16), QtCore.Qt.AlignLeft, str(self.frames[0]))
+                p.drawText(QtCore.QRectF(m, 18, 100, 16), QtCore.Qt.AlignLeft, first)
             if self.width() - m - x > 70:
-                p.drawText(QtCore.QRectF(self.width() - m - 100, 18, 100, 16), QtCore.Qt.AlignRight,
-                           str(self.frames[-1]))
+                p.drawText(QtCore.QRectF(self.width() - m - 100, 18, 100, 16), QtCore.Qt.AlignRight, last)
         # playhead
         p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255), 2))
         p.drawLine(QtCore.QPointF(x, 2), QtCore.QPointF(x, 20))
@@ -2634,12 +3207,13 @@ class Timeline(QtWidgets.QWidget):
             p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 200), 1))
             p.drawLine(QtCore.QPointF(x, 36), QtCore.QPointF(x, 36 + self.WAVE_H - 2))
         if self.frames:
-            txt = str(self.frames[self.cur])
-            if self.markers:
+            txt = (f"{self.time_text(self.cur)}  ·  {self.frames[self.cur]}" if self.seconds
+                   else str(self.frames[self.cur]))
+            if self.markers or self.seconds:
                 tw = p.fontMetrics().horizontalAdvance(txt) + 6
                 p.fillRect(QtCore.QRectF(x - tw / 2, 19, tw, 14), QtGui.QColor(34, 34, 36))
             p.setPen(QtGui.QColor(255, 255, 255))
-            p.drawText(QtCore.QRectF(x - 40, 18, 80, 16), QtCore.Qt.AlignHCenter, txt)
+            p.drawText(QtCore.QRectF(x - 70, 18, 140, 16), QtCore.Qt.AlignHCenter, txt)
 
     def _index_at(self, x):
         m = 8
@@ -2921,6 +3495,8 @@ class InfoPopup(QtWidgets.QFrame):
 class Bridge(QtCore.QObject):
     loaded = QtCore.Signal(int)
     loadedB = QtCore.Signal(int)                     # A|B compare: frame of the B sequence loaded
+    loadedL = QtCore.Signal(object, int)             # Compose: a frame of a layer loaded (layer key, index)
+    fullLayers = QtCore.Signal(object)               # Compose: the layers at full resolution (paused)
     audioReady = QtCore.Signal(object)               # a sound track finished decoding
     modelLoaded = QtCore.Signal(object, str, int)   # model or None, error text, request id
     verified = QtCore.Signal(int, str, int)          # frame index (-1 = done), error, job id
@@ -4084,6 +4660,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.viewer.r3d.overlay_cb = self.gizmo.paint
         self.viewer.r3d.length_text = self._length_text
         self.bridge.loadedB.connect(self.on_loaded_b)
+        self.bridge.loadedL.connect(self._on_loaded_layer)
+        self.bridge.fullLayers.connect(self._on_full_layers)
+        self.viewer.compFailed.connect(self._on_comp_failed)
+        self.viewer.glReady.connect(self._on_gl_ready)
+        self.viewer.compNote.connect(lambda t: self.statusBar().showMessage(t, 8000) if t else None)
+        self._full_layers = {}                            # layer key -> (frame index, full-resolution FrameData)
+        self._full_layers_want = None
+        self.layer_caches = {}                            # Compose on the GPU: layer key -> its FrameCache
         self.seq_b = None          # A|B compare: second sequence and its own RAM cache
         self.grade = gradelib.Grade()
         self.grade.from_json(self.settings.value("grade", ""))
@@ -4305,6 +4889,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cmp_menu.aboutToShow.connect(self._fill_compare_menu)
         self.btn_cmp.setMenu(self.cmp_menu)
         tb.addWidget(self.btn_cmp)
+        a = tb.addAction("Compose")
+        a.setToolTip("Compose layers: put sequences, videos or pictures over the open one (the base) – Normal, Add,\n"
+                     "Multiply, Screen, opacity, frame offset – in linear light; Export writes the composed frames.\n"
+                     "Also the colour: Look (over everything – the old Grade, Ctrl+G) and the base's own Colour.\n"
+                     "Coloured while layers or colour are on. Saved as .exrlayers")
+        a.setCheckable(True)
+        a.triggered.connect(lambda *_: self.show_layers())
+        self.act_layers = a
         tb.addSeparator()
 
         tb.addWidget(QtWidgets.QLabel(" View "))
@@ -4377,7 +4969,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sp_gamma.setToolTip("Extra gamma applied after the view transform (1.0 = no change)")
         self.sp_gamma.valueChanged.connect(self.apply_view_settings)
         tb.addWidget(self.sp_gamma)
-        self.act_grade = tb.addAction("Grade")
+        # Grade is no longer its own button: it lives in Compose as the Look (the action stays for Ctrl+G & co.)
+        self.act_grade = QtGui.QAction("Grade", self)
         self.act_grade.setToolTip("Colour adjust: temperature, tint, contrast, saturation, lift / gamma / gain\n"
                                   "(view, export, print; LUT and CDL). A click switches it off / on (Ctrl+G);\n"
                                   "the arrow: its settings. Nothing set yet: a click opens the settings.")
@@ -4485,7 +5078,7 @@ class MainWindow(QtWidgets.QMainWindow):
                "These are not compositing layers: EXR View shows and checks renders,\n"
                "the compositing stays in After Effects / Nuke.\n"
                "Greyed out when the file has only one layer (e.g. PNG, JPEG or a plain EXR).")
-        lb_layer = QtWidgets.QLabel(" Layer ")
+        lb_layer = QtWidgets.QLabel(" EXR layer ")
         lb_layer.setToolTip(tip)
         tb2.addWidget(lb_layer)
         self.cb_layer = QtWidgets.QComboBox()
@@ -4675,6 +5268,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sp_fps.setDecimals(2)
         self.sp_fps.setValue(float(self.settings.value("fps", 30)))
         self.sp_fps.valueChanged.connect(self._update_timer)
+        Timeline.fps = self.sp_fps.value()
+        Timeline.seconds = self.settings.value("tl_seconds", "false") in (True, "true")
+        self.sp_fps.valueChanged.connect(lambda v: (setattr(Timeline, "fps", float(v)), self.timeline.update()))
         h.addWidget(self.sp_fps)
         self.cb_step = QtWidgets.QComboBox()             # stepped playback (hand-drawn look)
         for label, v in (("Every frame", 0), ("On 2s", 2), ("On 3s", 3), ("12 fps look", -12), ("8 fps look", -8)):
@@ -4844,6 +5440,7 @@ class MainWindow(QtWidgets.QMainWindow):
         sc("Ctrl+Shift+W", lambda: self.auto_uv() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+J", lambda: self.bake_textures() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+T", lambda: self.show_turntable() if self.viewer.model is not None else None)
+        sc("Alt+R", lambda: self.toggle_retopo_compare() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+R", lambda: self.show_record() if self.viewer.model is not None else None)
         sc("Ctrl+Shift+U", lambda: self.toggle_perf())
         sc("Ctrl+Alt+/", self.purge_memory)               # as Purge All Memory in After Effects
@@ -4894,8 +5491,8 @@ class MainWindow(QtWidgets.QMainWindow):
         tab = QtGui.QShortcut(QtGui.QKeySequence("Tab"), self)  # this window only: dialogs keep their Tab
         tab.setContext(QtCore.Qt.WindowShortcut)
         tab.activated.connect(lambda: self.toggle_clean_view())
-        sc("Return", lambda: self.measure_finish() if self.viewer.model is not None else None)
-        sc("Enter", lambda: self.measure_finish() if self.viewer.model is not None else None)
+        sc("Return", self._enter_key)
+        sc("Enter", self._enter_key)
         sc("Backspace", lambda: self.measure_back() if self.viewer.model is not None else None)
         sc("Ctrl+C", lambda: self.measure_copy() if self.viewer.model is not None else None)
         sc("D", lambda: self.viewer.model is not None and self.cb_disp3d.setCurrentIndex(
@@ -4972,8 +5569,8 @@ class MainWindow(QtWidgets.QMainWindow):
                                     "or (with View = OCIO) B's own OCIO input space")
         self.cb_b_colour.activated.connect(lambda _: self.set_b_colour(self.cb_b_colour.currentData()))
         tb.addWidget(self.cb_b_colour)
-        self.ck_b_grade = QtWidgets.QCheckBox("Grade on B")
-        self.ck_b_grade.setToolTip("Apply the colour adjust (Grade) to B too")
+        self.ck_b_grade = QtWidgets.QCheckBox("Look on B")
+        self.ck_b_grade.setToolTip("Apply the Look (Compose ▸ Look: the colour over the whole picture) to B too")
         self.ck_b_grade.toggled.connect(self._b_grade_toggled)
         tb.addWidget(self.ck_b_grade)
         self.ck_b_names = QtWidgets.QCheckBox("Names")
@@ -5200,6 +5797,7 @@ class MainWindow(QtWidgets.QMainWindow):
         a = tb.addAction("Fit")
         a.setToolTip("Frame the model (F or double-click); Ctrl+F frames only the selected objects")
         a.triggered.connect(self.viewer.fit)
+        self._tb3d_top, self._act_fit3d = tb, a                # Notes go next to View (below)
         # the editing tools in a second row (one row no longer fits)
         tb = QtWidgets.QToolBar("3D tools")
         tb.setMovable(False)
@@ -5312,7 +5910,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.act_bake.triggered.connect(self.bake_textures)
         self.act_retopo = tb.addAction("Retopo")
         self.act_retopo.setToolTip("Retopology: a new, light mesh over a heavy one (AI models, scans) – quads or\n"
-                                   "triangles – with new UVs and the original's look baked on (Ctrl+Shift+Q)")
+                                   "triangles – with new UVs and the original's look baked on (Ctrl+Shift+Q)\n"
+                                   "Alt+R: the result ↔ the original, for a quick comparison")
         self.act_retopo.triggered.connect(self.retopology)
         b = QtWidgets.QToolButton()
         b.setText("Notes")
@@ -5328,6 +5927,18 @@ class MainWindow(QtWidgets.QMainWindow):
         m_n3.addAction("Hide / show notes\tAlt+N").triggered.connect(self.toggle_notes3d_shown)
         b.setMenu(m_n3)
         self.btn_notes3d = b
+        self._tb3d_top.insertWidget(self._act_fit3d, b)    # in the upper bar, next to View
+        # Set maps: the Textures window and the tools for the maps, right after Retopo
+        b = QtWidgets.QToolButton()
+        b.setText("Set Maps")
+        b.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+        b.setToolTip("The textures of the model: find missing ones, set, adjust (brightness, contrast, tint …)\n"
+                     "(Ctrl+Shift+X). The arrow: Make PBR maps from the colour texture, Adjust …")
+        b.clicked.connect(lambda *_: self.show_textures() if self.viewer.model is not None else None)
+        m_sm = QtWidgets.QMenu(b)
+        m_sm.aboutToShow.connect(lambda: self._fill_setmaps_menu(m_sm))
+        b.setMenu(m_sm)
+        self.btn_setmaps = b
         tb.addWidget(b)
         b = QtWidgets.QToolButton()
         b.setText("Save view")
@@ -6261,6 +6872,11 @@ class MainWindow(QtWidgets.QMainWindow):
         nmiss = sum(len(getattr(mt, "missing", {})) for mt in m.materials)
         menu.addAction("Textures…  (find missing, set maps)" + (f"  –  {nmiss} missing" if nmiss else "")
                        + "\tCtrl+Shift+X").triggered.connect(self.show_textures)
+        menu.addAction("Make PBR maps from the colour texture…  (Normal, Height, AO, Roughness)").triggered.connect(
+            self.show_pbrgen)
+        a_rc = menu.addAction("Retopo: result ↔ original  (quick comparison)\tAlt+R")
+        a_rc.setEnabled(bool(self._retopo_pairs()))
+        a_rc.triggered.connect(self.toggle_retopo_compare)
         menu.addAction(("Collision…  (animated model: no LODs)" if getattr(m, "skeleton", None) is not None else
                         "LODs and collision…  (for Unreal, Unity …)") + "\tCtrl+Shift+L").triggered.connect(self.show_lods)
 
@@ -7182,6 +7798,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 except Exception:                          # noqa: BLE001
                     dx_of[mi] = False
 
+        retry_notes = []
+
         def work():
             res = []
             for gi, (name, ix) in enumerate(groups):
@@ -7197,22 +7815,48 @@ class MainWindow(QtWidgets.QMainWindow):
                 inner = 0
                 src_meshes = [m.meshes[i] for i in ix]
                 outer = outer_mode == "on" or (outer_mode == "auto" and retopo.messy(Pc, Tc))
-                if outer and retopo.HAVE_RAYS and len(Tc) > 200:
-                    seen = retopo.outer_faces(Pc, Tc)    # inner layers (AI models) would tear holes
-                    if seen.sum() > 0.05 * len(Tc):
-                        inner = int(len(Tc) - seen.sum())
-                        Tc = Tc[seen]
-                        # the originals as seen from outside, for baking too (rays would hit the inner layer)
-                        src_meshes, k0 = [], 0
-                        for i in ix:
-                            n_ = len(m.meshes[i].indices) // 3
-                            keep_ = seen[k0:k0 + n_]
-                            c_ = copy.copy(m.meshes[i])
-                            c_.indices = np.ascontiguousarray(m.meshes[i].indices.reshape(-1, 3)[keep_].reshape(-1),
-                                                              np.uint32)
-                            src_meshes.append(c_)
-                            k0 += n_
-                P, T, quad = retopo.remesh(Pc, Tc, method, tgt, crease, outer_only=False)
+                Tc0 = Tc
+
+                def outer_only():
+                    nonlocal Tc, inner, src_meshes
+                    if not (retopo.HAVE_RAYS and len(Tc0) > 200):
+                        return False
+                    seen = retopo.outer_faces(Pc, Tc0)    # inner layers (AI models) would tear holes
+                    if seen.sum() <= 0.05 * len(Tc0) or seen.all():
+                        return False
+                    inner = int(len(Tc0) - seen.sum())
+                    Tc = Tc0[seen]
+                    # the originals as seen from outside, for baking too (rays would hit the inner layer)
+                    src_meshes, k0 = [], 0
+                    for i in ix:
+                        n_ = len(m.meshes[i].indices) // 3
+                        keep_ = seen[k0:k0 + n_]
+                        c_ = copy.copy(m.meshes[i])
+                        c_.indices = np.ascontiguousarray(m.meshes[i].indices.reshape(-1, 3)[keep_].reshape(-1),
+                                                          np.uint32)
+                        src_meshes.append(c_)
+                        k0 += n_
+                    return True
+
+                if outer:
+                    outer_only()
+                rinfo = {}
+                try:
+                    P, T, quad = retopo.remesh(Pc, Tc, method, tgt, crease, outer_only=False, info=rinfo)
+                    bad = method == "quads" and rinfo.get("open_edges", 0) > 0.01 * max(1, rinfo.get("edges", 1))
+                    err_ = None
+                except RuntimeError as e_:
+                    bad, err_ = True, e_
+                # holes or a failure with the whole mesh: hidden inner layers are the usual reason – once more
+                # with only what can be seen from outside (unless "No" was chosen on purpose)
+                if bad and not outer and outer_mode == "auto" and outer_only():
+                    rinfo = {}
+                    P, T, quad = retopo.remesh(Pc, Tc, method, tgt, crease, outer_only=False, info=rinfo)
+                    retry_notes.append("inner layers left out by itself (the whole mesh gave holes)")
+                elif err_ is not None:
+                    raise err_
+                if rinfo.get("retry"):
+                    retry_notes.append(rinfo["retry"])
                 nq_, nt_ = (int((quad == 4).sum()), int((quad == 3).sum())) if quad is not None else (0, len(T))
                 vmap, nrm, ind = model3d.auto_smooth(P, T.reshape(-1), 30.0)
                 P2, T2 = P[vmap], ind.reshape(-1, 3)
@@ -7267,6 +7911,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 low.material = len(m.materials) - 1
             low.name = lp_name(name, {me_.name for me_ in m.meshes})
             orig_name = f"{name} (original)"
+            low.retopo_src = orig_name                     # Alt+R: the new mesh ↔ its original
             old = [m.meshes[i] for i in ix]
             for me_ in old:                                # the originals stay where they are, renamed and hidden
                 me_.name = orig_name
@@ -7289,9 +7934,65 @@ class MainWindow(QtWidgets.QMainWindow):
         self._apply_3d()
         cov = [r[4] for r in results if r[4] is not None]
         msg = "; ".join(lines)
+        if retry_notes:
+            msg += " – " + "; ".join(dict.fromkeys(retry_notes))
         if cov and min(cov) < 0.97:
             msg += f" – {100 * (1 - min(cov)):.0f} % of texels found no original surface nearby"
-        self.statusBar().showMessage(msg + " – Ctrl+Z undoes", 12000)
+        self.statusBar().showMessage(msg + " – Alt+R compares with the original – Ctrl+Z undoes", 12000)
+
+    def _retopo_pairs(self):
+        """[(new mesh indices, original mesh indices, new name, original name)] of Retopo results in the model."""
+        m = self.viewer.model
+        if m is None:
+            return []
+        names = {}
+        for i, me in enumerate(m.meshes):
+            names.setdefault(me.name, []).append(i)
+        pairs, used = [], set()
+        for nm, ix in names.items():
+            src = next((getattr(m.meshes[i], "retopo_src", None) for i in ix
+                        if getattr(m.meshes[i], "retopo_src", None)), None)
+            if src and src in names and src != nm:
+                pairs.append((set(ix), set(names[src]), nm, src))
+                used.add(nm)
+        for nm, ix in names.items():                       # results made before 2.63.1: by their names
+            if nm.endswith(" (original)"):
+                base = nm[:-len(" (original)")]
+                lp = lp_name(base)
+                if lp in names and lp not in used:
+                    pairs.append((set(names[lp]), set(ix), lp, nm))
+        return pairs
+
+    def toggle_retopo_compare(self):
+        """Alt+R: the Retopo result ↔ its original (one hidden, the other shown) – the selected pair, or all."""
+        if self.viewer.model is None:
+            return
+        pairs = self._retopo_pairs()
+        if not pairs:
+            self.statusBar().showMessage("No Retopo result in this model – Alt+R switches between a Retopo result "
+                                         "and its original", 5000)
+            return
+        if self.sel_meshes:
+            sel = [p_ for p_ in pairs if (p_[0] | p_[1]) & self.sel_meshes]
+            pairs = sel or pairs
+        hid = set(self.viewer.r3d.hidden)
+        show_new = all(p_[0] <= hid for p_ in pairs)       # all results hidden: show them again
+        sel_new = set()
+        for lp, hp, _n, _o in pairs:
+            if show_new:
+                hid = (hid - lp) | hp
+            else:
+                hid = (hid | lp) - hp
+            if self.sel_meshes & (lp | hp):
+                sel_new |= lp if show_new else hp
+        self._set_hidden(hid)
+        if sel_new:
+            nm = self.viewer.model.meshes[min(sel_new)].name
+            self.select_objects(sel_new, nm)
+        which = ", ".join((p_[2] if show_new else p_[3]) for p_ in pairs[:3]) + (" …" if len(pairs) > 3 else "")
+        tris = sum(len(self.viewer.model.meshes[i].indices) // 3 for p_ in pairs for i in (p_[0] if show_new else p_[1]))
+        self.statusBar().showMessage(f"{'Retopo result' if show_new else 'Original'}: {which} – "
+                                     f"{tris:,} triangles".replace(",", " ") + " – Alt+R switches back", 6000)
 
     def bake_textures(self):
         """Bake: the model's textures moved from one UV set to another – one Undo step."""
@@ -7703,7 +8404,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if ok and new and new != names[0]:
             self.rename_object(names[0], new)
 
-    def rename_object(self, old, new, undo=True):
+    def rename_object(self, old, new, undo=True, mat_names=None):
         """An object's new name: its meshes, pivots, axes and locks follow."""
         m = self.viewer.model
         if m is None:
@@ -7719,6 +8420,36 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         for i in ix:
             m.meshes[i].name = new
+        for me_ in m.meshes:                               # a Retopo result keeps knowing its original
+            if getattr(me_, "retopo_src", None) == old:
+                me_.retopo_src = new
+        sk_ = getattr(m, "skeleton", None)                 # the object's own node in an animated file (glTF / FBX)
+        if sk_ is not None:
+            jn_ = getattr(sk_, "joint_nodes", set()) or set()      # bones keep their names
+            sk_.names = [new if (n_ == old and k_ not in jn_) else n_ for k_, n_ in enumerate(sk_.names)]
+        # its materials (only those no other object uses) – the exported texture files are named after them
+        mats_before = {}
+        if mat_names is not None:                          # Undo: the names they had
+            for mi_, nm_ in mat_names.items():
+                if mi_ < len(m.materials):
+                    m.materials[mi_].name = nm_
+        else:
+            mine = {m.meshes[i].material for i in ix if m.meshes[i].material is not None}
+            others = {me_.material for j, me_ in enumerate(m.meshes) if j not in ix}
+            excl = sorted(mi_ for mi_ in mine - others if mi_ < len(m.materials))
+            for mi_ in excl:
+                mt_ = m.materials[mi_]
+                on = mt_.name or ""
+                lo_ = on.lower().find(old.lower()) if old else -1
+                if lo_ >= 0:
+                    nn = on[:lo_] + new + on[lo_ + len(old):]
+                elif len(excl) == 1:
+                    nn = f"{new}_material"
+                else:
+                    nn = f"{new}_{on or 'material' + str(mi_)}"
+                if nn != on:
+                    mats_before[mi_] = on
+                    mt_.name = nn
         for dct in (self.obj_pivots, self.obj_frames):
             if old in dct:
                 dct[new] = dct.pop(old)
@@ -7731,7 +8462,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.viewer.r3d.selected_label = new
         m.edited = True
         if undo:
-            self.edit_undo.append(("rename", new, old))
+            self.edit_undo.append(("rename", new, old, mats_before))
             m.uv_changes = list(getattr(m, "uv_changes", []) or []) + [f"Renamed: {old} → {new}"]
         sel = set(self.sel_meshes)
         self.objects_panel.load(m)
@@ -8067,8 +8798,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage("Undone", 3000)
             return
         if entry[0] == "rename":
-            _k, new, old = entry
-            self.rename_object(new, old, undo=False)
+            _k, new, old = entry[:3]
+            self.rename_object(new, old, undo=False, mat_names=entry[3] if len(entry) > 3 else {})
             ch = getattr(self.viewer.model, "uv_changes", None)
             if ch and ch[-1].startswith("Renamed:"):
                 self.viewer.model.uv_changes = ch[:-1]
@@ -8597,6 +9328,33 @@ class MainWindow(QtWidgets.QMainWindow):
     def show_textures(self):
         import textures
         textures.show(self)
+
+    def _fill_setmaps_menu(self, menu):
+        menu.clear()
+        m = self.viewer.model
+        menu.addAction("Textures – find, set, adjust…\tCtrl+Shift+X").triggered.connect(self.show_textures)
+        menu.addAction("Make PBR maps from the colour texture…  (Normal, Height, AO, Roughness)").triggered.connect(
+            self.show_pbrgen)
+        if m is None:
+            return
+        sub = menu.addMenu("Adjust")
+        n = 0
+        for mi, mt in enumerate(m.materials):
+            for name in model3d.MAP_ORDER + sorted(set(mt.maps) - set(model3d.MAP_ORDER)):
+                if mt.maps.get(name) is None:
+                    continue
+                adj = (mi, name) in (getattr(m, "tex_adjust", None) or {})
+                lab = (f"{mt.name or 'material ' + str(mi)} – " if len(m.materials) > 1 else "") + name + \
+                    ("  · adjusted" if adj else "")
+                sub.addAction(lab + "…").triggered.connect(
+                    lambda _=False, mi=mi, name=name: __import__("texadjust").show(self, mi, name))
+                n += 1
+        sub.setEnabled(n > 0)
+
+    def show_pbrgen(self):
+        """Make PBR maps (Normal, Height, Occlusion, Roughness) from a colour picture or the model's colour texture."""
+        import pbrgen
+        pbrgen.show(self)
 
     def show_turntable(self):
         self.lod_back_to_base()
@@ -9849,14 +10607,14 @@ class MainWindow(QtWidgets.QMainWindow):
         p.activateWindow()
 
     def show_grade(self):
-        p = getattr(self, "_grade_panel", None)
-        if p is None:
-            p = self._grade_panel = gradelib.GradePanel(self)
-            self._place_tool_window(p, "grade")
-        p.load()
-        p.show()
-        p.raise_()
-        p.activateWindow()
+        """The colour over the whole picture: Compose ▸ Look."""
+        self.show_layers()
+        d = getattr(self, "_layers_dlg", None)
+        if d is not None:
+            try:
+                d.select_look()
+            except RuntimeError:
+                pass
 
     @staticmethod
     def _mark_combo(cb):
@@ -9915,6 +10673,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._look_changed()
         if getattr(self, "seq_b", None) is not None:
             self._sync_b_toolbar()
+        if hasattr(self, "act_layers"):
+            self.act_layers.setChecked(self._compose_on())
+        d = getattr(self, "_layers_dlg", None)
+        if d is not None:
+            try:
+                d.look_changed()
+            except (RuntimeError, AttributeError):
+                pass
         if hasattr(self, "act_grade"):
             active = not g.is_identity() and g.on
             self.act_grade.setText("Grade (off)" if (not g.is_identity() and not g.on) else "Grade")
@@ -10694,6 +11460,10 @@ class MainWindow(QtWidgets.QMainWindow):
                      "becomes DirectX (−Y: Unreal, 3ds Max) and back. Export writes it so – a quick converter.")
         a.triggered.connect(lambda on: self.toggle_flip_g(on))
         m.addSeparator()
+        a = m.addAction("Make PBR maps from this picture…  (Normal, Height, AO, Roughness)")
+        a.setToolTip("Guess a normal, height, occlusion and roughness map from a colour texture (filters, no AI)")
+        a.setEnabled(self._current_image_path() is not None or model is not None)
+        a.triggered.connect(self.show_pbrgen)
         a = m.addAction("Extract channels…")
         a.setToolTip("Save each channel of the current packed texture as a greyscale PNG")
         a.setEnabled(self._current_image_path() is not None or model is not None)
@@ -11128,11 +11898,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _split_ram(self):
         total = self.sp_ram.value() * 1024 ** 3
+        lc = list(getattr(self, "layer_caches", {}).values())
+        parts = 1 + (1 if self.seq_b is not None else 0) + len(lc)
+        share = total // parts
+        self.cache.set_budget(share)
         if self.seq_b is not None:
-            self.cache.set_budget(total // 2)
-            self.cache_b.set_budget(total // 2)
-        else:
-            self.cache.set_budget(total)
+            self.cache_b.set_budget(share)
+        for c_ in lc:
+            c_.set_budget(share)
 
     def b_idx(self, i=None):
         """Index in B for A's index i: the same frame number, otherwise the same position."""
@@ -11584,6 +12357,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.notes3d_changed()
         return True
 
+    def show_compose_guide(self):
+        import helptext
+        self._compose_guide = helptext.show(self, "Compose – layers, memory and speed", helptext.COMPOSE, QtCore,
+                                            QtWidgets)
+        self._compose_guide.resize(720, 780)
+
     def show_model_guide(self):
         import helptext
         self._model_guide = helptext.show(self, "3D models – why and how to fix", helptext.MODEL_3D, QtCore,
@@ -11849,6 +12628,21 @@ class MainWindow(QtWidgets.QMainWindow):
         f = cand[0] if d > 0 else cand[-1]
         self.goto(min(len(self.seq) - 1, bisect.bisect_left(self.seq.frames, f)))
 
+    def _timeline_units_action(self, menu):
+        a = menu.addAction("Timeline in seconds  (marks every 10 s, minutes brighter)")
+        a.setCheckable(True)
+        a.setChecked(Timeline.seconds)
+        a.toggled.connect(self.set_timeline_seconds)
+        return a
+
+    def set_timeline_seconds(self, on):
+        Timeline.seconds = bool(on)
+        self.settings.setValue("tl_seconds", bool(on))
+        self.timeline.update()
+        ab = getattr(self, "anim_bar", None)
+        if ab is not None and getattr(ab, "tl", None) is not None:
+            ab.tl.update()
+
     def timeline_menu(self, i, gpos):
         """Right-click on the timeline: markers (all together), notes, trim."""
         if self.seq is None:
@@ -11856,6 +12650,7 @@ class MainWindow(QtWidgets.QMainWindow):
         frame = self.seq.frames[i]
         k = self._marker_index(frame)
         m = QtWidgets.QMenu(self)
+        self._timeline_units_action(m)
         m.addSection("Markers")
         if k is None:
             m.addAction(f"Add marker at frame {frame}…\tCtrl+M").triggered.connect(lambda: self.edit_marker_at(i))
@@ -12750,14 +13545,247 @@ class MainWindow(QtWidgets.QMainWindow):
             v.cmp_mode, "showing B" if v.show_b else "showing A")
         self.btn_cmp.setText(f"Compare: {txt}")
 
+    # ---------- compose layers ----------
+    def show_layers(self):
+        import compose
+        compose.show(self)
+        self._layers_sync()
+
+    def _compose_on(self):
+        """The Compose button is coloured while it changes the picture: layers, the base's colour or the Look."""
+        c = getattr(self.seq, "compose", None) if self.seq is not None else None
+        return bool((c is not None and c.active and c.has_work()) or self.grade.active())
+
+    def _layers_sync(self):
+        self._layer_caches_sync()
+        self._sync_layers()
+        c = getattr(self.seq, "compose", None) if self.seq is not None else None
+        if hasattr(self, "act_layers"):
+            self.act_layers.setChecked(self._compose_on())
+        d = getattr(self, "_layers_dlg", None)
+        if d is not None:
+            try:
+                if d.isVisible():
+                    d.fill()
+            except RuntimeError:
+                self._layers_dlg = None
+
+    def _layer_caches_sync(self):
+        """One cache per layer while the viewer composes on the GPU; gone when the layers go."""
+        c = getattr(self.seq, "compose", None) if self.seq is not None else None
+        want = {id(ly): ly for ly in c.layers if ly.kind == "file"} if (c is not None and c.gpu and c.active) else {}
+        changed = False
+        for k in list(self.layer_caches):
+            if k not in want:
+                self.layer_caches.pop(k).shutdown()
+                changed = True
+        for k, ly in want.items():
+            if k not in self.layer_caches:
+                lc = core.FrameCache(lambda idx, k=k: self.bridge.loadedL.emit(k, idx), workers=2,
+                                     budget_bytes=1, proxy=self.cache.proxy)
+                lc.set_sequence(ly.seq)
+                self.layer_caches[k] = lc
+                changed = True
+        if changed:
+            self._split_ram()
+
+    def _sync_layers(self, direction=None):
+        """The layers' pictures for this frame to the viewer (it composes them on the GPU)."""
+        c = getattr(self.seq, "compose", None) if self.seq is not None else None
+        v = self.viewer
+        if c is None or not c.gpu or not c.active or not c.has_work():
+            if v.comp is not None:
+                v.set_compose(None)
+            return
+        import compose
+        use = [ly for ly in c.layers if ly.visible and ly.opacity > 0]
+        show_base = True
+        if c.base_solo or any(ly.solo for ly in use):
+            use = [ly for ly in use if ly.solo]
+            show_base = c.base_solo
+        items, waiting = [], 0
+        c.fps = self.sp_fps.value()
+        bfd = self.viewer.frame
+        bfw = bfd.full_width if bfd is not None else 1
+        bfh = bfd.full_height if bfd is not None else 1
+        n_base = len(self.seq)
+        for ly in use:
+            if ly.kind == "adjust":
+                if ly.frame_index(self.cur) is not None:
+                    items.append({"key": id(ly), "fd": None, "adjust": dict(ly.adjust),
+                                  "opacity": float(ly.opacity) * ly.fade(self.cur, n_base)})
+                continue
+            if ly.kind != "file":
+                if ly.kind == "srt":
+                    ly.fps = c.fps
+                fd = None
+                if ly.frame_index(self.cur) is not None:
+                    sc = 1.0 if (self._full_active() or self.cache.proxy <= 1) else 1.0 / self.cache.proxy
+                    if bfd is not None and bfd.full_width:
+                        sc = bfd.width / bfd.full_width            # the size the base is shown at
+                    fd = ly.picture(self.cur, sc)
+                if fd is not None:
+                    items.append({"key": id(ly), "fd": fd, "blend": ly.blend,
+                                  "opacity": float(ly.opacity) * ly.fade(self.cur, n_base), "alpha": "auto",
+                                  "size": "center", "linear": False, "scale": float(ly.scale),
+                                  "pos": tuple(ly.pos_at(self.cur, n_base, bfw, bfh)),
+                                  "ladj": None if compose.colour_of(ly.adjust, ly.adjust_on) is None else dict(ly.adjust)})
+                continue
+            lc = self.layer_caches.get(id(ly))
+            j = ly.frame_index(self.cur)
+            fd = None
+            if lc is not None and j is not None:
+                if lc.proxy != self.cache.proxy:
+                    lc.set_proxy(self.cache.proxy)
+                lc.set_playhead(j, direction)
+                fd = lc.get(j)
+                if fd is not None and fd.error:
+                    fd = None
+                if fd is None:
+                    waiting += 1
+            fl = self._full_layers.get(id(ly))
+            if fd is not None and fl is not None and fl[0] == j and self._full_active():
+                fd = fl[1]                                 # Full when paused: the layer at full resolution too
+            items.append({"key": id(ly), "fd": fd, "blend": ly.blend,
+                          "opacity": float(ly.opacity) * ly.fade(self.cur, len(self.seq)),
+                          "alpha": ly.alpha, "size": ly.size, "linear": ly.linear, "scale": float(ly.scale),
+                          "pos": tuple(ly.pos_at(self.cur, n_base, bfw, bfh)),
+                          "ladj": None if compose.colour_of(ly.adjust, ly.adjust_on) is None else dict(ly.adjust)})
+        v.set_compose({"layers": items, "show_base": show_base,
+                       "base_linear": compose.is_linear(self.seq.paths[0], self.seq),
+                       "base_adjust": None if compose.colour_of(c.base_adjust, c.base_adjust_on) is None
+                       else dict(c.base_adjust)})
+        if self._full_active() and not waiting:
+            want = (self.cur, tuple((id(ly), ly.frame_index(self.cur)) for ly in use if ly.kind == "file"))
+            have = all(self._full_layers.get(k_, (None,))[0] == j_ for k_, j_ in want[1] if j_ is not None)
+            if not have and self._full_layers_want != want:
+                self._full_layers_want = want
+                pairs = [(id(ly), ly.seq, ly.frame_index(self.cur)) for ly in use
+                         if ly.kind == "file" and ly.frame_index(self.cur) is not None]
+
+                def work(pairs=pairs, want=want):
+                    out = {}
+                    for k_, sq, j_ in pairs:
+                        try:
+                            fd_ = core.load_plain(sq, j_, 1, None)
+                            if fd_.error is None:
+                                out[k_] = (j_, fd_)
+                        except Exception:              # noqa: BLE001
+                            pass
+                    self.bridge.fullLayers.emit((want, out))
+                import threading
+                threading.Thread(target=work, daemon=True).start()
+        if waiting and not self.playing:
+            v.set_overlay(f"Loading {waiting} layer{'s' if waiting > 1 else ''}…")
+        elif v.overlay.isVisible() and v.overlay.text().startswith("Loading") and "layer" in v.overlay.text():
+            v.set_overlay("")
+
+    def _on_gl_ready(self):
+        """A composition made before the graphics card was ready (a .exrlayers opened at start-up, e.g. by a
+        double-click) went to the CPU – slow, the timeline seemed stuck. Now it moves to the graphics card."""
+        c = getattr(self.seq, "compose", None) if self.seq is not None else None
+        if c is None or c.gpu or getattr(c, "gpu_failed", False) or not self.viewer.gpu_compose_ok():
+            return
+        c.gpu = True
+        self.cache.purge()                                 # it held CPU-composed frames
+        self._full = None
+        self._full_want = None
+        self.shown_index = -1
+        self.layers_changed()
+        self.goto(self.cur)
+
+    def _on_comp_failed(self, why):
+        c = getattr(self.seq, "compose", None) if self.seq is not None else None
+        if c is None or not c.gpu:
+            return
+        c.gpu_failed = True                                # it stays on the CPU (not moved back by glReady)
+        c.gpu = False                                      # this composition: on the CPU from now on
+        self._layer_caches_sync()                          # the layer caches go (the main cache composes)
+        self.layers_changed()
+        self.statusBar().showMessage(f"Compose moved to the CPU ({why}) – it works the same, only changes take "
+                                     "longer to show", 12000)
+
+    def _on_full_layers(self, res):
+        want, out = res
+        if want != self._full_layers_want:
+            return                                         # the playhead moved on meanwhile
+        self._full_layers = out
+        self._sync_layers()
+
+    def _on_loaded_layer(self, key, idx):
+        c = getattr(self.seq, "compose", None) if self.seq is not None else None
+        if c is None:
+            return
+        for ly in c.layers:
+            if id(ly) == key and ly.frame_index(self.cur) == idx:
+                self._sync_layers()
+                return
+
+    def layers_changed(self):
+        """A layer changed. On the GPU: just drawn again (the caches keep their frames); on the CPU: the composed
+        frames are made again from the playhead on."""
+        if self.seq is None:
+            return
+        c = getattr(self.seq, "compose", None)
+        if hasattr(self, "act_layers"):
+            self.act_layers.setChecked(self._compose_on())
+        if c is not None and c.gpu:
+            self._layer_caches_sync()
+            self._sync_layers()
+            self._update_title()
+            return
+        self.cache.purge()
+        self._full = None                                   # Full when paused: made again too
+        self._full_want = None
+        self.shown_index = -1
+        self.goto(self.cur)
+        self._update_title()
+
+    def open_layers_file(self, path):
+        import compose
+        try:
+            d = compose.read_file(path)
+        except Exception as e:                                  # noqa: BLE001
+            QtWidgets.QMessageBox.warning(self, "Open layers", f"{os.path.basename(path)}: {e}")
+            return
+        base = d.get("base")
+        if not base or not os.path.exists(base):
+            QtWidgets.QMessageBox.warning(self, "Open layers", f"The base is not found:\n{base}")
+            return
+        self.open_path(base)
+        if self.seq is None or self.viewer.model is not None:
+            return
+        c = compose.Composition(self.seq)
+        c.gpu = self.viewer.gpu_compose_ok()
+        c.fps = self.sp_fps.value()
+        c.base_solo = bool(d.get("base_solo", False))
+        import compose as _cmp
+        c.base_adjust = dict(_cmp.ADJUST)
+        c.base_adjust.update(d.get("base_adjust") or {})
+        c.base_adjust_on = bool(d.get("base_adjust_on", True))
+        c.active = bool(d.get("active", True))
+        missing = []
+        for ld in d.get("layers", []):
+            try:
+                ly = compose.layer_from_dict(ld)
+            except Exception:                                   # noqa: BLE001
+                missing.append(ld.get("path") or "?")
+                continue
+            c.layers.append(ly)
+        self.seq.compose = c
+        self.layers_changed()
+        self.show_layers()
+        if missing:
+            QtWidgets.QMessageBox.warning(self, "Open layers", "Not found (left out):\n" + "\n".join(missing))
+
     def open_dialog(self):
         if not self.confirm_leave_model("open another file"):     # ask before the file dialog
             return
         start = self.settings.value("last_dir", "")
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, "Open sequence", start,
-            f"Images, videos, 3D models and sessions ({IMG_PATTERNS} {VIDEO_PATTERNS} {MODEL_PATTERNS} *.exrv);;Images ({IMG_PATTERNS});;"
-            f"Videos ({VIDEO_PATTERNS});;EXR View sessions (*.exrv);;"
+            f"Images, videos, 3D models and sessions ({IMG_PATTERNS} {VIDEO_PATTERNS} {MODEL_PATTERNS} *.exrv *.exrlayers);;"
+            f"Images ({IMG_PATTERNS});;Videos ({VIDEO_PATTERNS});;EXR View sessions (*.exrv);;EXR View layers (*.exrlayers);;"
             f"3D models ({MODEL_PATTERNS});;All (*)")
         if path:
             self._no_leave_ask = True                      # already asked above
@@ -13024,6 +14052,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if os.path.isfile(path) and path.lower().endswith(self.SESSION_EXT):
             self.open_session(path)
             return
+        if os.path.isfile(path) and path.lower().endswith(".exrlayers"):
+            self.open_layers_file(path)
+            return
         if os.path.isfile(path) and path.lower().endswith(self.LOOK_EXT):
             self.apply_look_file(path)
             return
@@ -13119,6 +14150,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_sessions_button()
         self.open_state = None
         QtCore.QTimer.singleShot(400, lambda s=seq: self._remember_open_state(s))
+        self._layers_sync()
         n = len(self._seq_sessions)
         if n:
             self.statusBar().showMessage(
@@ -13177,6 +14209,20 @@ class MainWindow(QtWidgets.QMainWindow):
     def on_scrub(self, i):
         self.goto(i)
 
+    def _enter_key(self):
+        """Enter: a number box being typed in takes it (the frame box jumps at once); else 3D measure finishes."""
+        fw = QtWidgets.QApplication.focusWidget()
+        if isinstance(fw, QtWidgets.QAbstractSpinBox):
+            fw.interpretText()                            # the value is set → valueChanged → e.g. goto
+            fw.selectAll()
+            return
+        if isinstance(fw, QtWidgets.QLineEdit):
+            fw.returnPressed.emit()
+            fw.editingFinished.emit()
+            return
+        if self.viewer.model is not None:
+            self.measure_finish()
+
     def on_frame_spin(self, frame):
         if not self.seq:
             return
@@ -13211,6 +14257,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.viewer.set_frame(fd)
                 self.shown_index = self.cur
             self.viewer.set_overlay("")
+            if self.layer_caches or self.viewer.comp is not None:
+                self._sync_layers(self.playing or None)
         elif fd is not None and fd.error:
             self.viewer.set_overlay(f"Error in frame {self.seq.frames[self.cur]}: {fd.error}")
         else:
@@ -13233,7 +14281,9 @@ class MainWindow(QtWidgets.QMainWindow):
             name = os.path.basename(seq.paths[self.cur]) if 0 <= self.cur < len(seq) else ""
             self.setWindowTitle(f"{name}  [{self.cur + 1} / {len(seq)}]  —  {folder}  —  {APP_NAME} {VERSION}")
         else:
-            self.setWindowTitle(f"{seq.label}  [{len(seq)} frames]  —  {folder}  —  {APP_NAME} {VERSION}")
+            c = getattr(seq, "compose", None)
+            lay = f"  + {len(c.layers)} layer{'s' if len(c.layers) > 1 else ''}" if c and c.active and c.layers else ""
+            self.setWindowTitle(f"{seq.label}{lay}  [{len(seq)} frames]  —  {folder}  —  {APP_NAME} {VERSION}")
 
     def on_folder_mode(self, on):
         self.settings.setValue("folder_mode", bool(on))
@@ -14420,8 +15470,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 and self.cache.proxy > 1 and self.freeze_a is None)   # videos too (the decoders are shared safely)
 
     def _full_key(self):
+        c = getattr(self.seq, "compose", None)
         return (id(self.seq), self.cur, self.cache.layer, self.seq.paths[self.cur] if 0 <= self.cur < len(self.seq)
-                else "")
+                else "", (c.version, c.active) if (c is not None and not c.gpu) else None)
 
     def _full_b_active(self):
         cb = self.cache_b
@@ -14786,6 +15837,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cache.shutdown()
         if self.cache_b is not None:
             self.cache_b.shutdown()
+        for c_ in self.layer_caches.values():
+            c_.shutdown()
         super().closeEvent(e)
 
 

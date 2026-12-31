@@ -251,7 +251,7 @@ class _Processor:
     def process(self, i, layer=None, for_video=False):
         """Frame i -> (float array, channel names or None). For video: RGB only, 0..1."""
         o = self.o
-        fd = core.load_index(o.seq, i, o.scale, layer)
+        fd = core.load_composed(o.seq, i, o.scale, layer)
         if fd.error:
             raise IOError(fd.error)
         px = fd.pixels.astype(np.float32)
@@ -858,7 +858,7 @@ class ExportDialog(QtWidgets.QDialog):
             colour = (f"As seen: {mode_name}, exposure {m.sl_exp.value() / 10.0:+.1f}, "
                       f"gamma {m.sp_gamma.value():.2f}, channel {m.CHANNEL_NAME()}")
             if m.grade.active() and m.packing is None:
-                colour += ", Grade on"
+                colour += ", Look on"
         else:
             colour = "Raw values – no view transform, exposure or grade"
         if vx.is_video_format(name):

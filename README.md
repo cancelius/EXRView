@@ -210,7 +210,7 @@ If you move the folder later, run `install.bat` again.
 - **Flicker** (top bar, Ctrl+Shift+G): a graph of the average brightness of every frame (and R / G / B
   if you like) for the whole sequence or In / Out, the whole frame or its centre. Frames that stand out
   from both neighbours are marked orange (flicker), lasting changes red (jumps), over a threshold you set;
-  click or drag in the graph to go to a frame, ◀ / ▶ go from mark to mark, Copy as table for a
+  click or drag in the graph to go to a frame, `◀` / `▶` go from mark to mark, Copy as table for a
   spreadsheet. Frames are read at ¼ size, so it is quick.
 - **Scopes** (top bar, Ctrl+Shift+S): histogram (R, G, B and brightness), waveform, RGB parade and
   vectorscope (75 % colour targets, skin tone line) of the frame as shown on screen – view transform,
@@ -250,8 +250,9 @@ If you move the folder later, run `install.bat` again.
 
 ### Colour
 
-- **Colour adjust (Grade, Ctrl+G):** temperature, tint, contrast, saturation, lift / gamma / gain, sepia – on
-  screen, in exports, and as a LUT or CDL. See [Colour adjust (Grade)](#colour-adjust-grade).
+- **Colour adjust (Compose ▸ Look, Ctrl+G):** temperature, tint, contrast, saturation, lift / gamma / gain, sepia – on
+  screen, in exports, and as a LUT or CDL; plus a Colour tab for the base and for every layer. See
+  [Colour adjust (Look)](#colour-adjust-look).
 - **View transforms and OCIO** – see [View transforms](#view-transforms-colour).
 
 ### Export, print and video
@@ -317,7 +318,7 @@ If you move the folder later, run `install.bat` again.
 | Shift+Q | A\|B compare: next mode (wipe → side by side → difference) |
 | Ctrl+Shift+O | Open B (second sequence to compare) |
 | Shift+N | A\|B compare: show / hide the A and B names |
-| Ctrl+G | Colour adjust (Grade) on / off |
+| Ctrl+G | Colour adjust (Compose ▸ Look) on / off |
 | M | Sound on / off |
 | Shift + ↑ / ↓ | Volume up / down (5 % steps; also the mouse wheel over the ♪ button) |
 | Ctrl+S | Save session (.exrv) |
@@ -473,32 +474,25 @@ decoded (8-bit, display-ready), like PNG / JPG.
 Exporting **from** a video to images (PNG, EXR …) works too: one file per frame,
 `clip_00010.png` and so on.
 
-### Colour adjust (Grade)
+### Colour adjust (Look)
 
-**Grade** (next to Gamma) opens a small panel for a quick look at a different colour:
-**Temperature**, **Tint**, **Contrast** (around 18 % grey), **Saturation**, **Lift** (darks),
-**Gamma** (mid-tones), **Gain** (highlights) and **Sepia** (brown-toned black and white; quick on / off
-in the arrow of the Grade button). Click a name to reset it. Sepia goes into .cube files but not into CDL.
+There is no separate Grade button any more: all colour work is in **Compose**. The top row of its list,
+**Look**, is the colour over the whole picture (the old Grade): **Temperature**, **Tint**, **Contrast**
+(around 18 % grey), **Saturation**, **Lift** (darks), **Gamma** (mid-tones), **Gain** (highlights) and
+**Sepia** (brown-toned black and white). Click a name to reset it. Sepia goes into .cube files but not into CDL.
+The **Base** row has its own **Colour** tab (the open sequence alone, before the layers), and every layer has one too.
 
-- It works on the linear image, after exposure and before the view transform (sRGB, OCIO …).
-- **Ctrl+G** or **Enabled** switches it off and on, to compare before and after. The button
-  shows **Grade ●** while an adjustment is on (**Grade ○** when it is switched off).
-- With A|B compare, **Also on B** decides whether B gets the same adjustment
+- The Look works on the linear image, after the layers and exposure and before the view transform (sRGB, OCIO …).
+- **Ctrl+G**, the tick of the Look row or **Look on** switches it off and on, to compare before and after.
+  The Compose button is coloured while a Look, a base colour or layers change the picture.
+- With A|B compare, **Also on B** (or **Look on B** in the B bar) decides whether B gets the same Look
   (untick it to compare a graded A with the original B).
 - **Export**, **Print** and **PDF** use it when colours are "as seen". Source files are never changed.
+- **Open .cube… / .cdl…** apply a LUT or an ASC CDL from a colourist.
 - **Save .cube…** writes a 3D LUT for sRGB footage (PNG, JPG, video) – in After Effects:
   *Effect → Utility → Apply Color LUT*.
 - **Save .cdl…** writes an ASC CDL (slope, offset, power, saturation) for scene-linear
   footage – DaVinci Resolve, Nuke, OCIO. Contrast is folded into the CDL exactly.
-- Both files include the current exposure. The adjustment is remembered between sessions.
-
-**Open .cube…** applies a 3D LUT to what you see – after the view transform, on the display
-values (e.g. a look LUT made for sRGB / Rec.709 footage, or a `.cube` saved from EXR View).
-**Open .cdl…** applies an ASC CDL (`.cdl`, `.cc`, `.ccc`) to the scene-linear image, before the
-sliders and the view transform. The opened files are shown under the buttons (✕ removes them),
-are used by Export, Print and PDF, and are remembered with the look and in session files.
-Save .cube bakes everything (opened CDL, sliders, opened LUT); Save .cdl works with the sliders
-or with an opened CDL, but not both together (save a .cube then).
 
 ### A|B compare
 
@@ -510,7 +504,7 @@ Compare two renders, e.g. `shot_v03` and `shot_v04`, frame by frame:
 2. **Compare → Open B…** (or drop a file with **Ctrl** held) opens the second one – **B**.
 3. A third toolbar row for B appears (it is hidden again when B is closed). It holds all
    compare controls: B's name, the modes, the wipe line presets, the difference strength,
-   **B colour**, **Grade on B**, **Names**, **Swap A ↔ B** and **Close B**.
+   **B colour**, **Look on B**, **Names**, **Swap A ↔ B** and **Close B**.
    The same is in the **Compare** menu. The modes:
    - **Wipe** – A on one side of a line, B on the other. Drag the dot to move the line
      (hold **Shift** to make it stick to the nearest guide), the ring to turn it to any angle (hold **Shift** for 15° steps); double-click a handle
@@ -553,6 +547,59 @@ the wipe with its line where it is (and its angle), side by side (a picture twic
 its strength) – with the A / B names, into pictures or a video, with the burn-in and sound as usual. The names keep
 off the edge the burn-in is on. **A / B names at the bottom** (Compare menu) moves the names to the bottom corners,
 e.g. when the pictures have their own burn-in at the top.
+
+### Compose – layers over a sequence
+
+**Compose** in the toolbar puts other sequences, videos or pictures over the open one – the **base**,
+which gives the canvas (size, frame count, frame rate). Not a compositor, a quick stack: a character
+over a background plate, AOV passes split into separate sequences put back together (beauty + emission
+with **Add**, × ambient occlusion with **Multiply**), a logo or a watermark on a video.
+
+- **Add layer…** (or drop files on the window): a sequence (one frame of it is enough), a video or a
+  picture – it goes on top. A single picture shows from its Offset to the end, or for **Length** frames
+  (*End here* ends it at the current frame); one smaller than the canvas keeps its own size, centred.
+- Per layer: visible (the tick), **Blend** – 28 modes grouped like After Effects: Normal; Darken,
+  Multiply, Color Burn, Linear Burn, Darker Color; Add, Lighten, Screen, Color Dodge, Lighter Color;
+  Overlay, Soft Light, Hard Light, Linear Light, Vivid Light, Pin Light, Hard Mix; Difference, Exclusion,
+  Subtract, Divide; Hue, Saturation, Color, Luminosity; Stencil Alpha, Silhouette Alpha (hover a mode for
+  what it does) – **Opacity**, **Offset** in
+  frames (*Start here* starts it at the current frame), **After the end** Once / Loop / Ping-Pong / Hold
+  the last frame, **Before the start** not there / Hold the first frame,
+  **Freeze** on one frame (*Freeze here*), **Fade** In / Out in frames, **Alpha** Auto / Straight / Ignore, **Size** Fit / Center / Stretch, **Position** X / Y
+  and **Scale** – or **✥ Move on the view**: drag the selected layer on the picture (Shift: one axis), its
+  outline shows where it is – **Solo**; drag a row up or down (or ▲ ▼) to change the order; *Compose* off shows only the base.
+- **Text** (any Windows font, letter spacing, outline, shadow, box; still, *Roll up* credits or a *Crawl* line –
+  *takes … s* sets its speed; *✥ Move on the view* is on the Text tab too),
+  **Subtitles…** from an .srt file, and **Adjust** – an adjustment layer for everything below it (exposure,
+  gamma, contrast, saturation, hue, temperature, tint, sepia). Every layer – and the **Base** – also has its
+  own **Colour** tab with the same controls for it alone; the small colour wheel after its name switches that
+  colour off and on (before / after), like the locks in the 3D Outliner. The top row, **Look**, is the colour over the whole
+  picture with LUT / CDL (the old Grade) – see [Colour adjust (Look)](#colour-adjust-look).
+- **Start** and **End** columns in the list: double-click and type the frame (*From In / Out* takes the
+  timeline's In and Out). *Move on the view* snaps to the edges, the middle, guides and the grid.
+- Put together in **linear light** like Nuke: pictures and videos in display colour (PNG, JPEG, MP4 …)
+  are made linear first and the result goes back to the base's encoding – the View settings stay right.
+- Composed **on the graphics card**: every layer loads into its own cache (like the base), and blend,
+  opacity, order, size or solo changes show at once – nothing is loaded again. Playback runs as fast
+  as the slowest layer loads (Proxy ½ helps with big frames); with *Full when paused* the layers come at
+  full resolution too. The pixel readout shows the base's values.
+- **Export** composes the frames on the CPU (same maths) and writes them – EXR, PNG, ProRes 4444 with
+  alpha, MP4.
+- **Memory:** the RAM cache is shared equally by the base and every layer; on the graphics card only one
+  frame per layer is held, whatever the length (about 150 MB for 6K, 16 MB for Full HD). When the graphics
+  memory is short the layers are shown at ½, ¼ … by themselves (Export stays full size); if the card still
+  refuses (out of memory, a very old driver) Compose moves to the CPU by itself. **Guide** in the Compose
+  window explains RAM, VRAM, disk speed and what to do when it does not play smoothly.
+- **Save…** writes a small **.exrlayers** file; open it like a sequence (Open…, drag and drop) and the
+  base and all layers come back with their settings.
+- **To AE…** writes an **After Effects script (.jsx)**. In After Effects: *File ▸ Scripts ▸ Run Script File…* –
+  it imports the base and the layer files from where they are and builds the same comp (size, frame rate,
+  length): the order, blend modes, opacity, fades, Start / End, position and scale; Offset, Loop / Ping-Pong /
+  Hold, Before the start and Freeze as Time Remap expressions (frame-exact); Text and Subtitles as AE text layers
+  (font, size, colour, tracking, outline, drop shadow, roll / crawl); adjustment layers and the Colour tabs as
+  Exposure, Hue/Saturation and Brightness & Contrast effects. The project is set to 32 bit with *Blend Colors
+  Using 1.0 Gamma*, like Compose. Not carried over (it says which): temperature, tint, sepia, the text box and the
+  Look – for the Look, save a .cube and use *Apply Color LUT* on an adjustment layer.
 
 ### Overlays, rulers and guides
 
@@ -746,7 +793,9 @@ At a glance:
 | Shift + A | Add a simple mesh (box; the Model menu has the others) |
 | Delete | Delete the selected simple meshes or merged models |
 | Double-click a simple mesh | Its sizes |
-| F2 | 3D: rename the selected object (also right-click ▸ Rename… in the Outliner) |
+| F2 | 3D: rename the selected object (also right-click ▸ Rename… in the Outliner) – its own node in an animated file and the materials only it uses are renamed too, so exports carry the new name |
+| Alt+R | 3D: Retopo result ↔ original (quick comparison) |
+| Right-click the timeline | *Timeline in seconds*: marks every 10 s and minutes instead of every 10 / 100 frames |
 | Shift + right-drag | Turn the HDRI around the model (PBR) |
 | T / G | Textures / grid on or off. The grid lies at the world's 0 (Y = 0, with the axes) – Ctrl+B puts the model on it; the arrow of the Grid button switches it to *under the model*; the arrow also sets the **grid colour** and strength |
 | Colour (button) | The model's colour where no texture is shown: material colour, greys, clay, blue-grey or any other |
@@ -868,10 +917,10 @@ shown on screen only – not in Save view, recordings or exports.
 **View ▸ Camera animation** shows the camera bar. Set the view, press **Ctrl+K** (or ◆ Key) – a key on that
 frame; go to another frame, change the view, Ctrl+K again – the camera flies from key to key (turn, tilt,
 distance, target and orthographic). Keys are blue diamonds on the timeline: **drag one** to another frame,
-◀◆ / ◆▶ jump between them, right-click one to delete it or move it to an exact frame, Ctrl+Alt+K deletes the key at the frame shown, and
+`◀◆` / `◆▶` jump between them, right-click one to delete it or move it to an exact frame, Ctrl+Alt+K deletes the key at the frame shown, and
 Ctrl+K on a key takes the view shown now.
 
-- **Still models** get their own timeline on the camera bar: ▶ (or Space) plays, the frame, the length
+- **Still models** get their own timeline on the camera bar: the Play button (or Space) plays, the frame, the length
   (*of 150*) and the frame rate.
 - **Animated models** use the animation's timeline – the character and the camera move together.
 - **Smooth** flows through the keys, **Ease in / out** stops softly at each key, **Linear** goes at an even
@@ -923,6 +972,13 @@ into the Sequencer). Orthographic keys are written as perspective.
 
 Merged characters, an In – Out range and a camera animation made in EXR View go to the other programs frame for
 frame. Use EXR View 2.59.3 or newer and the **same In – Out** for the characters and the camera.
+
+The proof: EXR View's own recorded view (**A**) against the same shot rendered after the export (**B**), in EXR View's
+A|B wipe compare – the characters and the camera match frame for frame.
+
+| Unreal Engine | Blender | 3ds Max |
+|---|---|---|
+| ![EXR View camera vs Unreal Engine render](docs/screenshots/camera_match_UE.gif) | ![EXR View camera vs Blender viewport render](docs/screenshots/camera_match_Blender.gif) | ![EXR View camera vs 3ds Max preview](docs/screenshots/camera_match_3dsMax.gif) |
 
 **In EXR View**
 
@@ -1249,6 +1305,13 @@ Hunyuan3D …), a scan or a sculpt – into a light one, for the whole model or 
 click** it makes the new mesh, gives it UVs and bakes the original's look onto it; the result is ready to
 export to Unreal or Unity.
 
+An AI-made axe (about 700 000 triangles) → one click of **Retopo** (about 22 000 triangles, the look baked) →
+the baked maps touched up with **Adjust…** in Textures (still about 22 000 triangles):
+
+![AI-generated axe, about 700 000 triangles](docs/screenshots/Axe_AI_generated_tris.jpg)
+![The same axe after EXR View's Retopo, about 22 000 triangles](docs/screenshots/Axe_retopo_tris.jpg)
+![After Retopo, the baked maps adjusted in EXR View, about 22 000 triangles](docs/screenshots/Axe_maps_adjusted_tris.jpg)
+
 - **Quads** – even, flowing quads (Instant Meshes), with an option to keep edges sharper than an angle
   (hard-surface models). FBX and OBJ export write them as real quads; the wireframe shows them without the
   diagonals; the Outliner's Faces column and Details box count them.
@@ -1259,8 +1322,9 @@ With *New UVs, and bake* on (the default) the new mesh gets UVs (smart projectio
 has – base colour, roughness / metallic, occlusion … – is baked onto them, plus its surface detail as a
 **normal map**, traced from the new surface to the old one along the normals. The new mesh is named after the
 original with **_LP** (a high-poly tail such as _HP, _HighPoly or _high, or a count such as _200k, is dropped
-first: Axe_HighPoly → Axe_LP). The original stays in the model, hidden, as “… (original)” – show it to compare,
-leave it hidden (or untick it) to export only the new mesh. The status bar, Since opening and the model info
+first: Axe_HighPoly → Axe_LP). The original stays in the model, hidden, as “… (original)” – **Alt+R** (Model ▸
+*Retopo: result ↔ original*) switches between the two for a quick comparison (the selected pair, or all;
+it still works after renaming them); leave the original hidden (or untick it) to export only the new mesh. The status bar, Since opening and the model info
 say how long it took. Animated parts are left as they are (their bones and weights would not fit a new mesh).
 Ctrl+Z puts everything back.
 
@@ -1335,6 +1399,47 @@ or ✗ missing with the file the model asks for:
 - **Choose…** (or double-click), **drag a picture from Explorer onto a row**, **Add map ▾**, **Remove**.
 
 The view updates at once, and exports (FBX, OBJ, glTF / GLB, USD) carry the maps as now shown.
+
+### Adjust a texture
+
+**Set Maps** in the 3D toolbar (after Retopo) opens the Textures window; its arrow has *Make PBR maps* and
+*Adjust ▸* with every map of the model. In the Textures window select a map – one the model came with, a baked one, one you set or made – and
+press **Adjust…**:
+
+- **colour maps** (Base colour, Emissive): brightness, contrast, gamma, levels (black / white point),
+  saturation, hue, temperature, **tint** (a colour of your choice, multiplied in) and invert;
+- **data maps** (roughness, metallic, occlusion, height …): brightness, contrast, gamma, levels and invert
+  (invert turns a glossiness map into roughness);
+- **packed maps** (ORM): the same, channel by channel (R occlusion, G roughness, B metallic);
+- **normal maps**: strength (0 – 300 %) and *Flip green* (OpenGL ↔ DirectX).
+
+The model changes as you drag (a 2K colour map in a few tens of milliseconds – only that texture is sent
+to the graphics card). **Before** (hold) shows the original, **Reset** brings it back, **Copy / Paste**
+carries the settings to another map. The original stays with the model – also in saved scenes, where the
+settings can be changed later; exports write the adjusted texture, and **Save as…** writes it as a PNG
+(the original file is not touched). The Textures window marks adjusted maps.
+
+### Make PBR maps from a colour texture
+
+Many models – AI models (Trellis, Hunyuan …), scans, downloads – come with a colour texture only.
+**Make PBR maps…** (Model menu, the Textures window, or *Maps ▸ Make PBR maps from this picture* for a
+picture in Sequences mode) guesses a **Normal**, **Height**, **Occlusion** and **Roughness** map from
+the colour – with filters, no AI, in well under a second for a 2K texture:
+
+- sliders for the relief strength, smoothing, *Ignore light / shade* (big bright and dark areas are not
+  taken as relief), occlusion and roughness; *Invert* when the raised parts are the darker ones;
+- the normal map as **OpenGL** (Blender, Unity, glTF) or **DirectX** (Unreal, 3ds Max);
+- on a model it shows on the model while you change it (the PBR look is switched on), and
+  **Respect the UV islands** stretches each island out past its edges before filtering – the filters
+  never see the neighbouring islands or the empty background between them, so no seams along the
+  island edges (on an AI texture with black gaps this cuts the false relief at the edges to a third);
+- **Save maps…** writes `_Normal_GL` / `_Normal_DX`, `_Height` (16-bit), `_AO` and `_Roughness` PNGs
+  and sets them on the model, so exports carry them.
+
+It is a guess: the colour has the light baked in, dark is taken as low and bright as high. It works best
+on flat, evenly lit surfaces (stone, concrete, bark, fabric, ground) and adds fine relief seen from a
+middle distance – not real geometry. On AI models the cleanest result comes after **Retopo** (with *New UVs,
+and bake* – it makes big tidy UV islands).
 
 ### LODs
 
@@ -1502,10 +1607,10 @@ MP4 / ProRes take the **sound** attached with ♪ (a checkbox; only at ×1 – a
 | File | Purpose |
 |---|---|
 | `core.py` | Sequence detection, frame loading (OpenImageIO, half-float) and a RAM cache. Worker threads always pick the most important missing frame: the playhead first, then forward, then a little behind. |
-| `glyphs.py` | The transport buttons (⏮ ◀| ◀ ▶ |▶ ⏭ ⏸) drawn by the program, the same on every computer. |
+| `glyphs.py` | The transport buttons (`⏮ ◀| ◀ ▶ |▶ ⏭ ⏸`) drawn by the program, the same on every computer. |
 | `color.py` | OCIO display/view transforms baked into a 65³ 3D LUT with a log2 shaper. |
 | `exrview.py` | Qt UI (PySide6) and the OpenGL viewer (GLSL view transforms, checker compositing). |
-| `grade.py` | Colour adjust: CDL maths, GLSL, the Grade panel, .cube / .cdl files. |
+| `grade.py` | Colour adjust: CDL maths, GLSL, the Look panel (inside Compose), .cube / .cdl files. |
 | `packing.py` | Channel-packed maps (ORM …): layouts, extract, pack. |
 | `rename.py` | Renaming sequences and files, with preview, copies and Undo. |
 | `overlays.py` | Overlays, rulers and guides. |
@@ -1518,6 +1623,10 @@ MP4 / ProRes take the **sound** attached with ♪ (a checkbox; only at ×1 – a
 | `audio.py` | Sound: decoding with ffmpeg, playback with Qt Multimedia, the sound clock. |
 | `model3d.py`, `view3d.py`, `fbxreader.py` | 3D model loading and drawing. |
 | `pbr.py` | The PBR look: HDRI light, maps, ground shadow. |
+| `compose.py` | Layers: sequences, videos and pictures composed over the open sequence (linear light), .exrlayers. |
+| `aeexport.py` | Compose ▸ To AE…: writes an After Effects script (.jsx) that builds the same comp. |
+| `texadjust.py` | Adjust a texture map: levels, colour, tint, invert, normal strength – non-destructive. |
+| `pbrgen.py` | Make PBR maps: Normal, Height, Occlusion and Roughness guessed from a colour texture, UV islands respected. |
 | `anim3d.py` | Animated models: skeleton, skinning, takes, the animation bar. |
 | `gltf_anim.py`, `fbx_anim.py`, `fbx_bin.py` | Animated GLB / glTF and FBX export; FBX text → binary. |
 | `retopo.py` | Retopology (Instant Meshes quads, simplified triangles) and baking the original onto it (Embree rays). |

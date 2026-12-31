@@ -176,6 +176,7 @@ class ModelRenderer:
         self.grid = None
         self.pending_upload = False
         self.to_delete = ([], [])
+        self.tex_updates = {}     # (material index, map name) -> new picture: only that texture goes to the GPU
         self.display = 0
         self.use_textures = True
         self.show_grid = True
@@ -1459,6 +1460,46 @@ class ModelRenderer:
         self.pending_upload = False
         self._grid_dirty = True
 
+    def update_texture(self, mi, name, img):
+        """One map of one material changed (Adjust, Make PBR maps): only it is sent to the GPU, at the next draw."""
+        self.tex_updates[(mi, name)] = img
+
+    def _upload_tex_updates(self):
+        ups, self.tex_updates = self.tex_updates, {}
+        for (mi, name), img in ups.items():
+            if img is None:
+                continue
+            img = np.ascontiguousarray(img)
+            h, w = img.shape[:2]
+            d = self.textures.setdefault(mi, {})
+            t = d.get(name)
+            shared = t and any(tt == t for (m_, dd) in self.textures.items() for (n_, tt) in dd.items()
+                               if (m_, n_) != (mi, name))
+            if not t or shared:                       # a texture of its own (others may still use the old one)
+                t = GL.glGenTextures(1)
+                d[name] = t
+                GL.glBindTexture(GL.GL_TEXTURE_2D, t)
+                GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+                GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE,
+                                ctypes.c_void_p(img.ctypes.data))
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_REPEAT)
+                GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_REPEAT)
+            else:
+                GL.glBindTexture(GL.GL_TEXTURE_2D, t)
+                GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 1)
+                tw = GL.glGetTexLevelParameteriv(GL.GL_TEXTURE_2D, 0, GL.GL_TEXTURE_WIDTH)
+                th = GL.glGetTexLevelParameteriv(GL.GL_TEXTURE_2D, 0, GL.GL_TEXTURE_HEIGHT)
+                if (int(tw), int(th)) == (w, h):
+                    GL.glTexSubImage2D(GL.GL_TEXTURE_2D, 0, 0, 0, w, h, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE,
+                                       ctypes.c_void_p(img.ctypes.data))
+                else:
+                    GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, w, h, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE,
+                                    ctypes.c_void_p(img.ctypes.data))
+            GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+            GL.glPixelStorei(GL.GL_UNPACK_ALIGNMENT, 4)
+
     def _build_grid(self):
         lo, hi = self.world_bounds()
         ab = getattr(self, "anim_bounds", None)     # a walking character (root motion): the grid reaches it too
@@ -1538,6 +1579,9 @@ class ModelRenderer:
             return
         if self.pending_upload:
             self._upload()
+            self.tex_updates = {}
+        if self.tex_updates:
+            self._upload_tex_updates()
         bufs, texs = self.to_delete
         if bufs or texs:
             if bufs:

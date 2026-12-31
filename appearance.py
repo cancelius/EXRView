@@ -120,8 +120,18 @@ def apply(app, s):
           in (True, "true") else "QToolBar QCheckBox::indicator:checked")
          + f" {{ background: {a}; border: 1px solid {acc.lighter(130).name()}; border-radius: 2px; "
            f"image: url({_tick_file(on_txt)}); width: 13px; height: 13px; }}"),
-        f"QTabBar::tab:selected {{ border-bottom: 2px solid {a}; }}",
     ]
+    # tabs: every tab styled (styling only the chosen one made the others look like raised buttons, so the wrong
+    # tab looked active). Chosen: accent fill, bright text, thick accent line. Others: flat and dim. (No bold: Qt sizes tabs with the normal font, bold text got cut.)
+    tdim = c(*txt).darker(150).name()
+    tbg = c(*btn).darker(125).name()
+    css += [f"QTabBar::tab {{ background: {tbg}; color: {tdim}; border: 1px solid {bline}; border-bottom: 3px solid "
+            f"transparent; border-top-left-radius: 3px; border-top-right-radius: 3px; padding: 4px 14px; "
+            f"margin-right: 2px; }}",
+            f"QTabBar::tab:selected {{ background: {a}; color: {on_txt}; border-color: {acc.lighter(125).name()}; "
+            f"border-bottom: 3px solid {acc.lighter(140).name()}; }}",
+            f"QTabBar::tab:hover:!selected {{ color: {c(*txt).name()}; border-color: {acc.lighter(110).name()}; }}",
+            "QTabBar::tab:disabled { color: #666666; }"]
     arrow = _arrow_file("#%02x%02x%02x" % tuple(txt))
     css += [f"QToolButton::menu-indicator {{ image: url({arrow}); subcontrol-origin: padding; "
             "subcontrol-position: bottom right; width: 8px; height: 5px; }",

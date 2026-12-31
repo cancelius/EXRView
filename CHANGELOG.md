@@ -1,5 +1,169 @@
 # Changelog
 
+## 2.71.0
+- **Compose ▸ To AE…** – an After Effects script (.jsx) that builds the same comp: files (sequences, videos,
+  pictures), order, blend modes, opacity, fades, Start / End, position, scale; Offset, Loop / Ping-Pong / Hold,
+  Before the start and Freeze as frame-exact Time Remap expressions; Text and Subtitles as AE text layers;
+  adjustment layers and Colour tabs as Exposure, Hue/Saturation and Brightness & Contrast. It lists what has no
+  simple match (temperature, tint, sepia, text box, Look).
+- A numbered file that is alone (e.g. `Axe_00001_view.png` with no other frames) shows its own name instead of
+  `Axe_#####_view.png` – it is a picture, not a sequence.
+- README: GIFs showing EXR View's camera matching Unreal Engine, Blender and 3ds Max after the export.
+- README ▸ Retopology: an AI-made axe before (about 700 000 triangles), after Retopo and after adjusting the baked
+  maps (about 22 000 triangles).
+
+## 2.70.4
+- Fix: a .exrlayers opened at start-up (double-click, or the program opening with it) could be composed on the CPU
+  because the graphics card was not ready yet – very slow, the timeline seemed stuck. It now moves to the graphics
+  card as soon as that is ready. The Compose window says when it composes on the CPU.
+
+## 2.70.3
+- Compose: drag a layer up or down in the list with the mouse to change the order – a line shows where it
+  goes (▲ ▼ still work). Look and Base stay where they are.
+
+## 2.70.2
+- Compose: **✥ Move on the view** is on the Text tab too (the same switch as on the Layer tab), so a title can be
+  dragged on the picture without changing tabs.
+- Text: **Letters** – space between the letters (tracking, px; below 0 tighter).
+- Text: **takes … s** next to Motion – how long the roll / crawl takes (more seconds = slower); it is the layer's
+  Length shown in seconds.
+- Fix: 2.70.1 could not add or show Text, Subtitle and Adjust layers (missing colour on / off setting).
+
+## 2.70.1
+- Compose: a colour on / off switch for every layer and the base, like the locks in the 3D Outliner – a small
+  colour wheel right after the name (faint and crossed out when off; a click switches it without selecting the
+  row), and *Colour on* at the top of the Colour tab. Touching a slider switches it back on. Saved in .exrlayers.
+
+## 2.70.0
+- **Grade moved into Compose.** The Grade button is gone; the top row of the Compose list, **Look**, is the old
+  Grade – the colour over the whole picture with LUT / CDL open and save, Also on B, Ctrl+G before / after (also
+  the row's tick). A saved Grade comes back as the Look.
+- **Base ▸ Colour:** the open sequence's own colour (exposure, gamma, contrast, saturation, hue, temperature,
+  tint, lift, sepia), before the layers – on the graphics card and in Export; saved in .exrlayers.
+- **Sepia** in every Colour / Adjustment tab.
+- Compose opens without layers too (for the base colour and the Look); the Compose button is coloured while
+  layers, a base colour or the Look change the picture. "Grade on B" in the B bar is now "Look on B".
+
+## 2.69.2
+- Tabs show clearly which one is open: the open tab is filled with the accent colour, the others are flat and dim
+  (before, only the open tab was styled, so the closed ones looked like raised buttons and seemed active).
+
+## 2.69.1
+- Typing a frame number and pressing Enter jumps there at once (Enter was taken by the 3D measure shortcut, so the
+  number only took effect after clicking elsewhere). The same for every number box.
+
+## 2.69.0
+- Timeline (Sequences and 3D): **marks** – small ones every 10 frames, brighter ones every 100 with their numbers
+  (on round frame numbers, also when a shot starts at 1001); fewer when the shot is long, more when it is short.
+- **Timeline in seconds** (right-click the timeline): marks every 10 s, minutes brighter (every second on short
+  shots), the playhead shows the time and the frame (12.4 s · 373), the end shows the length; remembered.
+
+## 2.68.1
+- Compose: every layer has its own **Colour** tab – exposure, gamma, contrast, saturation, hue, temperature, tint,
+  lift for that layer alone, before it is blended (the layers below are not touched); marked “· colour” in the list,
+  saved in .exrlayers, the same in the view and in Export.
+
+## 2.68.0
+- Compose: **Text** layers – any font installed in Windows, size, bold / italic, colour, alignment, line spacing,
+  outline, soft shadow, a box behind; Motion: still, **Roll up** (credits) or **Crawl left** (a running line).
+- Compose: **Subtitles** from an .srt file (UTF-8 or Windows-1257) – each line at its own time, one style, Offset
+  moves them all, Fade per line.
+- Compose: **Adjustment layer** – exposure, gamma, contrast, saturation, hue, temperature, tint, lift for everything
+  below it; with Opacity, Fade and time like any layer.
+- Compose: **Start** and **End** columns in the list – double-click to type the frame; End shortens a layer or holds
+  its last frame until then; **From In / Out** takes the timeline's In and Out; Length works for sequences too.
+- Compose: **Move on the view** snaps to the picture's edges and middle, the guides and the grid / thirds
+  (Ctrl: no snapping), with a line where it snapped.
+- The GPU places layers on whole pixels like Export (identical edges).
+
+## 2.67.3
+- Compose: **Fade In / Fade Out** per layer, in frames – from its start and to its end (or the end of the shot when
+  it loops or holds); multiplies the opacity, the same in the view and in Export.
+
+## 2.67.2
+- Compose: a **picture layer** (one still image) now has a **Length** in frames (0 = to the end, *End here* ends it at
+  the current frame) and follows Offset and Before the start / After the end like a sequence – a title or a logo
+  for just a part of the shot.
+
+## 2.67.1
+- Compose: **Before the start** per layer – not there yet, or Hold the first frame (for a layer moved later with
+  Offset).
+- Compose: **Freeze** a layer on one of its frames for the whole time (*Freeze here* takes the frame on screen).
+
+## 2.67.0
+- Compose: **After the end** per layer – Once, Loop, Ping-Pong or Hold the last frame.
+- Compose: **Position** (X / Y) and **Scale** per layer, and **✥ Move on the view** – drag the selected layer on the
+  picture with the mouse (Shift: one axis), with a dashed outline and its position; saved in .exrlayers.
+
+## 2.66.1
+- Compose is safer on weaker computers: when the graphics memory is short (NVIDIA / AMD report it) the layers are
+  shown at ½, ¼ … by themselves, with a note in the status bar (Export stays full size); if the graphics card still
+  refuses (out of memory, no float buffers) the composition moves to the CPU by itself instead of a black or
+  missing layer.
+- **Guide** in the Compose window: uses, settings, colour, and memory and speed (RAM, VRAM, disk, what to do when
+  it does not play smoothly).
+
+## 2.66.0
+- Compose: **28 blend modes**, grouped like After Effects – Darken, Multiply, Color Burn, Linear Burn, Darker Color,
+  Add, Lighten, Screen, Color Dodge, Lighter Color, Overlay, Soft Light, Hard Light, Linear Light, Vivid Light,
+  Pin Light, Hard Mix, Difference, Exclusion, Subtract, Divide, Hue, Saturation, Color, Luminosity, Stencil Alpha,
+  Silhouette Alpha (W3C / AE formulas); the viewer (GPU) and Export (CPU) give the same result.
+- Compose with *Full when paused*: the layers are shown at full resolution too, not only the base.
+
+## 2.65.0
+- **Compose on the graphics card**: the viewer puts the layers together on the GPU (float buffers, linear light,
+  the same maths as before); each layer loads into its own cache, so blend / opacity / order / size / solo changes
+  show at once with nothing loaded again, and playback no longer waits for the CPU to compose. Export still
+  composes on the CPU (identical result); very old drivers fall back to the CPU in the viewer too.
+
+## 2.64.1
+- Two "Layers" no longer side by side: the compose button is now **Compose**, and the EXR channel-set
+  picker is labelled **EXR layer**.
+
+## 2.64.0
+- **Layers – compose sequences** (Sequences mode, *Compose* in the toolbar): sequences, videos and pictures over the
+  open sequence – Normal / Add / Multiply / Screen, opacity, frame offset, alpha (Auto / Straight / Ignore), size
+  (Fit / Center / Stretch), solo, order; put together in linear light and returned to the base's encoding; cached,
+  played and exported like any sequence; saved as .exrlayers.
+
+## 2.63.3
+- *Why and how to fix* guide: Retopo with *New UVs, and bake* does the new mesh, the UVs and the bake in one go –
+  the UV / Bake step is now clearly only for redoing them, Retopo without bake, or models that skip Retopo.
+
+## 2.63.2
+- 3D toolbar: **Set Maps** after Retopo – a click opens the Textures window (find, set, adjust); the arrow has
+  *Make PBR maps* and *Adjust ▸* every map of the model. **Notes** moved up, next to View.
+
+## 2.63.1
+- **Alt+R – Retopo result ↔ original** (also Model menu): hides the new mesh and shows the original, and back – the
+  selected pair or all of them; works after renaming them too.
+- **Rename** also renames the object's own node in an animated file (no more old name next to the new one in FBX /
+  glTF) and the materials only it uses (`fox_material` → `Zuikis_material`, so the exported texture files follow);
+  bones keep their names. Ctrl+Z puts all of it back.
+
+## 2.63.0
+- **Adjust a texture** (Textures window ▸ *Adjust…*): brightness, contrast, gamma, levels, saturation, hue,
+  temperature, tint and invert for colour maps; levels and invert for data maps, channel by channel for packed
+  (ORM) maps; strength and green flip for normal maps – live on the model, Before / Reset / Copy / Paste, Save as…
+  The original is kept (also in scenes); exports write the adjusted texture.
+- Only the changed texture is sent to the graphics card (Adjust, Make PBR maps) – no longer the whole model.
+
+## 2.62.2
+- Retopo: with *Leave out inner layers* on **Auto**, a model whose inner layers the quick check missed no longer
+  comes out full of holes – when the new surface has holes (or Instant Meshes fails) it is made once more from
+  only what can be seen from outside; the status bar says so.
+
+## 2.62.1
+- Retopo (quads): when Instant Meshes fails ("Internal error in extraction" and the like) it tries again – with
+  the mesh cleaned (faces without area, the same face twice, edges with more than two faces), then without the
+  crease angle and with slightly more / fewer faces; the status bar says when a second try was needed.
+
+## 2.62.0
+- **Make PBR maps from a colour texture** (Model menu, Textures window, Maps menu for pictures): Normal, Height,
+  Occlusion and Roughness guessed from the colour (filters, no AI) – sliders, OpenGL / DirectX, shown live on the
+  model, saved as PNGs and set on the model. **Respect the UV islands**: each island is stretched out before
+  filtering, so AI textures with gaps between the islands get no seams along their edges.
+
 ## 2.61.3
 - "A / B names at the bottom" with a slanted wipe: each name goes as low as it fits on its own side (e.g. at the
   left edge just above the line), not back to the top where the pictures' burn-in usually is.

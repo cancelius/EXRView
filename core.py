@@ -116,7 +116,8 @@ def find_sequence(path):
     if not items:
         items = [(int(digits), path)]
     items.sort()
-    label = f"{prefix}{'#' * len(digits)}{suffix}{ext}"
+    # one file only (e.g. Axe_00001_view.png): a picture, shown by its own name, not as a ##### sequence
+    label = os.path.basename(items[0][1]) if len(items) == 1 else f"{prefix}{'#' * len(digits)}{suffix}{ext}"
     return Sequence([p for _, p in items], [n for n, _ in items], label)
 
 
@@ -530,7 +531,23 @@ def video_sequence(path):
 
 
 def load_index(seq, i, proxy=1, layer=None):
-    """Frame i of a sequence (image file or video frame)."""
+    """Frame i of a sequence (image file or video frame) – composed with its layers when it has them."""
+    comp = getattr(seq, "compose", None)
+    if comp is not None and comp.active and comp.has_work() and not comp.gpu:
+        return comp.render(i, proxy, layer)
+    return load_plain(seq, i, proxy, layer)
+
+
+def load_composed(seq, i, proxy=1, layer=None):
+    """Frame i with its layers (Export): composed here, also when the viewer composes on the GPU."""
+    comp = getattr(seq, "compose", None)
+    if comp is not None and comp.active and comp.has_work():
+        return comp.render(i, proxy, layer)
+    return load_plain(seq, i, proxy, layer)
+
+
+def load_plain(seq, i, proxy=1, layer=None):
+    """Frame i as stored (no layers)."""
     if seq.video is not None:
         return seq.video.read(i, proxy)
     return load_frame(seq.paths[i], proxy, layer)

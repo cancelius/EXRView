@@ -427,15 +427,18 @@ def _log_map(lo, hi):
 
 
 class GradePanel(QtWidgets.QDialog):
-    def __init__(self, main):
+    def __init__(self, main, embedded=False):
         super().__init__(main)
         self.main = main
         self.g = main.grade
         self.setWindowTitle("Colour adjust")
-        self.setWindowFlags(self.windowFlags() | QtCore.Qt.Tool)
+        if embedded:                                       # Compose ▸ Look: a page inside the Compose window
+            self.setWindowFlags(QtCore.Qt.Widget)
+        else:
+            self.setWindowFlags(self.windowFlags() | QtCore.Qt.Tool)
         lay = QtWidgets.QVBoxLayout(self)
         top = QtWidgets.QHBoxLayout()
-        self.ck_on = QtWidgets.QCheckBox("Enabled")
+        self.ck_on = QtWidgets.QCheckBox("Look on (Ctrl+G: before / after)" if embedded else "Enabled")
         self.ck_on.setToolTip("Switch the adjustment on / off to compare before and after (Ctrl+G)")
         self.ck_on.toggled.connect(self._on_toggled)
         top.addWidget(self.ck_on)
@@ -464,7 +467,7 @@ class GradePanel(QtWidgets.QDialog):
             ("gamma", "Gamma", 0.2, 5, 0.01, 2, (g_to, g_from), "Brightens or darkens the mid-tones"),
             ("gain", "Gain", 0.25, 4, 0.01, 2, (c_to, c_from), "Brightness of the highlights (multiplier)"),
             ("sepia", "Sepia", 0, 1, 0.01, 2, (lambda v: v * 2 - 1, lambda s: (s + 1) / 2),
-             "0 = off, 1 = brown-toned black and white (quick on / off: the arrow of the Grade button)"),
+             "0 = off, 1 = brown-toned black and white"),
         ]
         for r, (key, text, lo, hi, step, dec, (ts, fs), tip) in enumerate(spec):
             self.rows[key] = _Row(self, grid, r, key, text, lo, hi, step, dec, ts, fs, tip)
@@ -495,9 +498,10 @@ class GradePanel(QtWidgets.QDialog):
                      "Resolve, Nuke, OCIO. Includes exposure and this adjustment.")
         b.clicked.connect(self.save_cdl)
         btns.addWidget(b)
-        b = QtWidgets.QPushButton("Close")
-        b.clicked.connect(self.close)
-        btns.addWidget(b)
+        if not embedded:
+            b = QtWidgets.QPushButton("Close")
+            b.clicked.connect(self.close)
+            btns.addWidget(b)
         lay.addLayout(btns)
         self.loaded = QtWidgets.QHBoxLayout()
         self.lbl_cdl = QtWidgets.QLabel()

@@ -92,7 +92,15 @@ class TexturesDialog(QtWidgets.QDialog):
         self.bt_remove = QtWidgets.QPushButton("Remove")
         self.bt_remove.setToolTip("Take this map off the material (the file stays where it is)")
         self.bt_remove.clicked.connect(self.remove)
-        for w in (self.bt_look, self.bt_guess, self.bt_choose, self.bt_add, self.bt_remove):
+        self.bt_adjust = QtWidgets.QPushButton("Adjust…")
+        self.bt_adjust.setToolTip("Brightness, contrast, levels, saturation, hue, tint … of the selected map – also\n"
+                                  "baked ones; the original is kept (Reset), exports write the adjusted one")
+        self.bt_adjust.clicked.connect(self.adjust)
+        self.bt_make = QtWidgets.QPushButton("Make PBR maps…")
+        self.bt_make.setToolTip("Normal, Height, Occlusion and Roughness guessed from the Base colour (no AI) –\n"
+                                "for models that come with a colour texture only (AI models, scans …)")
+        self.bt_make.clicked.connect(lambda: (self.close(), self.main.show_pbrgen()))
+        for w in (self.bt_look, self.bt_guess, self.bt_choose, self.bt_add, self.bt_remove, self.bt_adjust, self.bt_make):
             row.addWidget(w)
         row.addStretch(1)
         lay.addLayout(row)
@@ -135,6 +143,8 @@ class TexturesDialog(QtWidgets.QDialog):
                     st = "✓ " + (how if how else ("file" if src else "embedded in the model"))
                     ch.setText(1, st)
                     ch.setForeground(1, QtGui.QColor(120, 210, 130) if not how else QtGui.QColor(230, 200, 110))
+                    if (mi, n) in (getattr(self.model, "tex_adjust", None) or {}):
+                        ch.setText(1, st + "  · adjusted")
                     ch.setText(2, src or f"{img.shape[1]} × {img.shape[0]}")
                     ch.setToolTip(2, src or "")
                 else:
@@ -155,6 +165,7 @@ class TexturesDialog(QtWidgets.QDialog):
         d = it.data(0, ROLE) if it is not None else None
         self.bt_choose.setEnabled(bool(d and d[1]))
         self.bt_remove.setEnabled(bool(d and d[1] and d[1] in self.model.materials[d[0]].maps))
+        self.bt_adjust.setEnabled(bool(d and d[1] and self.model.materials[d[0]].maps.get(d[1]) is not None))
         self.bt_add.setEnabled(d is not None)
 
     # ---- changing maps
@@ -166,6 +177,7 @@ class TexturesDialog(QtWidgets.QDialog):
         mat = self.model.materials[mi]
         mat.maps[name] = img
         mat.missing.pop(name, None)
+        (getattr(self.model, "tex_adjust", None) or {}).pop((mi, name), None)
         mat.found_by[name] = how or "set by you"
         if name == "Base colour":
             mat.texture = img
@@ -217,6 +229,14 @@ class TexturesDialog(QtWidgets.QDialog):
             self.main.settings.setValue("tex_dir", os.path.dirname(path))
             self._changed(f"{name} of {self.model.materials[mi].name}: {os.path.basename(path)}")
 
+    def adjust(self):
+        it = self.tree.currentItem()
+        d = it.data(0, ROLE) if it is not None else None
+        if not d or not d[1]:
+            return
+        import texadjust
+        texadjust.show(self.main, d[0], d[1])
+
     def remove(self):
         it = self.tree.currentItem()
         d = it.data(0, ROLE) if it is not None else None
@@ -226,6 +246,7 @@ class TexturesDialog(QtWidgets.QDialog):
         mat = self.model.materials[mi]
         mat.maps.pop(name, None)
         mat.found_by.pop(name, None)
+        (getattr(self.model, "tex_adjust", None) or {}).pop((mi, name), None)
         if name == "Base colour":
             mat.texture = None
         self._changed(f"{name} taken off {mat.name}")
